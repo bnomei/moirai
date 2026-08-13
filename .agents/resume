@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
+for command in cargo rustup uv cargo-llvm-cov; do
+    if ! command -v "$command" >/dev/null 2>&1; then
+        echo "resume: required command is unavailable: $command" >&2
+        exit 1
+    fi
+done
+
+rustup run stable rustc --version >/dev/null
+rustup run 1.75.0 rustc --version >/dev/null
+echo "resume: Rust and repository tooling are ready"
