@@ -70,6 +70,17 @@ fn prepare_query1<T: 'static>(
     scratch: &mut QueryResolveScratch,
 ) -> Result<PreparedQuery1, QueryError> {
     let primary = resolve_component::<T>(world)?;
+    prepare_query1_for_component(world, spec, scratch, primary)
+}
+
+// Keep type-independent planning shared across typed query instantiations.
+#[inline(never)]
+fn prepare_query1_for_component(
+    world: &World,
+    spec: &QuerySpec,
+    scratch: &mut QueryResolveScratch,
+    primary: ComponentId,
+) -> Result<PreparedQuery1, QueryError> {
     let primary_index = primary.index();
     let primary_is_table = world.registry_is_table(&primary);
 
