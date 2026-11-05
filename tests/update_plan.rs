@@ -77,3 +77,29 @@ fn update_plan_rejects_a_plan_from_another_schedule_before_running() {
     ));
     assert_eq!(second.world().world_tick().raw(), 0);
 }
+
+#[test]
+fn update_plan_rejects_foreign_render_startup_and_duplicate_stages() {
+    use moirai::ScheduleError;
+
+    let app = AppBuilder::new().build().expect("app");
+    let other = AppBuilder::new().build().expect("other app");
+    let foreign = other.schedule().stage_id(stage::UPDATE).expect("foreign");
+    let render = app.schedule().stage_id(stage::RENDER).expect("render");
+    let startup = app.schedule().stage_id(stage::STARTUP).expect("startup");
+    let update = app.schedule().stage_id(stage::UPDATE).expect("update");
+
+    for (stages, expected) in [
+        (vec![foreign], ScheduleError::OwnerMismatch),
+        (vec![render], ScheduleError::NonUpdateStageInPlan),
+        (vec![startup], ScheduleError::StartupStageInPlan),
+        (
+            vec![update.clone(), update.clone()],
+            ScheduleError::DuplicateStageInPlan,
+        ),
+    ] {
+        assert_eq!(app.schedule().update_plan(stages).unwrap_err(), expected);
+    }
+    assert!(app.schedule().update_plan([update]).is_ok());
+    assert_eq!(app.world().world_tick().raw(), 0);
+}

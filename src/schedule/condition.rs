@@ -562,6 +562,82 @@ mod tests {
     }
 
     #[test]
+    fn pending_once_set_gate_rearms_for_each_request_not_each_stage_pass() {
+        use crate::schedule::{stage, System, SystemSet};
+        use crate::time::FixedConfig;
+        use crate::AppBuilder;
+        use core::cell::RefCell;
+        use core::time::Duration;
+
+        let runs = Rc::new(RefCell::new(alloc::vec::Vec::new()));
+        let mut builder = AppBuilder::new();
+        builder
+            .insert_state(1u8)
+            .fixed(FixedConfig::new(Duration::from_millis(1)).expect("fixed"));
+        // The exit-hook condition is internal; exercise its set-level execution
+        // through the real runner rather than seeding cursor maps by hand.
+        for label in ["first", "second"] {
+            let set = SystemSet::new(label);
+            builder.register_set(set.clone()).expect("set");
+            builder
+                .set_run_if(&set, Condition::state_pending_once::<u8>())
+                .expect("gate");
+            for member in ["a", "b"] {
+                let seen = Rc::clone(&runs);
+                builder
+                    .add_system(
+                        System::new(
+                            alloc::format!("{label}-{member}"),
+                            stage::FIXED_UPDATE,
+                            move |world, _| {
+                                let state = world.resource::<State<u8>>().unwrap().unwrap();
+                                seen.borrow_mut().push((
+                                    label,
+                                    member,
+                                    *state.current(),
+                                    *state.pending().unwrap(),
+                                ));
+                            },
+                        )
+                        .in_set(&set),
+                    )
+                    .expect("system");
+            }
+        }
+        builder
+            .add_system(crate::state::apply::<u8>("apply", stage::UPDATE))
+            .expect("apply");
+        let mut app = builder.build().expect("app");
+
+        app.update(0.003).expect("no request");
+        assert!(runs.borrow().is_empty());
+        for next in [2, 3] {
+            app.world_mut()
+                .resource_mut::<State<u8>>()
+                .unwrap()
+                .unwrap()
+                .request(next)
+                .expect("request");
+            app.update(0.003)
+                .expect("three substeps, one exit per member");
+            app.update(0.003).expect("no pending request");
+        }
+        assert_eq!(
+            &*runs.borrow(),
+            &[
+                ("first", "a", 1, 2),
+                ("first", "b", 1, 2),
+                ("second", "a", 1, 2),
+                ("second", "b", 1, 2),
+                ("first", "a", 2, 3),
+                ("first", "b", 2, 3),
+                ("second", "a", 2, 3),
+                ("second", "b", 2, 3),
+            ]
+        );
+    }
+
+    #[test]
     fn resource_tick_advanced_helper() {
         let tick = ChangeTick::from_raw(5);
         assert!(!resource_tick_advanced(Some(ChangeTick::from_raw(4)), tick));

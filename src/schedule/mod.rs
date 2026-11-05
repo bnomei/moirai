@@ -68,9 +68,7 @@ impl RunContext {
     }
 
     pub(crate) fn clear_set_cache(&mut self) {
-        for slot in &mut self.set_gate_cache {
-            *slot = None;
-        }
+        self.set_gate_cache.fill(None);
     }
 
     pub(crate) fn set_gate(&mut self, set_index: usize, allowed: bool) {

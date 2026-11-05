@@ -2,6 +2,21 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.1.2 — 2026-11-05
+
+### Changed
+
+- Share single-component query planning in a non-generic helper to reduce generated code,
+  preserving typed component lookup, errors, and query-driver semantics.
+
+### Fixed
+
+- Restore strict Clippy compatibility on Rust 1.99.1 with slice filling and the current
+  atomic update API in tests.
+- Close production coverage gaps with behavioral tests for pending-state gates, update-plan
+  rejection, error messages, and coalesced fixed-step fault cleanup; simplify a redundant
+  nested fixed-plan check without changing execution behavior.
+
 ## 0.1.1 — 2026-07-20
 
 ### Added

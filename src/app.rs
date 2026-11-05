@@ -256,37 +256,33 @@ impl App {
                 continue;
             }
             if stage_label == stage::FIXED_UPDATE {
-                if let Some(config) = fixed_config {
-                    if let Some(fixed_plan) = fixed_plan {
-                        match fixed_plan.work {
-                            FixedWork::Steps(substeps) => {
-                                for _ in 0..substeps {
-                                    let step =
-                                        self.schedule.fixed_accumulator_mut().next_step(&config);
-                                    self.world.set_fixed_step(Some(step));
-                                    self.run_context.fixed_step = Some(step);
-                                    let result = self
-                                        .run_stage(stage_index, seconds_from_duration(step.delta));
-                                    self.world.set_fixed_step(None);
-                                    self.run_context.fixed_step = None;
-                                    result?;
-                                }
-                            }
-                            FixedWork::Coalesced { steps, delta } => {
-                                let steps = u64::try_from(steps)
-                                    .expect("fixed-step preflight accepts coalesced step count");
-                                let step = self
-                                    .schedule
-                                    .fixed_accumulator_mut()
-                                    .next_coalesced(steps, delta);
+                if let (Some(config), Some(fixed_plan)) = (fixed_config, fixed_plan) {
+                    match fixed_plan.work {
+                        FixedWork::Steps(substeps) => {
+                            for _ in 0..substeps {
+                                let step = self.schedule.fixed_accumulator_mut().next_step(&config);
                                 self.world.set_fixed_step(Some(step));
                                 self.run_context.fixed_step = Some(step);
                                 let result =
-                                    self.run_stage(stage_index, seconds_from_duration(delta));
+                                    self.run_stage(stage_index, seconds_from_duration(step.delta));
                                 self.world.set_fixed_step(None);
                                 self.run_context.fixed_step = None;
                                 result?;
                             }
+                        }
+                        FixedWork::Coalesced { steps, delta } => {
+                            let steps = u64::try_from(steps)
+                                .expect("fixed-step preflight accepts coalesced step count");
+                            let step = self
+                                .schedule
+                                .fixed_accumulator_mut()
+                                .next_coalesced(steps, delta);
+                            self.world.set_fixed_step(Some(step));
+                            self.run_context.fixed_step = Some(step);
+                            let result = self.run_stage(stage_index, seconds_from_duration(delta));
+                            self.world.set_fixed_step(None);
+                            self.run_context.fixed_step = None;
+                            result?;
                         }
                     }
                 }

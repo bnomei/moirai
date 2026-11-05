@@ -477,7 +477,7 @@ fn system_to_set_and_set_to_set_edges_expand_deterministically() {
 
     fn record(digit: u32) {
         ORDER
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 Some(value * 10 + digit)
             })
             .expect("record order");
@@ -797,6 +797,65 @@ fn in_state_gates_execution() {
     let mut app = builder.build().expect("build");
     app.update(1.0 / 60.0).expect("update");
     assert_eq!(RAN.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn state_pending_gates_systems_and_sets_until_apply() {
+    let runs = Rc::new(RefCell::new(Vec::new()));
+    let set = SystemSet::new("pending");
+    let mut builder = AppBuilder::new();
+    builder.insert_state(1u8);
+    builder.register_set(set.clone()).expect("set");
+    builder
+        .set_run_if(&set, Condition::state_pending::<u8>())
+        .expect("gate");
+    for name in ["member-a", "member-b", "individual"] {
+        let seen = Rc::clone(&runs);
+        let system = System::new(name, stage::UPDATE, move |world, _| {
+            let state = world.resource::<State<u8>>().unwrap().unwrap();
+            seen.borrow_mut()
+                .push((name, *state.current(), *state.pending().unwrap()));
+        });
+        builder
+            .add_system(if name == "individual" {
+                system.run_if(Condition::state_pending::<u8>())
+            } else {
+                system.in_set(&set)
+            })
+            .expect("system");
+    }
+    builder
+        .add_system(
+            apply::<u8>("apply", stage::UPDATE)
+                .after_set(&set)
+                .after("individual"),
+        )
+        .expect("apply");
+    let mut app = builder.build().expect("app");
+
+    app.update(0.0).expect("no request");
+    assert!(runs.borrow().is_empty());
+    for next in [2, 3] {
+        app.world_mut()
+            .resource_mut::<State<u8>>()
+            .unwrap()
+            .unwrap()
+            .request(next)
+            .expect("request");
+        app.update(0.0).expect("pending request");
+        app.update(0.0).expect("applied request");
+    }
+    assert_eq!(
+        &*runs.borrow(),
+        &[
+            ("member-a", 1, 2),
+            ("member-b", 1, 2),
+            ("individual", 1, 2),
+            ("member-a", 2, 3),
+            ("member-b", 2, 3),
+            ("individual", 2, 3),
+        ]
+    );
 }
 
 #[test]
@@ -1983,6 +2042,42 @@ fn fixed_step_mod_matches_internal_phase_of_coalesced_range() {
         .expect("one coalesced range of four steps");
 
     assert_eq!(&*observed.borrow(), &[0]);
+}
+
+#[test]
+fn coalesced_fixed_fault_clears_step_and_leaves_world_idle() {
+    let fixed = FixedConfig::new(Duration::from_millis(1))
+        .expect("fixed")
+        .with_max_substeps(2)
+        .expect("substeps")
+        .with_debt_policy(FixedDebtPolicy::Coalesce);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&observed);
+    let mut builder = AppBuilder::new();
+    builder.fixed(fixed);
+    builder
+        .add_system(System::try_new(
+            "fail",
+            stage::FIXED_UPDATE,
+            move |world, _| {
+                let step = world.fixed_step().expect("fixed step");
+                seen.borrow_mut().push((step.index, step.steps, step.delta));
+                Err("coalesced failure".into())
+            },
+        ))
+        .expect("system");
+    let mut app = builder.build().expect("app");
+
+    assert!(matches!(app.update(0.004), Err(AppError::Fault(_))));
+    assert_eq!(&*observed.borrow(), &[(0, 4, Duration::from_millis(4))]);
+    assert!(app.world().fixed_step().is_none());
+    assert!(app.world().run_guard_is_idle());
+    let fault = app.fault().expect("fault");
+    assert_eq!(fault.system.as_deref(), Some("fail"));
+    assert_eq!(fault.stage.as_deref(), Some(stage::FIXED_UPDATE));
+    assert_eq!(fault.detail.as_deref(), Some("coalesced failure"));
+    assert!(matches!(app.update(0.004), Err(AppError::TerminalFault)));
+    assert_eq!(observed.borrow().len(), 1);
 }
 
 #[test]

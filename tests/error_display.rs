@@ -32,6 +32,10 @@ fn state_error_display_variants() {
         &StateError::ConflictingTransition,
         "conflicting state transition request",
     );
+    assert_display(
+        &StateError::RequestCounterExhausted,
+        "state transition request counter exhausted",
+    );
 }
 
 #[test]
@@ -363,6 +367,18 @@ fn schedule_error_display_variants() {
         "schedule handle belongs to a different schedule",
     );
     assert_display(&ScheduleError::StaleHandle, "stale schedule handle");
+    assert_display(
+        &ScheduleError::DuplicateStageInPlan,
+        "update plan contains a duplicate stage",
+    );
+    assert_display(
+        &ScheduleError::NonUpdateStageInPlan,
+        "update plan contains a non-update stage",
+    );
+    assert_display(
+        &ScheduleError::StartupStageInPlan,
+        "update plan cannot select Startup",
+    );
     assert_display(
         &ScheduleError::SystemNotFound {
             label: "missing".into(),
