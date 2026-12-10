@@ -8,6 +8,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use core::any::Any;
 use core::time::Duration;
 
 use crate::diagnostics::{DiagnosticEvent, Observer};
@@ -62,6 +63,7 @@ pub struct App {
     run_context: RunContext,
     faulted: bool,
     fault: Option<AppFault>,
+    fault_cause: Option<Box<dyn Any>>,
     observer: Option<Box<dyn Observer>>,
 }
 
@@ -101,6 +103,7 @@ impl App {
             run_context: RunContext::with_set_capacity(set_count),
             faulted: false,
             fault: None,
+            fault_cause: None,
             observer: None,
         })
     }
@@ -128,6 +131,12 @@ impl App {
     /// Returns the first terminal fault retained by this application.
     pub fn fault(&self) -> Option<&AppFault> {
         self.fault.as_ref()
+    }
+
+    /// Borrows the original error if the first terminal fault came from a typed system
+    /// and its cause has type `E`. Legacy string errors and engine faults have no cause.
+    pub fn fault_cause<E: 'static>(&self) -> Option<&E> {
+        self.fault_cause.as_deref()?.downcast_ref()
     }
 
     /// Enables or disables one compiled system without rebuilding the schedule.
@@ -465,22 +474,15 @@ impl App {
     }
 
     fn fault_from(&mut self, outcome: RunOutcome) -> AppError {
-        self.record_fault(&outcome);
-        AppError::Fault(AppFault {
+        let fault = AppFault {
             stage: outcome.fault_stage,
             system: outcome.fault_system,
             detail: outcome.fault_detail,
-        })
-    }
-
-    fn record_fault(&mut self, outcome: &RunOutcome) {
+        };
         self.faulted = true;
         if self.fault.is_none() {
-            self.fault = Some(AppFault {
-                stage: outcome.fault_stage.clone(),
-                system: outcome.fault_system.clone(),
-                detail: outcome.fault_detail.clone(),
-            });
+            self.fault = Some(fault.clone());
+            self.fault_cause = outcome.fault_cause;
         }
         let _ = self.world.discard_commands();
         self.world.set_fixed_step(None);
@@ -489,10 +491,11 @@ impl App {
         emit(
             &mut self.observer,
             DiagnosticEvent::Fault {
-                stage: outcome.fault_stage.as_deref(),
-                system: outcome.fault_system.as_deref(),
+                stage: fault.stage.as_deref(),
+                system: fault.system.as_deref(),
             },
         );
+        AppError::Fault(fault)
     }
 
     #[cfg(feature = "std")]
@@ -993,12 +996,14 @@ mod tests {
         app.record_exhaustion_fault("later exhaustion");
         assert_eq!(app.fault(), Some(&first));
 
-        app.record_fault(&RunOutcome {
+        app.fault_from(RunOutcome {
             fault_stage: Some(String::from("later-stage")),
             fault_system: Some(String::from("later-system")),
             fault_detail: Some(String::from("later-detail")),
+            fault_cause: Some(Box::new(123_u32)),
         });
         assert_eq!(app.fault(), Some(&first));
+        assert!(app.fault_cause::<u32>().is_none());
     }
 
     #[test]

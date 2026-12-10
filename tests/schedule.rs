@@ -734,6 +734,40 @@ fn fallible_system_faults_app_and_leaves_world_idle() {
         app.fault().and_then(|fault| fault.detail.as_deref()),
         Some("expected")
     );
+    assert!(app.fault_cause::<String>().is_none());
+}
+
+#[test]
+fn typed_system_fault_retains_original_value_and_location() {
+    struct Fault(u32);
+    impl core::fmt::Display for Fault {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("invalid state")
+        }
+    }
+
+    for (system, expected) in [
+        (
+            System::try_new_typed("check", stage::UPDATE, |_, _| Err(Fault(17))),
+            17,
+        ),
+        (
+            System::with_local_typed("check", stage::UPDATE, |_| Ok(42), |_, _, n| Err(Fault(*n))),
+            42,
+        ),
+    ] {
+        let mut app = build_app(system);
+        let Err(AppError::Fault(fault)) = app.update(0.0) else {
+            panic!("expected system fault")
+        };
+        assert_eq!(fault.stage.as_deref(), Some(stage::UPDATE));
+        assert_eq!(fault.system.as_deref(), Some("check"));
+        assert_eq!(fault.detail.as_deref(), Some("invalid state"));
+        assert_eq!(app.fault(), Some(&fault));
+        assert_eq!(app.update(0.0), Err(AppError::TerminalFault));
+        assert_eq!(app.fault_cause::<Fault>().unwrap().0, expected);
+        assert!(app.fault_cause::<String>().is_none());
+    }
 }
 
 #[test]

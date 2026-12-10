@@ -1,9 +1,10 @@
 //! Authoring-time system descriptors, flush policy, and opaque runtime handles.
 
 use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::any::TypeId;
+use core::any::{Any, TypeId};
+use core::fmt::Display;
 
 use crate::event::{ComponentAdded, ComponentRemoved, EventReader, EventReaderStart};
 use crate::query::{PreparedQuery1, PreparedQuery2, QueryError, QueryPolicy, QuerySpec};
@@ -22,7 +23,28 @@ pub enum FlushMode {
     AfterSystem,
 }
 
-pub(crate) type SystemBody = Box<dyn FnMut(&mut crate::world::World, f32) -> Result<(), String>>;
+pub(crate) struct SystemFailure {
+    pub detail: String,
+    pub cause: Option<Box<dyn Any>>,
+}
+
+impl SystemFailure {
+    fn text(detail: String) -> Self {
+        Self {
+            detail,
+            cause: None,
+        }
+    }
+
+    fn typed<E: Display + 'static>(cause: E) -> Self {
+        Self {
+            detail: cause.to_string(),
+            cause: Some(Box::new(cause)),
+        }
+    }
+}
+
+pub(crate) type SystemBody = Box<dyn FnMut(&mut World, f32) -> Result<(), SystemFailure>>;
 pub(crate) type SystemInitializer =
     Box<dyn for<'world> FnOnce(&mut SystemInitContext<'world>) -> Result<SystemBody, String>>;
 
@@ -191,51 +213,42 @@ impl System {
     pub fn new(
         name: impl Into<String>,
         stage: impl Into<String>,
-        body: impl FnMut(&mut crate::world::World, f32) + 'static,
+        mut body: impl FnMut(&mut crate::world::World, f32) + 'static,
     ) -> Self {
-        let mut handler = body;
-        Self {
-            name: name.into(),
-            stage_label: stage.into(),
-            body: SystemBodySource::Ready(Box::new(move |world, dt| {
-                handler(world, dt);
-                Ok(())
-            })),
-            enabled: true,
-            flush_mode: FlushMode::Final,
-            before: Vec::new(),
-            after: Vec::new(),
-            before_sets: Vec::new(),
-            after_sets: Vec::new(),
-            in_set: None,
-            conditions: Vec::new(),
-            required_resources: Vec::new(),
-            event_roles: Vec::new(),
-        }
+        Self::try_new(name, stage, move |world, dt| {
+            body(world, dt);
+            Ok(())
+        })
     }
 
     /// Fallible body that can abort the stage pass with a detail string.
     pub fn try_new(
         name: impl Into<String>,
         stage: impl Into<String>,
-        body: impl FnMut(&mut crate::world::World, f32) -> Result<(), String> + 'static,
+        mut body: impl FnMut(&mut crate::world::World, f32) -> Result<(), String> + 'static,
     ) -> Self {
-        let mut handler = body;
-        Self {
-            name: name.into(),
-            stage_label: stage.into(),
-            body: SystemBodySource::Ready(Box::new(move |world, dt| handler(world, dt))),
-            enabled: true,
-            flush_mode: FlushMode::Final,
-            before: Vec::new(),
-            after: Vec::new(),
-            before_sets: Vec::new(),
-            after_sets: Vec::new(),
-            in_set: None,
-            conditions: Vec::new(),
-            required_resources: Vec::new(),
-            event_roles: Vec::new(),
-        }
+        Self::from_body(
+            name,
+            stage,
+            SystemBodySource::Ready(Box::new(move |world, dt| {
+                body(world, dt).map_err(SystemFailure::text)
+            })),
+        )
+    }
+
+    /// Like [`Self::try_new`], retaining the original error for [`crate::App::fault_cause`].
+    pub fn try_new_typed<E: Display + 'static>(
+        name: impl Into<String>,
+        stage: impl Into<String>,
+        mut run: impl FnMut(&mut World, f32) -> Result<(), E> + 'static,
+    ) -> Self {
+        Self::from_body(
+            name,
+            stage,
+            SystemBodySource::Ready(Box::new(move |world, dt| {
+                run(world, dt).map_err(SystemFailure::typed)
+            })),
+        )
     }
 
     /// Creates a system whose persistent local state is initialized at build time.
@@ -243,18 +256,53 @@ impl System {
         name: impl Into<String>,
         stage: impl Into<String>,
         init: impl FnOnce(&mut SystemInitContext<'_>) -> Result<L, String> + 'static,
-        run: impl FnMut(&mut World, f32, &mut L) -> Result<(), String> + 'static,
+        mut run: impl FnMut(&mut World, f32, &mut L) -> Result<(), String> + 'static,
     ) -> Self {
-        let mut run = run;
+        Self::local_body(name, stage, init, move |world, dt, local| {
+            run(world, dt, local).map_err(SystemFailure::text)
+        })
+    }
+
+    /// Like [`Self::with_local`], retaining runtime errors for [`crate::App::fault_cause`].
+    /// Initializer failures remain string-valued build errors.
+    pub fn with_local_typed<L: 'static, E: Display + 'static>(
+        name: impl Into<String>,
+        stage: impl Into<String>,
+        init: impl FnOnce(&mut SystemInitContext<'_>) -> Result<L, String> + 'static,
+        mut run: impl FnMut(&mut World, f32, &mut L) -> Result<(), E> + 'static,
+    ) -> Self {
+        Self::local_body(name, stage, init, move |world, dt, local| {
+            run(world, dt, local).map_err(SystemFailure::typed)
+        })
+    }
+
+    fn local_body<L: 'static>(
+        name: impl Into<String>,
+        stage: impl Into<String>,
+        init: impl FnOnce(&mut SystemInitContext<'_>) -> Result<L, String> + 'static,
+        mut run: impl FnMut(&mut World, f32, &mut L) -> Result<(), SystemFailure> + 'static,
+    ) -> Self {
         let initializer = move |context: &mut SystemInitContext<'_>| {
             let mut local = init(context)?;
             let body: SystemBody = Box::new(move |world, dt| run(world, dt, &mut local));
             Ok(body)
         };
+        Self::from_body(
+            name,
+            stage,
+            SystemBodySource::Initialize(Box::new(initializer)),
+        )
+    }
+
+    fn from_body(
+        name: impl Into<String>,
+        stage: impl Into<String>,
+        body: SystemBodySource,
+    ) -> Self {
         Self {
             name: name.into(),
             stage_label: stage.into(),
-            body: SystemBodySource::Initialize(Box::new(initializer)),
+            body,
             enabled: true,
             flush_mode: FlushMode::Final,
             before: Vec::new(),

@@ -12,7 +12,7 @@ use crate::schedule::RunContext;
 use crate::world::World;
 
 /// Runtime fault location when a stage pass aborts before completion.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct RunOutcome {
     /// Stage label active when the fault occurred.
     pub fault_stage: Option<String>,
@@ -20,6 +20,7 @@ pub(crate) struct RunOutcome {
     pub fault_system: Option<String>,
     /// World guard, flush, poison, or system-returned detail.
     pub fault_detail: Option<String>,
+    pub fault_cause: Option<Box<dyn core::any::Any>>,
 }
 
 /// Runs one compiled stage in deterministic system order.
@@ -113,6 +114,7 @@ fn run_stage_inner(
                 fault_stage: Some(stage_label.to_string()),
                 fault_system: Some(schedule.systems[system_index].name.clone()),
                 fault_detail: Some(alloc::format!("{error:?}")),
+                fault_cause: None,
             })?;
 
         let result = (schedule.systems[system_index].body)(world, dt);
@@ -123,14 +125,16 @@ fn run_stage_inner(
                 fault_stage: Some(stage_label.to_string()),
                 fault_system: Some(schedule.systems[system_index].name.clone()),
                 fault_detail: Some(String::from("world mutation is poisoned")),
+                fault_cause: None,
             });
         }
 
-        if let Err(detail) = result {
+        if let Err(failure) = result {
             return Err(RunOutcome {
                 fault_stage: Some(stage_label.to_string()),
                 fault_system: Some(schedule.systems[system_index].name.clone()),
-                fault_detail: Some(detail),
+                fault_detail: Some(failure.detail),
+                fault_cause: failure.cause,
             });
         }
 
@@ -201,6 +205,7 @@ fn flush_or_fault(
             fault_stage: Some(stage.to_string()),
             fault_system: Some(system.to_string()),
             fault_detail: Some(alloc::format!("{error:?}")),
+            fault_cause: None,
         });
     }
     emit(observer, DiagnosticEvent::FlushComplete);
