@@ -168,13 +168,14 @@ fn run_stage_inner(
     }
 
     // Advance set cursors only for sets that were evaluated this stage pass.
-    let set_count = context
-        .set_gate_cache
-        .len()
-        .min(schedule.set_conditions.len());
-    for set_index in 0..set_count {
+    for (set_index, condition) in schedule
+        .set_conditions
+        .iter()
+        .take(context.set_gate_cache.len())
+        .enumerate()
+    {
         if context.set_gate_cached(set_index).is_some() {
-            schedule.set_conditions[set_index].advance_set_cursors(world, set_index, context);
+            condition.advance_set_cursors(world, set_index, context);
         }
     }
 

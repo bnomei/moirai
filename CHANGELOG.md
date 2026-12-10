@@ -2,6 +2,16 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.2.0 — 2026-12-10
+
+### Added
+
+- `World::entity_ids()` visits every committed live entity in slot order without allocating,
+  including entities with no components. Deferred spawns and despawns become visible at flush.
+- `System::try_new_typed` and `System::with_local_typed` retain an optional typed runtime
+  cause that hosts can borrow with `App::fault_cause`. Existing string-returning constructors
+  and `AppFault` diagnostics are unchanged. Both additions work with `no_std + alloc` on Rust 1.75.
+
 ## 0.1.2 — 2026-11-05
 
 ### Changed
