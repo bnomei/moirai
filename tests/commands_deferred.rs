@@ -18,6 +18,22 @@ impl Drop for OwnedHealth {
 }
 
 #[test]
+fn entity_ids_reflect_committed_slots_including_empty_entities() {
+    let mut world = WorldBuilder::new().build().unwrap();
+    let first = world.spawn().unwrap();
+    let second = world.spawn().unwrap();
+    world.despawn(first).unwrap();
+    let mut commands = world.commands().unwrap();
+    let replacement = commands.spawn().unwrap();
+    commands.despawn(second).unwrap();
+    let third = commands.spawn().unwrap();
+    assert!(world.entity_ids().eq([second]));
+    world.flush().unwrap();
+    assert_ne!(first, replacement);
+    assert!(world.entity_ids().eq([replacement, third]));
+}
+
+#[test]
 fn deferred_spawn_is_not_alive_until_flush() {
     let mut builder = WorldBuilder::new();
     builder

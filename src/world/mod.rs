@@ -331,6 +331,21 @@ impl World {
         self.allocator.is_alive(entity)
     }
 
+    /// Iterates over committed live IDs in ascending slot order, without allocating.
+    ///
+    /// Includes entities with no components. A queued spawn is invisible until flush;
+    /// a queued despawn remains visible until flush. Slot order is local to this world.
+    pub fn entity_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
+        (0..self.allocator.slot_capacity()).filter_map(|slot| {
+            let id = EntityId::from_owned_parts(
+                self.owner.token(),
+                slot as u32,
+                self.allocator.generation_for_slot(slot),
+            );
+            self.is_alive(id).then_some(id)
+        })
+    }
+
     pub(crate) fn owns_entity(&self, entity: EntityId) -> bool {
         self.allocator.owns(entity)
     }
