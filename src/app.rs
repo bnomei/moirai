@@ -201,6 +201,10 @@ impl App {
                 })
         });
         let fixed_config = self.schedule.fixed_config().copied();
+        let mut next_tick = self.world.world_tick();
+        next_tick
+            .advance()
+            .map_err(|_| self.fault_tick_exhaustion())?;
         let fixed_plan = if fixed_stage_selected {
             if let Some(config) = fixed_config {
                 let peek = self
@@ -211,9 +215,6 @@ impl App {
                     FixedWork::Steps(steps) => steps as u128,
                     FixedWork::Coalesced { steps, .. } => steps,
                 };
-                self.world
-                    .preflight_world_tick()
-                    .map_err(|_| self.fault_tick_exhaustion())?;
                 self.schedule
                     .fixed_accumulator()
                     .preflight_steps(planned_steps)
@@ -236,21 +237,13 @@ impl App {
                 }
                 Some(fixed_plan)
             } else {
-                self.world
-                    .preflight_world_tick()
-                    .map_err(|_| self.fault_tick_exhaustion())?;
                 None
             }
         } else {
-            self.world
-                .preflight_world_tick()
-                .map_err(|_| self.fault_tick_exhaustion())?;
             None
         };
 
-        self.world
-            .advance_world_tick()
-            .map_err(|_| self.fault_tick_exhaustion())?;
+        self.world.commit_world_tick(next_tick);
 
         self.run_context.fixed_step = None;
         let update_stage_count = self.schedule.update_stage_indices().len();

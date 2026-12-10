@@ -718,6 +718,7 @@ mod tests {
             Condition::resource_added::<Score>(),
             Condition::resource_changed::<Score>(),
             Condition::state_changed::<u8>(),
+            Condition::state_pending_once::<u8>(),
         ] {
             condition.advance_cursors(&world, 0, &mut context);
             condition.advance_set_cursors(&world, 0, &mut context);
@@ -726,6 +727,7 @@ mod tests {
         assert_eq!(context.resource_added_cursor(0, score), ChangeTick::ZERO);
         assert_eq!(context.resource_changed_cursor(0, score), ChangeTick::ZERO);
         assert_eq!(context.state_transition_cursor(0, state), ChangeTick::ZERO);
+        assert_eq!(context.state_pending_cursor(0, state), ChangeTick::ZERO);
         assert_eq!(
             context.resource_added_cursor_for_set(0, score),
             ChangeTick::ZERO

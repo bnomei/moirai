@@ -145,6 +145,10 @@ fn storage_kind_and_lookup_helpers() {
     );
     assert_eq!(registry.id_of::<Position>(&owner), Some(sparse.clone()));
     assert_eq!(registry.component_name(&sparse), "pos");
+    assert_eq!(
+        registry.component_name(&ComponentId::new(owner, 99)),
+        "<unknown component>"
+    );
 }
 
 #[rstest]

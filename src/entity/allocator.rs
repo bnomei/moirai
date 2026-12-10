@@ -85,10 +85,10 @@ impl EntityAllocator {
         self.alloc_live()
     }
 
-    pub fn reserve(&mut self) -> Result<EntityId, AllocatorError> {
-        let (slot, generation) = self.acquire_slot(SlotState::Reserved)?;
+    pub fn reserve(&mut self) -> EntityId {
+        let (slot, generation) = self.acquire_slot(SlotState::Reserved);
         self.reserved_count += 1;
-        Ok(EntityId::from_owned_parts(self.owner, slot, generation))
+        EntityId::from_owned_parts(self.owner, slot, generation)
     }
 
     pub fn commit_reserved(&mut self, id: EntityId) -> Result<(), AllocatorError> {
@@ -140,26 +140,24 @@ impl EntityAllocator {
     }
 
     fn alloc_live(&mut self) -> EntityId {
-        let (slot, generation) = self
-            .acquire_slot(SlotState::Live)
-            .expect("live allocation cannot fail");
+        let (slot, generation) = self.acquire_slot(SlotState::Live);
         self.live_count += 1;
         EntityId::from_owned_parts(self.owner, slot, generation)
     }
 
-    fn acquire_slot(&mut self, state: SlotState) -> Result<(u32, u32), AllocatorError> {
+    fn acquire_slot(&mut self, state: SlotState) -> (u32, u32) {
         if let Some(slot) = self.free.pop() {
             let slot = slot as usize;
             let generation = self.generations[slot];
             self.states[slot] = state;
-            return Ok((slot as u32, generation));
+            return (slot as u32, generation);
         }
 
         let slot = self.next;
         self.next = self.next.checked_add(1).expect("slot index overflow");
         self.generations.push(INITIAL_GENERATION);
         self.states.push(state);
-        Ok((slot, INITIAL_GENERATION))
+        (slot, INITIAL_GENERATION)
     }
 
     fn recycle_slot(&mut self, slot: usize) -> Result<(), AllocatorError> {

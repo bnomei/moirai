@@ -13,6 +13,7 @@ pub struct EntityId {
 }
 
 impl EntityId {
+    #[cfg(test)]
     pub(crate) const fn from_parts(slot: u32, generation: u32) -> Self {
         Self::from_owned_parts(0, slot, generation)
     }

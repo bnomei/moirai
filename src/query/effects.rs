@@ -7,7 +7,7 @@ use alloc::string::String;
 use core::any::type_name;
 
 use crate::command::{CommandOp, CommandQueue};
-use crate::entity::{AllocatorError, EntityAllocator, EntityId};
+use crate::entity::{EntityAllocator, EntityId};
 use crate::operation::StageOperation;
 use crate::query::QueryError;
 use crate::world::guard::RunGuard;
@@ -22,10 +22,7 @@ pub struct QueryCommands<'w> {
 impl<'w> QueryCommands<'w> {
     /// Reserves a new entity id and queues a deferred spawn.
     pub fn spawn(&mut self) -> Result<EntityId, QueryError> {
-        let entity = self
-            .allocator
-            .reserve()
-            .map_err(map_allocator_error_query)?;
+        let entity = self.allocator.reserve();
         self.queue.push(CommandOp::SpawnReserved { entity });
         Ok(entity)
     }
@@ -153,17 +150,6 @@ impl<'w> QueryEffects<'w> {
     }
 }
 
-fn map_allocator_error_query(error: AllocatorError) -> QueryError {
-    let detail = match error {
-        AllocatorError::GenerationOverflow => String::from("allocator generation overflow"),
-        AllocatorError::SlotRetired => String::from("allocator slot retired"),
-        AllocatorError::StaleEntity | AllocatorError::DoubleFree | AllocatorError::NotLive => {
-            String::from("allocator rejected entity")
-        }
-    };
-    QueryError::CommandRejected { detail }
-}
-
 fn map_command_error(error: WorldError) -> QueryError {
     QueryError::CommandRejected {
         detail: alloc::format!("{error:?}"),
@@ -243,22 +229,6 @@ mod tests {
             .expect_err("closed");
         world.end_run();
         assert!(matches!(err, QueryError::WrongQuery { .. }));
-    }
-
-    #[test]
-    fn map_allocator_error_query_covers_all_variants() {
-        assert!(matches!(
-            map_allocator_error_query(AllocatorError::GenerationOverflow),
-            QueryError::CommandRejected { .. }
-        ));
-        assert!(matches!(
-            map_allocator_error_query(AllocatorError::SlotRetired),
-            QueryError::CommandRejected { .. }
-        ));
-        assert!(matches!(
-            map_allocator_error_query(AllocatorError::StaleEntity),
-            QueryError::CommandRejected { .. }
-        ));
     }
 
     #[test]

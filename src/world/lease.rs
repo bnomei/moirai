@@ -65,11 +65,6 @@ impl super::World {
         self.resources.type_name(type_id)
     }
 
-    pub(crate) fn preflight_world_tick(&self) -> Result<(), crate::time::WorldTickError> {
-        let mut tick = self.world_tick;
-        tick.advance().map(|_| ())
-    }
-
     pub(crate) fn issue_change_tick_for_state(
         &mut self,
     ) -> Result<ChangeTick, crate::world::WorldError> {

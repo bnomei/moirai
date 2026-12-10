@@ -291,8 +291,8 @@ impl World {
         };
     }
 
-    pub(crate) fn advance_world_tick(&mut self) -> Result<(), crate::time::WorldTickError> {
-        self.world_tick.advance().map(|_| ())
+    pub(crate) fn commit_world_tick(&mut self, next_tick: WorldTick) {
+        self.world_tick = next_tick;
     }
 
     /// Spawn an entity and write a [`Bundle`] in one checked transaction.
@@ -1990,6 +1990,24 @@ mod tests {
             .expect("reserve");
         world.commit_despawn(reserved).expect("release");
         assert!(!world.is_alive(reserved));
+    }
+
+    #[test]
+    fn commit_despawn_retires_exhausted_live_and_reserved_slots() {
+        let mut world = test_world();
+        let live = world.spawn().unwrap();
+        let reserved = world.commands().unwrap().spawn().unwrap();
+        for entity in [live, reserved] {
+            world.allocator.set_generation_for_test(entity, u32::MAX);
+            let exhausted = world.entity_from_slot(entity.slot());
+            assert!(matches!(
+                world.commit_despawn(exhausted),
+                Err(WorldError::Allocator(
+                    WorldAllocatorError::GenerationOverflow
+                ))
+            ));
+            assert!(!world.is_alive(exhausted));
+        }
     }
 
     #[test]

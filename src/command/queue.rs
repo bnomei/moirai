@@ -430,11 +430,7 @@ impl<'w> Commands<'w> {
     /// Reserves a new entity and queues spawn commit at the next flush.
     pub fn spawn(&mut self) -> Result<EntityId, WorldError> {
         self.world.ensure_mutable()?;
-        let entity = self
-            .world
-            .allocator_mut()
-            .reserve()
-            .map_err(|error| map_allocator_error(EntityId::from_parts(0, 0), error))?;
+        let entity = self.world.allocator_mut().reserve();
         self.world
             .command_queue_mut()
             .push(CommandOp::SpawnReserved { entity });
@@ -557,6 +553,24 @@ mod tests {
     fn preflight(queue: &CommandQueue, world: &World) -> Result<(), FlushError> {
         let mut scratch = PreflightScratch::default();
         queue.preflight(world, &mut scratch)
+    }
+
+    #[test]
+    fn failed_spawn_rollback_reports_generation_exhaustion() {
+        let mut world = world_with_health();
+        let id = world.commands().unwrap().spawn().unwrap();
+        world.allocator_mut().set_generation_for_test(id, u32::MAX);
+        let exhausted = world.entity_from_slot(id.slot());
+        assert!(matches!(
+            world
+                .commands()
+                .unwrap()
+                .rollback_deferred_spawn(exhausted, 0),
+            Err(WorldError::Allocator(
+                crate::world::WorldAllocatorError::GenerationOverflow
+            ))
+        ));
+        assert!(!world.has_pending_commands());
     }
 
     #[test]

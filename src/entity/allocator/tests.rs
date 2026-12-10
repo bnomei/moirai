@@ -136,7 +136,7 @@ fn double_free_is_non_destructive() {
 #[rstest]
 fn released_reserved_does_not_resurrect() {
     let mut alloc = EntityAllocator::new();
-    let reserved = alloc.reserve().expect("reserve");
+    let reserved = alloc.reserve();
     alloc.release_reserved(reserved).expect("release");
     assert!(!alloc.is_alive(reserved));
     let live = alloc.alloc();
@@ -148,7 +148,7 @@ fn released_reserved_does_not_resurrect() {
 #[rstest]
 fn reserved_is_not_alive() {
     let mut alloc = EntityAllocator::new();
-    let id = alloc.reserve().expect("reserve");
+    let id = alloc.reserve();
     assert!(!alloc.is_alive(id));
     assert_eq!(alloc.counts().reserved, 1);
 }
@@ -201,7 +201,7 @@ fn capacity_growth_preserves_live_handles() {
 #[rstest]
 fn free_on_reserved_handle_reports_stale_entity() {
     let mut alloc = EntityAllocator::new();
-    let reserved = alloc.reserve().expect("reserve");
+    let reserved = alloc.reserve();
     assert_eq!(alloc.free(reserved), Err(AllocatorError::StaleEntity));
 }
 

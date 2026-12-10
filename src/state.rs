@@ -194,6 +194,43 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_request_preserves_current_and_pending_state() {
+        let mut state = State::new(Phase::A);
+        state.pending_request_tick = ChangeTick::from_raw(u64::MAX);
+        assert_eq!(
+            state.request(Phase::B),
+            Err(StateError::RequestCounterExhausted)
+        );
+        assert_eq!(state.current(), &Phase::A);
+        assert!(state.pending().is_none());
+    }
+
+    #[test]
+    fn apply_does_not_consume_pending_transition_on_change_tick_exhaustion() {
+        use crate::{stage, AppBuilder, AppError};
+        for raw in [u64::MAX - 1, u64::MAX] {
+            let mut builder = AppBuilder::new();
+            builder.insert_state(Phase::A);
+            builder
+                .add_system(apply::<Phase>("apply", stage::UPDATE))
+                .unwrap();
+            let mut app = builder.build().unwrap();
+            app.world_mut()
+                .resource_mut::<State<Phase>>()
+                .unwrap()
+                .unwrap()
+                .request(Phase::B)
+                .unwrap();
+            app.world_mut()
+                .set_change_tick_for_test(ChangeTick::from_raw(raw));
+            assert!(matches!(app.update(0.0), Err(AppError::Fault(_))));
+            let state = app.world().resource::<State<Phase>>().unwrap().unwrap();
+            assert_eq!(state.current(), &Phase::A);
+            assert_eq!(state.pending(), Some(&Phase::B));
+        }
+    }
+
+    #[test]
     fn apply_system_wiring_requires_state_and_runs_transitions() {
         use crate::app::AppBuilder;
         use crate::schedule::{stage, BuildError};
