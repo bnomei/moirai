@@ -11,9 +11,13 @@ Moirai is a small, deterministic, single-threaded entity-component-system librar
 and headless games. It combines checked world construction, validated schedules, prepared queries,
 typed events, fixed-step execution, diagnostics, and replay support in a `no_std + alloc` crate.
 
-**Status:** Moirai 0.2 is pre-1.0. The core API is usable, but minor `0.x` releases may make
+**Status:** Moirai 0.3 is pre-1.0. The core API is usable, but minor `0.x` releases may make
 breaking public-API changes. CI checks the feature matrix, Rust 1.75 support, Rustdoc, dependency
 policy, source coverage, and benchmark compilation.
+
+Moirai 0.3 ran **roughly twice as fast as 0.2** in two host benchmarks: moving 1,024 active
+asteroids and updating 1,024 visible grass entities, both using sparse storage. See the
+[changelog](CHANGELOG.md#performance) for timings, smaller gains, and benchmark conditions.
 
 **Single-threaded** · **`no_std + alloc` by default** · **zero runtime dependencies** ·
 **checked schedules** · **deterministic replay**
@@ -49,7 +53,7 @@ This writes a dependency entry like:
 
 ```toml
 [dependencies]
-moirai = { package = "moirai-for-games", version = "0.2" }
+moirai = { package = "moirai-for-games", version = "0.3" }
 ```
 
 ### Run your first app

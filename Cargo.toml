@@ -1,6 +1,6 @@
 [package]
 name = "moirai-for-games"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 description = "A small deterministic no_std ECS for constrained and headless games"
@@ -38,8 +38,8 @@ bench-internals = []
 
 [dev-dependencies]
 divan = "0.1.21"
-rstest = "0.26.1"
-trybuild = "=1.0.117"
+rstest = "0.29.1"
+trybuild = "=1.0.127"
 
 [[bench]]
 name = "harness"

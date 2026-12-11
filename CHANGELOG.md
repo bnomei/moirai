@@ -2,6 +2,27 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.3.0 — 2026-12-11
+
+### Performance
+
+Repeated queries over an explicit list of entity IDs now reuse the list and its duplicate checks.
+Component reads also avoid redundant lookups, and wide registries index typed components at world build time.
+
+| Selected workload | 0.2.0 | 0.3.0 | Less time |
+| --- | ---: | ---: | ---: |
+| Prepare a warm query for 256 exact IDs | 18.82 µs | 1.905 µs | 89.9% |
+| Walk all 256 results of a prepared exact-ID query | 21.92 µs | 4.433 µs | 79.8% |
+| Move 1,024 active asteroids and stage collision candidates, both components sparse, no churn | 60.57 µs | 28.16 µs | 53.5% |
+| Update 1,024 visible grass entities every fixed step, both components sparse | 61.15 µs | 31.25 µs | 48.9% |
+
+These are selected host workloads, not an overall speedup or a device frame-rate claim. For comparison,
+walking a prepared query for **one** exact ID took 73.70 ns versus 71.95 ns (2.4% less time).
+The unchanged `queries` (`exact_id_query`) and `consumer_hot_paths` (`asteroid_movement_collision_steady`,
+`grass_scheduled_fixed_cadence_with_local_cache`) benchmarks ran on one x86-64 Linux core with Rust 1.100.1,
+the default Cargo bench profile and default features. Times are medians of seven run medians, alternating
+version order, with Divan's OS timer, 40 samples per run and two iterations per sample.
+
 ## 0.2.0 — 2026-12-10
 
 ### Added
