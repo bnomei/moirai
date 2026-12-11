@@ -8,13 +8,14 @@
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
+use core::num::NonZeroU32;
 
 use crate::entity::EntityId;
 use crate::query::{Query1, Query2, QueryCursor, QueryEffects, QueryError, QuerySpec};
 use crate::time::ChangeTick;
 use crate::world::query::cache::QueryTopologySnapshot;
 use crate::world::query::collect::{collect_query1_entities, collect_query1_structural_members};
-use crate::world::query::filter::validate_exact_ids;
+use crate::world::query::filter::{validate_exact_availability, validate_exact_ids};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::{World, WorldOwner};
 
@@ -108,12 +109,23 @@ struct MaterializedSet {
     ids: Vec<EntityId>,
 }
 
+// Both dense lists hold at most one row per allocator slot. The allocator's
+// checked next-slot increment means slot u32::MAX is never issued.
+pub(crate) fn encode_delta_row(index: usize) -> NonZeroU32 {
+    assert!(index < u32::MAX as usize, "delta row out of range");
+    NonZeroU32::new(index as u32 + 1).expect("one-based delta row")
+}
+
+pub(crate) fn decode_delta_row(row: NonZeroU32) -> usize {
+    (row.get() - 1) as usize
+}
+
 struct DeltaSet {
-    topology: QueryTopologySnapshot,
+    topology_revision: u64,
     ids: Vec<EntityId>,
-    reverse: Vec<Option<usize>>,
+    reverse: Vec<Option<NonZeroU32>>,
     changed: Vec<EntityId>,
-    changed_reverse: Vec<Option<usize>>,
+    changed_reverse: Vec<Option<NonZeroU32>>,
     cursor: Rc<core::cell::Cell<u64>>,
 }
 
@@ -149,7 +161,7 @@ impl Materialization {
                 let ids = collect_query1_structural_members(world, plan);
                 let reverse = build_reverse(&ids);
                 Self::DeltaMembership(DeltaSet {
-                    topology: topology(),
+                    topology_revision: world.query_topology_revision(),
                     ids,
                     reverse,
                     changed: Vec::new(),
@@ -170,29 +182,33 @@ impl Materialization {
             Self::Membership(set) => {
                 if topology_changed(&mut set.topology, world) {
                     set.ids = collect_query1_structural_members(world, plan);
-                    set.topology = QueryTopologySnapshot::capture(world, plan);
+                    set.topology.refresh_typed_revisions(world);
                 }
             }
             Self::DeltaMembership(set) => {
-                if set.topology.observed_global_revision() != world.query_topology_revision() {
-                    world.collect_query_delta_entities(
+                let revision = world.query_topology_revision();
+                if set.topology_revision != revision {
+                    if let Some(entity) = world.collect_query_delta_entities(
                         &set.cursor,
                         plan,
                         &mut set.changed,
                         &mut set.changed_reverse,
-                    );
-                    for index in 0..set.changed.len() {
-                        let entity = set.changed[index];
+                    ) {
                         update_delta_entity(set, world, plan, entity);
+                    } else {
+                        for index in 0..set.changed.len() {
+                            let entity = set.changed[index];
+                            update_delta_entity(set, world, plan, entity);
+                        }
                     }
-                    set.topology = QueryTopologySnapshot::capture(world, plan);
+                    set.topology_revision = revision;
                 }
             }
             Self::Result(set) => {
                 if topology_changed(&mut set.topology, world) {
                     set.ids =
                         collect_query1_entities(world, plan, ChangeTick::ZERO, world.change_tick());
-                    set.topology = QueryTopologySnapshot::capture(world, plan);
+                    set.topology.refresh_typed_revisions(world);
                 }
             }
         }
@@ -206,6 +222,21 @@ impl Materialization {
             Self::DeltaMembership(set) => Some((&set.ids, apply_temporal)),
             Self::Result(set) => Some((&set.ids, false)),
         }
+    }
+
+    fn validated_read_ids<'a>(&'a self, plan: &'a ResolvedPlan) -> Option<(&'a [EntityId], bool)> {
+        if let TraversalSource::Exact { ids } = &plan.traversal {
+            // Strict preflight checked every structural predicate, in caller order.
+            // The iterator borrows the world until it releases this slice.
+            return (plan.exact_id_policy == Some(crate::query::ExactIdPolicy::ErrorOnUnavailable))
+                .then(|| {
+                    (
+                        ids.ordered().as_ref(),
+                        !plan.added_indices.is_empty() || !plan.changed_indices.is_empty(),
+                    )
+                });
+        }
+        self.ids_and_temporal_filter(plan)
     }
 }
 
@@ -222,20 +253,25 @@ fn topology_changed(topology: &mut QueryTopologySnapshot, world: &World) -> bool
     }
 }
 
-fn build_reverse(ids: &[EntityId]) -> Vec<Option<usize>> {
+fn build_reverse(ids: &[EntityId]) -> Vec<Option<NonZeroU32>> {
     let Some(max_slot) = ids.iter().map(|entity| entity.slot() as usize).max() else {
         return Vec::new();
     };
     let mut reverse = alloc::vec![None; max_slot + 1];
     for (index, entity) in ids.iter().enumerate() {
-        reverse[entity.slot() as usize] = Some(index);
+        reverse[entity.slot() as usize] = Some(encode_delta_row(index));
     }
     reverse
 }
 
 fn update_delta_entity(set: &mut DeltaSet, world: &World, plan: &ResolvedPlan, entity: EntityId) {
     let slot = entity.slot() as usize;
-    let existing = set.reverse.get(slot).and_then(|index| *index);
+    let existing = set
+        .reverse
+        .get(slot)
+        .copied()
+        .flatten()
+        .map(decode_delta_row);
     let matches = crate::world::query::filter::entity_matches_structural(world, entity, plan);
 
     if let Some(index) = existing {
@@ -248,9 +284,9 @@ fn update_delta_entity(set: &mut DeltaSet, world: &World, plan: &ResolvedPlan, e
         if set.reverse.len() <= slot {
             set.reverse.resize(slot + 1, None);
         }
-        let index = set.ids.len();
+        let row = encode_delta_row(set.ids.len());
         set.ids.push(entity);
-        set.reverse[slot] = Some(index);
+        set.reverse[slot] = Some(row);
     }
 }
 
@@ -258,7 +294,7 @@ fn remove_delta_index(set: &mut DeltaSet, index: usize) {
     let removed = set.ids.swap_remove(index);
     set.reverse[removed.slot() as usize] = None;
     if let Some(&moved) = set.ids.get(index) {
-        set.reverse[moved.slot() as usize] = Some(index);
+        set.reverse[moved.slot() as usize] = Some(encode_delta_row(index));
     }
 }
 
@@ -312,14 +348,16 @@ impl<T: 'static> PreparedQuery1<T> {
         window: QueryWindow<'c>,
     ) -> Result<Query1<'w, 'c, T>, QueryError> {
         self.validate_world(world)?;
-        validate_exact_ids(world, &self.plan)?;
+        validate_exact_availability(world, &self.plan)?;
         let captured_now = world.change_tick();
         let (since, cursor) = window.into_parts(world, self.plan.fingerprint)?;
         self.materialization.refresh(world, &self.plan);
-        let materialized = self.materialization.ids_and_temporal_filter(&self.plan);
+        let materialized = self.materialization.validated_read_ids(&self.plan);
 
         let table_component = match self.plan.traversal {
-            TraversalSource::Table { component_index } => Some(component_index),
+            TraversalSource::Table { component_index } if materialized.is_none() => {
+                Some(component_index)
+            }
             _ => None,
         };
         if let Some(index) = table_component {
@@ -377,7 +415,7 @@ impl<T: 'static> PreparedQuery1<T> {
         f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         self.validate_world(world)?;
-        validate_exact_ids(world, &self.plan)?;
+        validate_exact_availability(world, &self.plan)?;
         let captured_now = world.change_tick();
         let (since, mut cursor) = window.into_parts(world, self.plan.fingerprint)?;
         self.materialization.refresh(world, &self.plan);
@@ -413,14 +451,16 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
     ) -> Result<Query2<'w, 'c, A, B>, QueryError> {
         self.validate_world(world)?;
         self.refresh_physical_plan(world);
-        validate_exact_ids(world, &self.plan)?;
+        validate_exact_availability(world, &self.plan)?;
         let captured_now = world.change_tick();
         let (since, cursor) = window.into_parts(world, self.plan.fingerprint)?;
         self.materialization.refresh(world, &self.plan);
-        let materialized = self.materialization.ids_and_temporal_filter(&self.plan);
+        let materialized = self.materialization.validated_read_ids(&self.plan);
 
         let table_component = match self.plan.traversal {
-            TraversalSource::Table { component_index } => Some(component_index),
+            TraversalSource::Table { component_index } if materialized.is_none() => {
+                Some(component_index)
+            }
             _ => None,
         };
         if let Some(index) = table_component {
@@ -492,7 +532,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
     ) -> Result<(), QueryError> {
         self.validate_world(world)?;
         self.refresh_physical_plan(world);
-        validate_exact_ids(world, &self.plan)?;
+        validate_exact_availability(world, &self.plan)?;
         let captured_now = world.change_tick();
         let (since, mut cursor) = window.into_parts(world, self.plan.fingerprint)?;
         self.materialization.refresh(world, &self.plan);
@@ -520,7 +560,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
     ) -> Result<(), QueryError> {
         self.validate_world(world)?;
         self.refresh_physical_plan(world);
-        validate_exact_ids(world, &self.plan)?;
+        validate_exact_availability(world, &self.plan)?;
         let captured_now = world.change_tick();
         let (since, mut cursor) = window.into_parts(world, self.plan.fingerprint)?;
         self.materialization.refresh(world, &self.plan);
@@ -576,9 +616,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
         };
 
         if !same_traversal(&self.plan.traversal, &traversal) {
-            let mut plan = (*self.plan).clone();
-            plan.traversal = traversal;
-            self.plan = Rc::new(plan);
+            Rc::make_mut(&mut self.plan).traversal = traversal;
         }
         self.driver_revisions = revisions;
     }
@@ -604,7 +642,7 @@ fn same_traversal(left: &TraversalSource, right: &TraversalSource) -> bool {
             },
         ) => left == right,
         (TraversalSource::Exact { ids: left }, TraversalSource::Exact { ids: right }) => {
-            left == right
+            left.ordered() == right.ordered()
         }
         _ => false,
     }
@@ -648,10 +686,10 @@ mod tests {
     fn delta_state(world: &mut World, plan: &ResolvedPlan) -> DeltaSet {
         let ids = collect_query1_structural_members(world, plan);
         let reverse = build_reverse(&ids);
-        let topology = QueryTopologySnapshot::capture(world, plan);
+        let topology_revision = world.query_topology_revision();
         let cursor = world.register_query_delta_cursor();
         DeltaSet {
-            topology,
+            topology_revision,
             ids,
             reverse,
             changed: Vec::new(),
@@ -674,66 +712,70 @@ mod tests {
         world.insert(second, A(2)).expect("A2");
         let third = world.spawn().expect("third");
         world.insert(third, A(3)).expect("A3");
-        world.collect_query_delta_entities(
+        let single = world.collect_query_delta_entities(
             &state.cursor,
             &plan,
             &mut state.changed,
             &mut state.changed_reverse,
         );
+        assert_eq!(single, None);
         let changed = state.changed.clone();
         assert_eq!(changed, alloc::vec![second, third]);
         for entity in changed {
             update_delta_entity(&mut state, &world, &plan, entity);
         }
         assert_eq!(state.ids, alloc::vec![first, second, third]);
-        assert_eq!(state.reverse[second.slot() as usize], Some(1));
+        assert_eq!(
+            state.reverse[second.slot() as usize].map(decode_delta_row),
+            Some(1)
+        );
 
         world.remove::<A>(first).expect("remove");
-        world.collect_query_delta_entities(
+        let single = world.collect_query_delta_entities(
             &state.cursor,
             &plan,
             &mut state.changed,
             &mut state.changed_reverse,
         );
-        let changed = state.changed.clone();
-        assert_eq!(changed, alloc::vec![first]);
-        for entity in changed {
-            update_delta_entity(&mut state, &world, &plan, entity);
-        }
+        assert_eq!(single, Some(first));
+        assert!(state.changed.is_empty());
+        update_delta_entity(&mut state, &world, &plan, single.unwrap());
         assert_eq!(state.ids.len(), 2);
         assert!(state.ids.contains(&second));
         assert!(state.ids.contains(&third));
         assert_eq!(state.reverse[first.slot() as usize], None);
         assert_eq!(
-            state.reverse[second.slot() as usize],
+            state.reverse[second.slot() as usize].map(decode_delta_row),
             state.ids.iter().position(|&entity| entity == second)
         );
 
         world.despawn(second).expect("despawn");
+        // A different slot changes between generations of `second`.
+        world.remove::<A>(third).expect("remove third");
+        world.insert(third, A(3)).expect("restore third");
         let replacement = world.spawn().expect("replacement");
         assert_eq!(replacement.slot(), second.slot());
         world.insert(replacement, A(4)).expect("replacement A");
-        world.collect_query_delta_entities(
+        let single = world.collect_query_delta_entities(
             &state.cursor,
             &plan,
             &mut state.changed,
             &mut state.changed_reverse,
         );
+        assert_eq!(single, None);
         let changed = state.changed.clone();
         // Changes are deduplicated by slot and retain the newest generation.
-        assert_eq!(changed, alloc::vec![replacement]);
+        assert_eq!(changed, alloc::vec![replacement, third]);
         for entity in changed {
             update_delta_entity(&mut state, &world, &plan, entity);
         }
-        assert_eq!(state.ids.len(), 2);
-        assert!(state.ids.contains(&third));
-        assert!(state.ids.contains(&replacement));
+        assert_eq!(state.ids, alloc::vec![third, replacement]);
         assert_eq!(
-            state.reverse[third.slot() as usize],
+            state.reverse[third.slot() as usize].map(decode_delta_row),
             state.ids.iter().position(|&entity| entity == third)
         );
         assert_eq!(
-            state.reverse[replacement.slot() as usize],
+            state.reverse[replacement.slot() as usize].map(decode_delta_row),
             state.ids.iter().position(|&entity| entity == replacement)
         );
     }
@@ -813,6 +855,10 @@ mod tests {
                 .count(),
             0
         );
+        drop(lagging);
+        drop(current);
+        world.insert(entity, A(32)).expect("insert without readers");
+        assert_eq!(world.query_delta_log_len_for_test(), 0);
     }
 
     #[test]
@@ -831,7 +877,10 @@ mod tests {
 
         let mut changed = Vec::new();
         let mut reverse = Vec::new();
-        world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse);
+        assert_eq!(
+            world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse),
+            None
+        );
         assert_eq!(changed, alloc::vec![entity]);
         assert_eq!(cursor.get(), 2);
     }
@@ -855,12 +904,18 @@ mod tests {
         let mut changed = Vec::new();
         let mut reverse = Vec::new();
         cursor.set(0);
-        world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse);
+        assert_eq!(
+            world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse),
+            None
+        );
         assert_eq!(changed, alloc::vec![entity]);
         assert_eq!(cursor.get(), 4);
 
         cursor.set(99);
-        world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse);
+        assert_eq!(
+            world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse),
+            None
+        );
         assert!(changed.is_empty());
         assert_eq!(cursor.get(), 4);
     }
@@ -903,6 +958,10 @@ mod tests {
             alloc::vec![second, first],
             crate::query::ExactIdPolicy::SkipUnavailable,
         );
+        let ordered = [second, first];
+        assert!(
+            alloc::format!("{spec:?}").contains(&alloc::format!("exact_ids: Some({ordered:?})"))
+        );
         let mut query = world
             .prepare_query2::<A, B>(spec, QueryPolicy::Prepared)
             .expect("prepare");
@@ -912,6 +971,10 @@ mod tests {
             .map(|(entity, _, _)| entity)
             .collect();
         assert_eq!(ids, alloc::vec![second, first]);
+        let TraversalSource::Exact { ids: exact } = &query.plan.traversal else {
+            panic!("expected exact traversal");
+        };
+        assert_eq!(alloc::format!("{exact:?}"), alloc::format!("{ids:?}"));
     }
 
     #[test]
@@ -978,6 +1041,8 @@ mod tests {
                 world.insert(entity, B(1)).expect("B");
             }
             world.insert(first, D(1)).expect("D");
+            let d_only = world.spawn().expect("D-only");
+            world.insert(d_only, D(2)).expect("D-only insert");
             let spec = QuerySpec::new();
             let mut query = world
                 .prepare_query2::<B, D>(spec.clone(), QueryPolicy::Prepared)
@@ -989,7 +1054,12 @@ mod tests {
             ));
             let mut before =
                 QueryCursor::from_spec2_start::<B, D>(&mut world, &spec).expect("before cursor");
-            for _ in 0..3 {
+            assert!(query
+                .iter(&mut world, QueryWindow::All)
+                .expect("D driver skips the D-only archetype")
+                .map(|(id, _, _)| id)
+                .eq([first]));
+            for _ in 0..2 {
                 let entity = world.spawn().expect("D-only");
                 world.insert(entity, D(2)).expect("D-only insert");
             }
@@ -1020,15 +1090,23 @@ mod tests {
         {
             let mut world = world();
             let first = world.spawn().expect("first");
+            let blocked = world.spawn().expect("blocked");
             for entity in [
                 first,
+                blocked,
                 world.spawn().expect("a2"),
                 world.spawn().expect("a3"),
             ] {
                 world.insert(entity, A(1)).expect("A");
             }
-            world.insert(first, B(1)).expect("B");
-            let spec = QuerySpec::new();
+            world.insert(first, B(5)).expect("B");
+            world.insert(blocked, B(6)).expect("B");
+            world.insert(blocked, C(1)).expect("exclude from join");
+            let b_only = world.spawn().expect("B-only");
+            world.insert(b_only, B(7)).expect("B");
+            world.insert(b_only, D(1)).expect("B+D archetype");
+            world.remove::<D>(b_only).expect("leave B+D empty");
+            let spec = QuerySpec::new().without::<C>();
             let mut query = world
                 .prepare_query2::<A, B>(spec.clone(), QueryPolicy::Prepared)
                 .expect("prepare sparse/table");
@@ -1039,17 +1117,18 @@ mod tests {
             ));
             let mut before =
                 QueryCursor::from_spec2_start::<A, B>(&mut world, &spec).expect("before cursor");
-            for _ in 0..3 {
-                let entity = world.spawn().expect("B-only");
-                world.insert(entity, B(2)).expect("B-only insert");
-            }
-            assert_eq!(
-                query
-                    .iter(&mut world, QueryWindow::Cursor(&mut before))
-                    .expect("sparse/table before cursor")
-                    .count(),
-                1
-            );
+            assert!(query
+                .iter(&mut world, QueryWindow::All)
+                .expect("table driver")
+                .map(|(id, a, b)| (id, a.0, b.0))
+                .eq([(first, 1, 5)]));
+            let extra = world.spawn().expect("B-only");
+            world.insert(extra, B(2)).expect("B-only insert");
+            assert!(query
+                .iter(&mut world, QueryWindow::Cursor(&mut before))
+                .expect("sparse driver with pre-switch cursor")
+                .map(|(id, a, b)| (id, a.0, b.0))
+                .eq([(first, 1, 5)]));
             let a_index = world.component_index::<A>().expect("A index");
             assert!(matches!(
                 query.plan.traversal,
@@ -1218,7 +1297,10 @@ mod tests {
         update_delta_entity(&mut state, &world, &plan, entity);
 
         assert_eq!(state.ids, before);
-        assert_eq!(state.reverse[entity.slot() as usize], Some(0));
+        assert_eq!(
+            state.reverse[entity.slot() as usize].map(decode_delta_row),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1281,24 +1363,34 @@ mod tests {
     #[test]
     fn mut_read_propagates_callback_errors_without_committing_cursor() {
         let mut world = world();
-        let entity = world.spawn().expect("spawn");
-        world.insert(entity, A(1)).expect("A");
-        world.insert(entity, B(2)).expect("B");
+        for _ in 0..3 {
+            let entity = world.spawn().expect("spawn");
+            world.insert(entity, A(1)).expect("A");
+            world.insert(entity, B(2)).expect("B");
+        }
         let spec = QuerySpec::new().changed::<A>();
         let mut query = world
             .prepare_query2::<A, B>(spec.clone(), QueryPolicy::Prepared)
             .expect("prepare");
         let mut cursor = QueryCursor::from_spec2_start::<A, B>(&mut world, &spec).expect("cursor");
         let before = cursor.since();
+        let start = world.change_tick().raw();
+        let mut visited = 0;
 
         let error = query
             .for_each_mut_read(&mut world, QueryWindow::cursor(&mut cursor), |_, _, _| {
-                Err(QueryError::WrongOwner)
+                visited += 1;
+                if visited == 2 {
+                    Err(QueryError::WrongOwner)
+                } else {
+                    Ok(())
+                }
             })
             .expect_err("callback error");
 
         assert!(matches!(error, QueryError::WrongOwner));
         assert_eq!(cursor.since(), before);
+        assert_eq!(world.change_tick().raw(), start + 2);
     }
 
     #[test]
@@ -1345,20 +1437,12 @@ mod tests {
             &TraversalSource::Table { component_index: 6 }
         ));
         assert!(same_traversal(
-            &TraversalSource::Exact {
-                ids: alloc::vec![first, second]
-            },
-            &TraversalSource::Exact {
-                ids: alloc::vec![first, second]
-            }
+            &TraversalSource::exact(&[first, second]),
+            &TraversalSource::exact(&[first, second])
         ));
         assert!(!same_traversal(
-            &TraversalSource::Exact {
-                ids: alloc::vec![first]
-            },
-            &TraversalSource::Exact {
-                ids: alloc::vec![second]
-            }
+            &TraversalSource::exact(&[first]),
+            &TraversalSource::exact(&[second])
         ));
         assert!(!same_traversal(
             &TraversalSource::All,

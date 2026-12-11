@@ -3,7 +3,7 @@
 //! [`BundleWriter`] routes writes through immediate world mutation, queued commands,
 //! or query-side command enqueue depending on the active spawn path.
 
-use crate::command::{CommandOp, ErasedComponentValue};
+use crate::command::ErasedComponentValue;
 use crate::component::ComponentId;
 use crate::entity::EntityId;
 use crate::world::{World, WorldError};
@@ -108,11 +108,7 @@ pub struct BundleWriter<'w> {
 
 enum BundleTarget<'w> {
     Immediate(&'w mut World),
-    Deferred(&'w mut World),
-    Query {
-        allocator: &'w crate::entity::EntityAllocator,
-        queue: &'w mut crate::command::CommandQueue,
-    },
+    Queued(&'w mut crate::command::CommandQueue),
 }
 
 impl<'w> BundleWriter<'w> {
@@ -123,21 +119,15 @@ impl<'w> BundleWriter<'w> {
         }
     }
 
-    pub(crate) fn deferred(world: &'w mut World, entity: EntityId) -> Self {
-        Self {
-            entity,
-            target: BundleTarget::Deferred(world),
-        }
-    }
-
-    pub(crate) fn query(
-        allocator: &'w crate::entity::EntityAllocator,
+    // Called immediately after target validation or successful reservation. The writer
+    // only borrows the queue: its callback cannot change the allocator or flush commands.
+    pub(crate) fn for_validated_target(
         queue: &'w mut crate::command::CommandQueue,
         entity: EntityId,
     ) -> Self {
         Self {
             entity,
-            target: BundleTarget::Query { allocator, queue },
+            target: BundleTarget::Queued(queue),
         }
     }
 
@@ -145,15 +135,7 @@ impl<'w> BundleWriter<'w> {
     pub fn insert<T: 'static>(&mut self, value: T) -> Result<(), WorldError> {
         match &mut self.target {
             BundleTarget::Immediate(world) => world.insert(self.entity, value).map(|_| ()),
-            BundleTarget::Deferred(world) => {
-                world.ensure_mutable()?;
-                world.ensure_command_target(self.entity)?;
-                world.command_queue_mut().enqueue_insert(self.entity, value)
-            }
-            BundleTarget::Query { allocator, queue } => {
-                ensure_query_target(allocator, self.entity)?;
-                queue.enqueue_insert(self.entity, value)
-            }
+            BundleTarget::Queued(queue) => queue.enqueue_insert(self.entity, value),
         }
     }
 
@@ -166,23 +148,7 @@ impl<'w> BundleWriter<'w> {
             BundleTarget::Immediate(world) => world
                 .insert_dynamic(self.entity, component_id, value)
                 .map(|_| ()),
-            BundleTarget::Deferred(world) => {
-                world.ensure_mutable()?;
-                world.ensure_command_target(self.entity)?;
-                world.validate_component_insert(
-                    self.entity,
-                    component_id.index() as u32,
-                    value.as_ref().type_id(),
-                )?;
-                world.command_queue_mut().push(CommandOp::Insert {
-                    entity: self.entity,
-                    component_index: component_id.index() as u32,
-                    value,
-                });
-                Ok(())
-            }
-            BundleTarget::Query { allocator, queue } => {
-                ensure_query_target(allocator, self.entity)?;
+            BundleTarget::Queued(queue) => {
                 queue.enqueue_dynamic_insert(self.entity, component_id.index(), value)
             }
         }
@@ -191,33 +157,21 @@ impl<'w> BundleWriter<'w> {
     pub(crate) fn insert_tag_id(&mut self, component_id: ComponentId) -> Result<(), WorldError> {
         match &mut self.target {
             BundleTarget::Immediate(world) => world.add_tag_id(self.entity, component_id),
-            BundleTarget::Deferred(world) => {
-                world.ensure_mutable()?;
-                world.ensure_command_target(self.entity)?;
-                world
-                    .command_queue_mut()
-                    .enqueue_tag(self.entity, component_id.index())
-            }
-            BundleTarget::Query { allocator, queue } => {
-                ensure_query_target(allocator, self.entity)?;
-                queue.enqueue_tag(self.entity, component_id.index())
-            }
+            BundleTarget::Queued(queue) => queue.enqueue_tag(self.entity, component_id.index()),
         }
     }
 
     pub(crate) fn world_owner(&self) -> &crate::world::WorldOwner {
         match &self.target {
-            BundleTarget::Immediate(world) | BundleTarget::Deferred(world) => world.owner(),
-            BundleTarget::Query { queue, .. } => queue.owner(),
+            BundleTarget::Immediate(world) => world.owner(),
+            BundleTarget::Queued(queue) => queue.owner(),
         }
     }
 
     pub(crate) fn is_tag_component(&self, component_id: &ComponentId) -> bool {
         match &self.target {
-            BundleTarget::Immediate(world) | BundleTarget::Deferred(world) => {
-                world.is_tag_component(component_id)
-            }
-            BundleTarget::Query { queue, .. } => queue.is_tag_component(component_id.index()),
+            BundleTarget::Immediate(world) => world.is_tag_component(component_id),
+            BundleTarget::Queued(queue) => queue.is_tag_component(component_id.index()),
         }
     }
 
@@ -229,20 +183,9 @@ impl<'w> BundleWriter<'w> {
     #[cfg(test)]
     pub(crate) fn test_world(&mut self) -> &mut World {
         match &mut self.target {
-            BundleTarget::Immediate(world) | BundleTarget::Deferred(world) => world,
-            BundleTarget::Query { .. } => panic!("query bundle writer has no world"),
+            BundleTarget::Immediate(world) => world,
+            BundleTarget::Queued(_) => panic!("query bundle writer has no world"),
         }
-    }
-}
-
-fn ensure_query_target(
-    allocator: &crate::entity::EntityAllocator,
-    entity: EntityId,
-) -> Result<(), WorldError> {
-    if allocator.is_alive(entity) || allocator.is_reserved(entity) {
-        Ok(())
-    } else {
-        Err(WorldError::StaleEntity { entity })
     }
 }
 
@@ -331,8 +274,10 @@ mod tests {
             .expect("commands")
             .spawn()
             .expect("reserve");
-        BundleWriter::deferred(&mut world, entity)
-            .insert(Health(3))
+        world
+            .commands()
+            .unwrap()
+            .insert_bundle(entity, (Health(3),))
             .expect("queue");
         assert!(world.has_pending_commands());
     }
@@ -354,8 +299,10 @@ mod tests {
         dynamic
             .push_entry(health, Some(Box::new(Health(7))))
             .expect("entry");
-        dynamic
-            .write(&mut BundleWriter::deferred(&mut world, entity))
+        world
+            .commands()
+            .unwrap()
+            .insert_bundle(entity, dynamic)
             .expect("deferred dynamic");
 
         let mut wrong = DynamicBundle::new();
@@ -366,9 +313,19 @@ mod tests {
             )
             .expect("wrong entry");
         assert!(matches!(
-            wrong.write(&mut BundleWriter::deferred(&mut world, entity)),
+            world.commands().unwrap().insert_bundle(entity, wrong),
             Err(WorldError::WrongStorageKind { .. })
         ));
+
+        world.discard_commands().expect("release reservation");
+        let health = world.component_id::<Health>().expect("health id");
+        let mut wrong = DynamicBundle::new();
+        wrong.push_entry(health, Some(Box::new(7_u32))).unwrap();
+        assert!(matches!(
+            world.commands().unwrap().insert_bundle(entity, wrong),
+            Err(WorldError::StaleEntity { entity: stale }) if stale == entity
+        ));
+        assert!(!world.has_pending_commands());
     }
 
     #[test]
@@ -407,7 +364,8 @@ mod tests {
             ],
         );
 
-        let mut writer = BundleWriter::query(&world.allocator, &mut queue, entity);
+        world.ensure_command_target(entity).unwrap();
+        let mut writer = BundleWriter::for_validated_target(&mut queue, entity);
         assert_eq!(writer.test_entity(), entity);
         assert!(writer.world_owner().same(world.owner()));
         assert!(!writer.is_tag_component(&health));
@@ -418,10 +376,12 @@ mod tests {
             .expect("dynamic insert");
         writer.insert_tag_id(marker).expect("tag insert");
 
-        let stale = EntityId::from_parts(99, 1);
-        let mut stale_writer = BundleWriter::query(&world.allocator, &mut queue, stale);
+        world.despawn(entity).unwrap();
         assert!(matches!(
-            stale_writer.insert(Health(3)),
+            world
+                .commands()
+                .unwrap()
+                .insert_bundle(entity, (Health(3),)),
             Err(WorldError::StaleEntity { .. })
         ));
     }
@@ -432,6 +392,7 @@ mod tests {
         let mut world = WorldBuilder::new().build().expect("world");
         let entity = world.spawn().expect("entity");
         let mut queue = crate::command::CommandQueue::configured(world.owner.clone(), vec![]);
-        BundleWriter::query(&world.allocator, &mut queue, entity).test_world();
+        world.ensure_command_target(entity).unwrap();
+        BundleWriter::for_validated_target(&mut queue, entity).test_world();
     }
 }

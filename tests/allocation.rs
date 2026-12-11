@@ -359,6 +359,34 @@ fn successful_command_flush_reuses_capacity_after_warmup() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "allocation contracts require --release")]
+fn event_reader_creation_and_fork_are_allocation_free() {
+    let mut builder = WorldBuilder::new();
+    builder
+        .add_event::<Damage>(EventOptions::manual())
+        .expect("register");
+    let mut world = builder.build().expect("build");
+    world.send(Damage(1)).expect("send");
+
+    assert_steady_state_zero_allocations(|| {
+        for start in [EventReaderStart::OldestRetained, EventReaderStart::FromNow] {
+            std::hint::black_box(world.event_reader::<Damage>(start).expect("reader"));
+        }
+    });
+
+    let mut parent = world
+        .event_reader::<Damage>(EventReaderStart::OldestRetained)
+        .expect("parent");
+    assert_eq!(
+        world.read_event(&mut parent).expect("read"),
+        Some(&Damage(1))
+    );
+    assert_steady_state_zero_allocations(|| {
+        std::hint::black_box(parent.fork(&mut world).expect("fork"));
+    });
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "allocation contracts require --release")]
 fn event_send_read_steady_state_is_allocation_free() {
     let mut builder = WorldBuilder::new();
     builder

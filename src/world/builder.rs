@@ -5,7 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::any::TypeId;
+use core::any::{Any, TypeId};
 
 use crate::component::{
     ComponentId, ComponentOptions, ComponentRegistry, RegistrationError, StorageKind,
@@ -19,8 +19,18 @@ use crate::state::State;
 use crate::storage::{table_column_factory, ArchetypeStorage, SparseStore, TableColumnFactory};
 use crate::world::{World, WorldError, WorldEvents, WorldOwner};
 
-type ResourceRegistrar = Box<dyn FnOnce(&mut ResourceStore)>;
-type ResourceSeeder = Box<dyn FnOnce(&mut World) -> Result<(), WorldError>>;
+type ResourceRegistrar = fn(&mut ResourceStore);
+type StateInstaller = Box<dyn FnOnce(&mut World) -> Result<(), WorldError>>;
+
+enum ResourceSeeder {
+    Value(Box<dyn Any>),
+    DeferredState(StateInstaller),
+}
+
+enum ComponentFactory {
+    Sparse(fn() -> SparseStore),
+    Table(TableColumnFactory),
+}
 
 struct ResourceSeed {
     type_id: TypeId,
@@ -49,7 +59,7 @@ fn map_lifecycle_registration_error(error: EventRegistrationError) -> Registrati
 pub struct WorldBuilder {
     owner: WorldOwner,
     registry: ComponentRegistry,
-    sparse_factories: Vec<Option<Box<dyn FnOnce() -> SparseStore>>>,
+    sparse_factories: Vec<Option<fn() -> SparseStore>>,
     table_factories: Vec<Option<TableColumnFactory>>,
     resource_registrars: Vec<ResourceRegistrar>,
     resource_seeds: Vec<ResourceSeed>,
@@ -89,19 +99,16 @@ impl WorldBuilder {
         let id = self
             .registry
             .register_typed::<T>(&self.owner, name, options)?;
-        self.ensure_factory_slots(id.index());
-        if options.storage() == StorageKind::Sparse {
-            if options.is_tag() {
-                self.sparse_factories[id.index()] = Some(Box::new(SparseStore::new_tag));
+        let factory = if options.storage() == StorageKind::Sparse {
+            ComponentFactory::Sparse(if options.is_tag() {
+                SparseStore::new_tag
             } else {
-                self.sparse_factories[id.index()] =
-                    Some(Box::new(|| SparseStore::new_typed::<T>()));
-            }
+                SparseStore::new_typed::<T>
+            })
         } else {
-            self.table_factories[id.index()] = Some(table_column_factory::<T>());
-        }
-        self.register_component_lifecycle(id.index())?;
-        Ok(id)
+            ComponentFactory::Table(table_column_factory::<T>())
+        };
+        self.finish_component(id, factory)
     }
 
     /// Register an untyped tag component identified by `name`.
@@ -109,35 +116,27 @@ impl WorldBuilder {
         let id = self
             .registry
             .register_untyped(&self.owner, name, ComponentOptions::tag())?;
-        self.ensure_factory_slots(id.index());
-        self.sparse_factories[id.index()] = Some(Box::new(SparseStore::new_tag));
-        self.register_component_lifecycle(id.index())?;
-        Ok(id)
+        self.finish_component(id, ComponentFactory::Sparse(SparseStore::new_tag))
     }
 
     /// Reserve a resource slot for `R` without seeding an initial value.
     pub fn register_resource<R: 'static>(&mut self) {
-        self.resource_registrars.push(Box::new(|store| {
+        self.resource_registrars.push(|store| {
             store.register::<R>();
-        }));
+        });
     }
 
     /// Reserve [`State<S>`](crate::state::State) without seeding an initial value.
     pub fn register_state<S: Eq + 'static>(&mut self) {
-        self.resource_registrars.push(Box::new(|store| {
-            store.register_state::<S>();
-        }));
+        self.resource_registrars
+            .push(ResourceStore::register_state::<S>);
     }
 
     /// Registers `R` and installs `value` when the world is built.
     ///
     /// Repeated seeds for the same resource type are last-call-wins.
     pub fn insert_resource<R: 'static>(&mut self, value: R) -> &mut Self {
-        self.register_resource::<R>();
-        self.replace_resource_seed::<R>(Box::new(move |world| {
-            world.insert_resource(value)?;
-            Ok(())
-        }));
+        self.replace_resource_seed::<R>(ResourceSeeder::Value(Box::new(value)));
         self
     }
 
@@ -145,11 +144,12 @@ impl WorldBuilder {
     ///
     /// Repeated seeds for the same state type are last-call-wins.
     pub fn insert_state<S: Eq + 'static>(&mut self, initial: S) -> &mut Self {
-        self.register_state::<S>();
-        self.replace_resource_seed::<State<S>>(Box::new(move |world| {
-            world.insert_resource(State::new(initial))?;
-            Ok(())
-        }));
+        self.replace_resource_seed::<State<S>>(ResourceSeeder::DeferredState(Box::new(
+            move |world| {
+                world.insert_resource(State::new(initial))?;
+                Ok(())
+            },
+        )));
         self
     }
 
@@ -162,67 +162,79 @@ impl WorldBuilder {
     }
 
     /// Materialize storage, resources, events, and seeded values into a [`World`].
-    pub fn build(mut self) -> Result<World, WorldError> {
-        let mut sparse_stores = Vec::with_capacity(self.registry.len());
-        for index in 0..self.registry.len() {
-            let store = self.sparse_factories[index]
-                .take()
-                .map(|factory| factory())
-                .unwrap_or_else(SparseStore::new_empty);
-            sparse_stores.push(store);
-        }
+    pub fn build(self) -> Result<World, WorldError> {
+        // The original full-span factory lookup rejected a registry whose u32 IDs wrapped.
+        assert_eq!(
+            self.registry.len(),
+            self.sparse_factories.len().max(self.table_factories.len())
+        );
+        let sparse_stores = self
+            .sparse_factories
+            .into_iter()
+            .map(|factory| factory.map_or_else(SparseStore::new_empty, |make| make()))
+            .collect();
         let archetypes = ArchetypeStorage::new(self.table_factories);
         let mut resources = ResourceStore::new();
         for registrar in self.resource_registrars {
             registrar(&mut resources);
         }
-        let registry_len = self.event_registry.len();
-        let mut events = WorldEvents {
+        let storage = EventStorage::from_retentions(self.event_registry.retentions());
+        let events = WorldEvents {
             registry: self.event_registry,
-            storage: EventStorage::new(registry_len),
+            storage,
             lifecycle: self.lifecycle_registry,
         };
-        for index in 0..registry_len {
-            let event_id = EventId::new(self.owner.clone(), index as u32);
-            let options = events
-                .registry
-                .options(&event_id)
-                .expect("registered event index has options");
-            events.storage.ensure_channel(index, options.retention());
-        }
-        events.lifecycle.ensure_storage_channels(
-            &mut events.storage,
-            &events.registry,
-            &self.owner,
-        );
         let mut world = World::from_parts(
             self.owner,
-            self.registry,
+            self.registry.seal(),
             sparse_stores,
             archetypes,
             resources,
             events,
         );
         for seed in self.resource_seeds {
-            (seed.seed)(&mut world)?;
+            match seed.seed {
+                ResourceSeeder::DeferredState(install) => install(&mut world)?,
+                ResourceSeeder::Value(value) => {
+                    // Registrars ran first; no scope or mutation can precede seeding.
+                    let index = world
+                        .resources
+                        .index_of(seed.type_id)
+                        .expect("registered seed");
+                    let tick = world.issue_change_tick()?;
+                    world.resources.seed_vacant_at(index, value, tick);
+                }
+            }
         }
         Ok(world)
     }
 
-    fn register_component_lifecycle(
+    fn finish_component(
         &mut self,
-        component_index: usize,
-    ) -> Result<(), RegistrationError> {
+        id: ComponentId,
+        factory: ComponentFactory,
+    ) -> Result<ComponentId, RegistrationError> {
+        let index = id.index();
+        match factory {
+            ComponentFactory::Sparse(make) => {
+                Self::set_factory(&mut self.sparse_factories, index, make)
+            }
+            ComponentFactory::Table(make) => {
+                Self::set_factory(&mut self.table_factories, index, make)
+            }
+        }
         self.lifecycle_registry
-            .register_component(&mut self.event_registry, &self.owner, component_index)
-            .map_err(map_lifecycle_registration_error)
+            .register_component(&mut self.event_registry, &self.owner, index)
+            .map_err(map_lifecycle_registration_error)?;
+        Ok(id)
     }
 
-    fn ensure_factory_slots(&mut self, index: usize) {
-        while self.sparse_factories.len() <= index {
-            self.sparse_factories.push(None);
-            self.table_factories.push(None);
+    fn set_factory<F: Copy>(slots: &mut Vec<Option<F>>, index: usize, factory: F) {
+        // Keep holes below the last real factory; an exact repeat must not truncate the tail.
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
         }
+        slots[index] = Some(factory);
     }
 
     fn replace_resource_seed<R: 'static>(&mut self, seed: ResourceSeeder) {
@@ -234,6 +246,7 @@ impl WorldBuilder {
         {
             existing.seed = seed;
         } else {
+            self.register_resource::<R>();
             self.resource_seeds.push(ResourceSeed { type_id, seed });
         }
     }
@@ -256,7 +269,8 @@ impl WorldBuilder {
 mod tests {
     use super::*;
     use crate::component::ComponentOptions;
-    use crate::event::EventOptions;
+    use crate::event::{EventOptions, EventReaderStart};
+    use crate::operation::StageOperation;
 
     #[test]
     fn default_builder_constructs() {
@@ -276,8 +290,17 @@ mod tests {
         builder
             .add_event::<Tick>(EventOptions::manual())
             .expect("event");
-        let world = builder.build().expect("world");
-        assert!(world.component_id::<TableValue>().is_ok());
+        let mut world = builder.build().expect("world");
+        let entity = world.spawn().expect("spawn");
+        world.insert(entity, TableValue).expect("insert");
+        world.send(Tick).expect("tick");
+        world.clear_frame_events(StageOperation::Update);
+
+        let start = EventReaderStart::OldestRetained;
+        let mut added = world.on_add_reader::<TableValue>(start).expect("added");
+        let mut ticks = world.event_reader::<Tick>(start).expect("ticks");
+        assert!(world.read_event(&mut added).expect("read added").is_none());
+        assert!(world.read_event(&mut ticks).expect("read tick").is_some());
     }
 
     #[test]

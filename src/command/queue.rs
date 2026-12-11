@@ -14,8 +14,12 @@ use crate::world::{Bundle, BundleWriter, FlushError, World, WorldError, WorldOwn
 
 const MAX_RETAINED_COMMAND_BYTES: usize = 256 * 1024;
 
+type Payload = Box<dyn ErasedComponentValue>;
+type Buffers = (Vec<CommandOp>, Vec<Payload>);
+
 pub(crate) struct CommandQueue {
     ops: Vec<CommandOp>,
+    payloads: Vec<Payload>,
     owner: Option<WorldOwner>,
     components: Vec<(Option<TypeId>, bool)>,
     preflight_scratch: PreflightScratch,
@@ -31,7 +35,6 @@ pub(crate) enum CommandOp {
     Insert {
         entity: EntityId,
         component_index: u32,
-        value: Box<dyn ErasedComponentValue>,
     },
     InsertTag {
         entity: EntityId,
@@ -69,6 +72,7 @@ impl CommandQueue {
     pub fn new() -> Self {
         Self {
             ops: Vec::new(),
+            payloads: Vec::new(),
             owner: None,
             components: Vec::new(),
             preflight_scratch: PreflightScratch::default(),
@@ -78,6 +82,7 @@ impl CommandQueue {
     pub(crate) fn configured(owner: WorldOwner, components: Vec<(Option<TypeId>, bool)>) -> Self {
         Self {
             ops: Vec::new(),
+            payloads: Vec::new(),
             owner: Some(owner),
             components,
             preflight_scratch: PreflightScratch::default(),
@@ -89,7 +94,18 @@ impl CommandQueue {
     }
 
     pub fn push(&mut self, op: CommandOp) {
+        debug_assert!(!matches!(op, CommandOp::Insert { .. }));
         self.ops.push(op);
+    }
+
+    pub(crate) fn push_insert(&mut self, entity: EntityId, component_index: u32, value: Payload) {
+        // Acquire the op slot before publishing either length. The final push cannot grow.
+        self.ops.reserve(1);
+        self.payloads.push(value);
+        self.ops.push(CommandOp::Insert {
+            entity,
+            component_index,
+        });
     }
 
     pub(crate) fn owner(&self) -> &WorldOwner {
@@ -123,11 +139,7 @@ impl CommandQueue {
                 component_index: component_index as u32,
             });
         } else {
-            self.ops.push(CommandOp::Insert {
-                entity,
-                component_index: component_index as u32,
-                value: Box::new(value),
-            });
+            self.push_insert(entity, component_index as u32, Box::new(value));
         }
         Ok(())
     }
@@ -148,11 +160,7 @@ impl CommandQueue {
                 name: alloc::format!("component {component_index}"),
             });
         }
-        self.ops.push(CommandOp::Insert {
-            entity,
-            component_index: component_index as u32,
-            value,
-        });
+        self.push_insert(entity, component_index as u32, value);
         Ok(())
     }
 
@@ -200,6 +208,7 @@ impl CommandQueue {
             }
         }
         self.ops.clear();
+        self.payloads.clear();
         self.trim_empty_scratch_to_budget();
         Ok(())
     }
@@ -221,35 +230,46 @@ impl CommandQueue {
         scratch: &mut PreflightScratch,
     ) -> Result<(), FlushError> {
         let mut live = LiveSet::new(world, scratch);
+        let mut payloads = self.payloads.iter();
         for (index, op) in self.ops.iter().enumerate() {
-            if let Err(detail) = op.preflight(&mut live, world) {
+            if let Err(detail) = op.preflight(&mut live, world, &mut payloads) {
                 return Err(FlushError::CommandValidation { index, detail });
             }
         }
+        debug_assert_eq!(payloads.len(), 0);
         Ok(())
     }
 
-    pub fn take_ops(&mut self) -> Vec<CommandOp> {
-        core::mem::take(&mut self.ops)
+    pub fn take_ops(&mut self) -> Buffers {
+        (
+            core::mem::take(&mut self.ops),
+            core::mem::take(&mut self.payloads),
+        )
     }
 
-    pub fn restore_ops(&mut self, ops: Vec<CommandOp>) {
-        debug_assert!(ops.is_empty());
+    pub fn restore_ops(&mut self, (ops, payloads): Buffers) {
+        debug_assert!(ops.is_empty() && payloads.is_empty());
         self.ops = ops;
+        self.payloads = payloads;
         self.trim_empty_scratch_to_budget();
     }
 
-    pub fn truncate(&mut self, len: usize) {
-        self.ops.truncate(len);
+    pub fn truncate(&mut self, (op_len, payload_len): (usize, usize)) {
+        self.ops.truncate(op_len);
+        self.payloads.truncate(payload_len);
+        if self.ops.is_empty() {
+            self.trim_empty_scratch_to_budget();
+        }
     }
 
-    pub fn len(&self) -> usize {
-        self.ops.len()
+    pub fn checkpoint(&self) -> (usize, usize) {
+        (self.ops.len(), self.payloads.len())
     }
 
     fn trim_empty_scratch_to_budget(&mut self) {
         if self.retained_scratch_bytes() > MAX_RETAINED_COMMAND_BYTES {
             self.ops = Vec::new();
+            self.payloads = Vec::new();
             self.preflight_scratch = PreflightScratch::default();
         }
     }
@@ -258,6 +278,11 @@ impl CommandQueue {
         self.ops
             .capacity()
             .saturating_mul(core::mem::size_of::<CommandOp>())
+            .saturating_add(
+                self.payloads
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<Payload>()),
+            )
             .saturating_add(self.preflight_scratch.retained_bytes())
     }
 
@@ -268,7 +293,12 @@ impl CommandQueue {
 }
 
 impl CommandOp {
-    fn preflight(&self, live: &mut LiveSet, world: &World) -> Result<(), String> {
+    fn preflight(
+        &self,
+        live: &mut LiveSet,
+        world: &World,
+        payloads: &mut core::slice::Iter<'_, Payload>,
+    ) -> Result<(), String> {
         match self {
             Self::SpawnReserved { entity } => {
                 if !world.allocator_is_reserved(*entity) {
@@ -287,14 +317,12 @@ impl CommandOp {
             Self::Insert {
                 entity,
                 component_index,
-                value,
             } => {
                 if !live.contains(*entity) {
                     return Err(String::from("insert target is not live in batch"));
                 }
-                world
-                    .validate_component_insert(*entity, *component_index, value.as_ref().type_id())
-                    .map_err(format_world_error)
+                let value = payloads.next().expect("queued insert has payload");
+                world.validate_component_payload(*component_index, value.as_ref().type_id())
             }
             Self::InsertTag {
                 entity,
@@ -303,33 +331,33 @@ impl CommandOp {
                 if !live.contains(*entity) {
                     return Err(String::from("insert target is not live in batch"));
                 }
-                world
-                    .validate_component_insert(*entity, *component_index, TypeId::of::<()>())
-                    .map_err(format_world_error)
+                world.validate_component_payload(*component_index, TypeId::of::<()>())
             }
-            Self::Remove {
-                entity,
-                component_index,
-            } => {
+            Self::Remove { entity, .. } => {
                 if !live.contains(*entity) {
                     return Err(String::from("remove target is not live in batch"));
                 }
-                world
-                    .validate_component_remove(*entity, *component_index)
-                    .map_err(format_world_error)
+                Ok(())
             }
         }
     }
 
-    pub(crate) fn commit(self, world: &mut World, tick: ChangeTick) -> Result<(), WorldError> {
+    pub(crate) fn commit(
+        self,
+        world: &mut World,
+        tick: ChangeTick,
+        payloads: &mut alloc::vec::Drain<'_, Payload>,
+    ) -> Result<(), WorldError> {
         match self {
             Self::SpawnReserved { entity } => world.commit_reserved_spawn(entity, tick),
             Self::Despawn { entity } => world.commit_despawn(entity),
             Self::Insert {
                 entity,
                 component_index,
-                value,
-            } => value.apply_insert(world, entity, component_index, tick),
+            } => payloads
+                .next()
+                .expect("queued insert has payload")
+                .apply_insert(world, entity, component_index, tick),
             Self::InsertTag {
                 entity,
                 component_index,
@@ -344,14 +372,36 @@ impl CommandOp {
 
 #[derive(Default)]
 pub(crate) struct PreflightScratch {
+    base_slot: usize,
     transitions: Vec<u64>,
     touched_slots: Vec<usize>,
 }
 
 impl PreflightScratch {
+    // Grow left by at least the current width (until slot zero), so a descending
+    // run moves existing transitions only a linear number of times in total.
+    fn grow_for(&mut self, slot: usize) -> usize {
+        if self.touched_slots.is_empty() {
+            self.base_slot = slot;
+            self.transitions.clear();
+        } else if slot < self.base_slot {
+            let len = self.transitions.len();
+            let new_base = slot.min(self.base_slot.saturating_sub(len));
+            let shift = self.base_slot - new_base;
+            self.transitions.resize(shift + len, 0);
+            self.transitions.copy_within(..len, shift);
+            self.transitions[..shift.min(len)].fill(0);
+            self.base_slot = new_base;
+            return slot - new_base;
+        }
+        let offset = slot - self.base_slot;
+        self.transitions.resize(offset + 1, 0);
+        offset
+    }
+
     fn reset(&mut self) {
         for slot in self.touched_slots.drain(..) {
-            self.transitions[slot] = 0;
+            self.transitions[slot - self.base_slot] = 0;
         }
     }
 
@@ -382,12 +432,9 @@ impl<'a> LiveSet<'a> {
         if !self.world.owns_entity(entity) {
             return false;
         }
-        let transition = self
-            .scratch
-            .transitions
-            .get(entity.slot() as usize)
-            .copied()
-            .unwrap_or(0);
+        // The window never wraps: a slot below its base subtracts to an out-of-range offset.
+        let offset = (entity.slot() as usize).wrapping_sub(self.scratch.base_slot);
+        let transition = self.scratch.transitions.get(offset).copied().unwrap_or(0);
         if transition >> 1 == u64::from(entity.generation()) {
             transition & 1 != 0
         } else {
@@ -405,13 +452,14 @@ impl<'a> LiveSet<'a> {
 
     fn set(&mut self, entity: EntityId, live: bool) {
         let slot = entity.slot() as usize;
-        if self.scratch.transitions.len() <= slot {
-            self.scratch.transitions.resize(slot + 1, 0);
+        let mut offset = slot.wrapping_sub(self.scratch.base_slot);
+        if offset >= self.scratch.transitions.len() {
+            offset = self.scratch.grow_for(slot);
         }
-        if self.scratch.transitions[slot] == 0 {
+        if self.scratch.transitions[offset] == 0 {
             self.scratch.touched_slots.push(slot);
         }
-        self.scratch.transitions[slot] = (u64::from(entity.generation()) << 1) | u64::from(live);
+        self.scratch.transitions[offset] = (u64::from(entity.generation()) << 1) | u64::from(live);
     }
 }
 
@@ -439,9 +487,12 @@ impl<'w> Commands<'w> {
 
     /// Spawns one entity and queues bundle writes; rolls back reservation on failure.
     pub fn spawn_bundle<B: Bundle>(&mut self, bundle: B) -> Result<EntityId, WorldError> {
-        let queue_len = self.world.command_queue_mut().len();
+        let queue_len = self.world.command_queue_mut().checkpoint();
         let entity = self.spawn()?;
-        match bundle.write(&mut BundleWriter::deferred(self.world, entity)) {
+        match bundle.write(&mut BundleWriter::for_validated_target(
+            self.world.command_queue_mut(),
+            entity,
+        )) {
             Ok(()) => Ok(entity),
             Err(error) => {
                 self.rollback_deferred_spawn(entity, queue_len)?;
@@ -453,7 +504,7 @@ impl<'w> Commands<'w> {
     fn rollback_deferred_spawn(
         &mut self,
         entity: EntityId,
-        queue_len: usize,
+        queue_len: (usize, usize),
     ) -> Result<(), WorldError> {
         self.world.command_queue_mut().truncate(queue_len);
         self.world
@@ -495,8 +546,11 @@ impl<'w> Commands<'w> {
     ) -> Result<(), WorldError> {
         self.world.ensure_mutable()?;
         self.world.ensure_command_target(entity)?;
-        let queue_len = self.world.command_queue_mut().len();
-        match bundle.write(&mut BundleWriter::deferred(self.world, entity)) {
+        let queue_len = self.world.command_queue_mut().checkpoint();
+        match bundle.write(&mut BundleWriter::for_validated_target(
+            self.world.command_queue_mut(),
+            entity,
+        )) {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.world.command_queue_mut().truncate(queue_len);
@@ -504,10 +558,6 @@ impl<'w> Commands<'w> {
             }
         }
     }
-}
-
-fn format_world_error(error: WorldError) -> String {
-    alloc::format!("{error:?}")
 }
 
 fn map_allocator_error(entity: EntityId, error: AllocatorError) -> WorldError {
@@ -556,6 +606,58 @@ mod tests {
     }
 
     #[test]
+    fn malformed_payload_flush_detail_and_rollback() {
+        let mut builder = WorldBuilder::new();
+        let value = builder
+            .register_component::<Health>(ComponentOptions::sparse())
+            .unwrap();
+        let tag = builder.register_tag("tag").unwrap();
+        let mut world = builder.build().unwrap();
+        let live = world.spawn().unwrap();
+        let tick = world.change_tick();
+        for (index, detail) in [
+            (
+                value.index() as u32,
+                r#"WrongStorageKind { name: "component 0" }"#,
+            ),
+            (
+                tag.index() as u32,
+                r#"WrongStorageKind { name: "component 1" }"#,
+            ),
+            (
+                u32::MAX,
+                r#"UnregisteredComponent { name: "component 4294967295" }"#,
+            ),
+        ] {
+            let mut commands = world.commands().unwrap();
+            let reserved = commands.spawn().unwrap();
+            commands.insert(live, Health(7)).unwrap();
+            // Public enqueue rejects malformed inserts before they can reach flush.
+            let queue = world.command_queue_mut();
+            if index == u32::MAX {
+                queue.push(CommandOp::InsertTag {
+                    entity: reserved,
+                    component_index: index,
+                });
+            } else {
+                queue.push_insert(reserved, index, Box::new(123_u32));
+            }
+            assert_eq!(
+                world.flush(),
+                Err(WorldError::Flush(FlushError::CommandValidation {
+                    index: 2,
+                    detail: String::from(detail),
+                }))
+            );
+            assert_eq!(world.change_tick(), tick);
+            assert_eq!(world.command_queue_mut().checkpoint(), (0, 0));
+            assert!(world.get::<Health>(live).unwrap().is_none());
+            assert!(!world.allocator_is_reserved(reserved));
+            assert!(!world.is_alive(reserved));
+        }
+    }
+
+    #[test]
     fn failed_spawn_rollback_reports_generation_exhaustion() {
         let mut world = world_with_health();
         let id = world.commands().unwrap().spawn().unwrap();
@@ -565,7 +667,7 @@ mod tests {
             world
                 .commands()
                 .unwrap()
-                .rollback_deferred_spawn(exhausted, 0),
+                .rollback_deferred_spawn(exhausted, (0, 0)),
             Err(WorldError::Allocator(
                 crate::world::WorldAllocatorError::GenerationOverflow
             ))
@@ -586,11 +688,7 @@ mod tests {
         ));
 
         queue = CommandQueue::new();
-        queue.push(CommandOp::Insert {
-            entity: stale,
-            component_index: 0,
-            value: Box::new(Health(1)),
-        });
+        queue.push_insert(stale, 0, Box::new(Health(1)));
         assert!(matches!(
             preflight(&queue, &world),
             Err(FlushError::CommandValidation { .. })
@@ -637,11 +735,7 @@ mod tests {
         let live = world.spawn().expect("live");
         let mut queue = CommandQueue::new();
         queue.push(CommandOp::Despawn { entity: live });
-        queue.push(CommandOp::Insert {
-            entity: live,
-            component_index: 0,
-            value: Box::new(Health(1)),
-        });
+        queue.push_insert(live, 0, Box::new(Health(1)));
         assert_eq!(
             preflight(&queue, &world),
             Err(FlushError::CommandValidation {
@@ -677,7 +771,6 @@ mod tests {
             map_allocator_error(entity, AllocatorError::SlotRetired),
             WorldError::Allocator(crate::world::WorldAllocatorError::SlotRetired)
         ));
-        assert!(!format_world_error(WorldError::StaleEntity { entity }).is_empty());
         assert!(CommandQueue::default().is_empty());
     }
 
@@ -690,6 +783,31 @@ mod tests {
         let mut live = LiveSet::new(&world, &mut scratch);
         live.insert(entity);
         assert!(live.contains(entity));
+    }
+
+    #[test]
+    fn preflight_scratch_rebases_without_losing_or_replaying_transitions() {
+        let world = WorldBuilder::new().build().expect("world");
+        let id = |slot| EntityId::from_owned_parts(world.owner().token(), slot, 1);
+        let mut scratch = PreflightScratch::default();
+        for base in [32_768, 80_000] {
+            let mut live = LiveSet::new(&world, &mut scratch);
+            live.insert(id(base + 3));
+            live.insert(id(base));
+            for slot in [base - 1, base - 2, base + 1, base - 512] {
+                assert!(!live.contains(id(slot)));
+                live.insert(id(slot));
+            }
+            live.remove(id(base - 1));
+            assert!(!live.contains(id(base - 1)));
+            for slot in [base, base + 3, base - 2, base + 1, base - 512] {
+                assert!(live.contains(id(slot)));
+            }
+            scratch.reset();
+            let live = LiveSet::new(&world, &mut scratch);
+            assert!(!live.contains(id(base)));
+            assert!(!live.contains(id(base - 512)));
+        }
     }
 
     #[test]

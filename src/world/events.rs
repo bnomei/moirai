@@ -11,6 +11,9 @@ use crate::world::{EventReadError, World, WorldError};
 impl World {
     /// Send one instance of registered event `E`.
     pub fn send<E: Clone + 'static>(&mut self, event: E) -> Result<(), WorldError> {
+        if let Some(id) = self.run_guard.single_emit(TypeId::of::<E>(), &self.owner) {
+            return self.events.storage.send(id, event);
+        }
         let event_id = self
             .events
             .registry
@@ -45,7 +48,7 @@ impl World {
         &mut self,
         reader: &'a mut EventReader<E>,
     ) -> Result<Option<&'a E>, EventReadError> {
-        if reader.event_id.validate_owner(&self.owner).is_err() {
+        if !reader.event_id.has_owner(&self.owner) {
             return Err(EventReadError::OwnerMismatch {
                 name: alloc::format!("event {}", reader.event_id.index()),
             });
@@ -187,7 +190,16 @@ impl World {
         if !is_new {
             return Ok(());
         }
-        self.record_component_query_topology(entity, component_index);
+        self.notify_component_added(entity, component_index, true)
+    }
+
+    pub(super) fn notify_component_added(
+        &mut self,
+        entity: crate::entity::EntityId,
+        component_index: usize,
+        prune: bool,
+    ) -> Result<(), WorldError> {
+        self.record_component_query_topology(entity, component_index, prune);
         match self.events.lifecycle.emit_added(
             &mut self.events.storage,
             &self.owner,
@@ -219,7 +231,16 @@ impl World {
         if self.lifecycle_events_suppressed {
             return Ok(());
         }
-        self.record_component_query_topology(entity, component_index);
+        self.notify_component_removed(entity, component_index, true)
+    }
+
+    pub(super) fn notify_component_removed(
+        &mut self,
+        entity: crate::entity::EntityId,
+        component_index: usize,
+        prune: bool,
+    ) -> Result<(), WorldError> {
+        self.record_component_query_topology(entity, component_index, prune);
         match self.events.lifecycle.emit_removed(
             &mut self.events.storage,
             &self.owner,
@@ -266,18 +287,72 @@ mod tests {
     struct Damage(u32);
 
     #[test]
+    fn bulk_notifications_rebase_mid_visit_and_stop_at_failed_send() {
+        for adding in [true, false] {
+            let mut b = WorldBuilder::new();
+            b.register_component::<u8>(ComponentOptions::sparse())
+                .unwrap();
+            b.register_component::<u16>(ComponentOptions::sparse())
+                .unwrap();
+            b.register_component::<u32>(ComponentOptions::sparse())
+                .unwrap();
+            b.register_component::<u64>(ComponentOptions::table())
+                .unwrap();
+            let mut w = b.build().unwrap();
+            let bundle = (0u8, 1u16, 2u32, 3u64);
+            let target = (!adding).then(|| w.spawn_bundle(bundle).unwrap());
+            let first = w.lifecycle_event_id(TypeId::of::<u8>(), adding).unwrap();
+            let second = w.lifecycle_event_id(TypeId::of::<u16>(), adding).unwrap();
+            w.events.storage.clear_channels_for_test();
+            w.events
+                .storage
+                .ensure_channel(second.index(), crate::event::EventRetention::Manual);
+            w.set_event_sequence_for_test(first.index(), 0, true);
+            w.query_delta_next_sequence = u64::MAX - 1;
+            let cursor = w.register_query_delta_cursor();
+
+            let result = match target {
+                None => w.spawn_bundle(bundle).map(|_| ()),
+                Some(e) => w.despawn(e),
+            };
+            assert!(matches!(result, Err(WorldError::UnregisteredEvent { .. })));
+            assert_eq!(cursor.get(), 0);
+            assert_eq!(w.query_delta_next_sequence, 3);
+            assert!(w
+                .query_delta_changes
+                .iter()
+                .map(|c| c.component_index)
+                .eq([0, 1, 2]));
+            let e = w.entity_ids().next().unwrap();
+            assert_eq!(w.get::<u8>(e).unwrap(), Some(&0));
+            assert_eq!(w.get::<u64>(e).unwrap(), Some(&3));
+            if adding {
+                let mut r = w
+                    .on_add_reader::<u16>(EventReaderStart::OldestRetained)
+                    .unwrap();
+                assert_eq!(w.read_event(&mut r).unwrap().unwrap().entity, e);
+            } else {
+                let mut r = w
+                    .on_remove_reader::<u16>(EventReaderStart::OldestRetained)
+                    .unwrap();
+                assert_eq!(w.read_event(&mut r).unwrap().unwrap().entity, e);
+            }
+        }
+    }
+
+    #[test]
     fn event_sequence_exhaustion_closes_channel_and_reader() {
         let mut builder = WorldBuilder::new();
         builder
             .add_event::<Damage>(EventOptions::manual())
             .expect("register");
         let mut world = builder.build().expect("world");
+        set_event_sequence_for_test::<Damage>(&mut world, u64::MAX, false)
+            .expect("registered event");
         let mut reader = world
             .event_reader::<Damage>(EventReaderStart::FromNow)
             .expect("reader");
 
-        set_event_sequence_for_test::<Damage>(&mut world, u64::MAX, false)
-            .expect("registered event");
         assert!(matches!(
             world.send(Damage(1)),
             Err(WorldError::EventChannelClosed)
@@ -382,6 +457,10 @@ mod tests {
             .expect("read after skip")
             .is_none());
 
+        world.lifecycle_events_suppressed = true;
+        assert!(world.remove::<Health>(entity).expect("remove").is_some());
+        assert!(world.read_event(&mut reader).expect("suppressed").is_none());
+        world.lifecycle_events_suppressed = false;
         world
             .emit_component_removed_if(true, entity, 0)
             .expect("emit");

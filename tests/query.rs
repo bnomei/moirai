@@ -21,6 +21,91 @@ struct NonCloneSparse(i32);
 
 struct NonCloneTable(i32);
 
+#[test]
+fn widened_queries_do_not_yield_previously_bound_columns() {
+    type General = for<'a> fn(&'a u8);
+    type Static = fn(&'static u8);
+
+    for (storage, policy) in [
+        (ComponentOptions::table(), QueryPolicy::Prepared),
+        (ComponentOptions::sparse(), QueryPolicy::Membership),
+    ] {
+        let mut builder = WorldBuilder::new();
+        builder.register_component::<General>(storage).unwrap();
+        builder
+            .register_component::<u8>(ComponentOptions::table())
+            .unwrap();
+        let mut world = builder.build().unwrap();
+        for _ in 0..3 {
+            let id = world.spawn().unwrap();
+            world.insert::<General>(id, |_| {}).unwrap();
+            world.insert(id, 42u8).unwrap();
+        }
+        let mut q1 = world
+            .prepare_query1::<General>(QuerySpec::new(), policy)
+            .unwrap();
+        for prefix in [0, 1] {
+            let mut it = q1.iter(&mut world, QueryWindow::All).unwrap();
+            assert_eq!(it.by_ref().take(prefix).count(), prefix);
+            let widened: moirai::Query1<'_, '_, Static> = it;
+            assert_eq!(widened.count(), 0);
+        }
+        let mut q2 = world
+            .prepare_query2::<u8, General>(QuerySpec::new(), policy)
+            .unwrap();
+        let mut it = q2.iter(&mut world, QueryWindow::All).unwrap();
+        assert!(it.next().is_some());
+        let widened: moirai::Query2<'_, '_, u8, Static> = it;
+        assert_eq!(widened.count(), 0);
+    }
+}
+
+#[test]
+fn widened_table_read_stamps_only_a_mutable_column_acquired_before_it() {
+    type General = for<'a> fn(&'a u8);
+    type Static = fn(&'static u8);
+
+    for mutable_first in [false, true] {
+        let mut builder = WorldBuilder::new();
+        if mutable_first {
+            builder
+                .register_component::<u8>(ComponentOptions::table())
+                .unwrap();
+        }
+        builder
+            .register_component::<General>(ComponentOptions::table())
+            .unwrap();
+        if !mutable_first {
+            builder
+                .register_component::<u8>(ComponentOptions::table())
+                .unwrap();
+        }
+        let mut world = builder.build().unwrap();
+        let id = world.spawn().unwrap();
+        world.insert(id, 1u8).unwrap();
+        world.insert::<General>(id, |_| {}).unwrap();
+        let before = world.change_tick();
+        let mut query: moirai::PreparedQuery2<u8, Static> = world
+            .prepare_query2::<u8, General>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+        let result = query.for_each_mut_read(&mut world, QueryWindow::All, |_, _, _| {
+            panic!("a widened read cannot acquire the row")
+        });
+        assert!(matches!(result, Err(QueryError::TraversalAborted { entity, .. }) if entity == id));
+        assert_eq!(world.change_tick().raw(), before.raw() + 1);
+        let mut changed = world
+            .prepare_query1::<u8>(QuerySpec::new().changed::<u8>(), QueryPolicy::Prepared)
+            .unwrap();
+        assert_eq!(
+            changed
+                .iter(&mut world, QueryWindow::Since(before))
+                .unwrap()
+                .count(),
+            usize::from(mutable_first)
+        );
+    }
+}
+
 fn sparse_world() -> World {
     let mut builder = WorldBuilder::new();
     builder
@@ -112,6 +197,68 @@ fn exact_id_duplicates_are_rejected_before_reads_mutation_or_cursor_progress() {
 }
 
 #[test]
+fn exact_id_duplicate_candidates_follow_second_occurrence_and_current_liveness() {
+    let mut world = sparse_world();
+    let live = world.spawn().unwrap();
+    world.insert(live, Position(1)).unwrap();
+    let stale = world.spawn().unwrap();
+    world.despawn(stale).unwrap();
+    let a = world.commands().unwrap().spawn().unwrap();
+    let b = world.commands().unwrap().spawn().unwrap();
+    let spec = QuerySpec::new().exact_ids(
+        vec![stale, a, b, stale, live, b, b, a],
+        ExactIdPolicy::SkipUnavailable,
+    );
+    let mut query = world
+        .prepare_query1::<Position>(spec, QueryPolicy::Prepared)
+        .unwrap();
+    assert_eq!(query.iter(&mut world, QueryWindow::All).unwrap().count(), 1);
+
+    // Both repeated reservations become live, but neither matches the component filter.
+    world.flush().unwrap();
+    assert!(matches!(query.iter(&mut world, QueryWindow::All),
+        Err(QueryError::DuplicateExactId { entity }) if entity == b));
+    world.despawn(b).unwrap();
+    assert!(matches!(query.iter(&mut world, QueryWindow::All),
+        Err(QueryError::DuplicateExactId { entity }) if entity == a));
+    world.despawn(a).unwrap();
+    let ids: Vec<_> = query
+        .iter(&mut world, QueryWindow::All)
+        .unwrap()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids, [live]);
+}
+
+#[test]
+fn exact_id_wrong_owner_and_first_missing_precede_an_earlier_live_duplicate() {
+    let mut world = sparse_world();
+    let live = world.spawn().unwrap();
+    world.insert(live, Position(1)).unwrap();
+    let nonmatching = world.spawn().unwrap();
+    let stale = world.spawn().unwrap();
+    world.despawn(stale).unwrap();
+    let foreign = sparse_world().spawn().unwrap();
+
+    let spec = QuerySpec::new().exact_ids(
+        vec![live, live, nonmatching, stale, foreign],
+        ExactIdPolicy::ErrorOnUnavailable,
+    );
+    assert!(matches!(
+        world.prepare_query1::<Position>(spec, QueryPolicy::Prepared),
+        Err(QueryError::WrongOwner)
+    ));
+    let spec = QuerySpec::new().exact_ids(
+        vec![live, live, nonmatching, stale],
+        ExactIdPolicy::ErrorOnUnavailable,
+    );
+    assert!(
+        matches!(world.prepare_query1::<Position>(spec, QueryPolicy::Prepared),
+        Err(QueryError::MissingExactId { entity }) if entity == nonmatching)
+    );
+}
+
+#[test]
 fn query1_returns_all_entities_with_component() {
     let mut world = sparse_world();
     let a = world.spawn().expect("spawn a");
@@ -144,7 +291,7 @@ fn query_respects_without_list() {
 
     let spec = QuerySpec::new().without::<Enemy>();
     let mut query = world
-        .prepare_query1::<Position>(spec, QueryPolicy::Prepared)
+        .prepare_query1::<Position>(spec.clone(), QueryPolicy::Prepared)
         .expect("prepare");
     let matches: Vec<_> = query
         .iter(&mut world, QueryWindow::All)
@@ -152,6 +299,34 @@ fn query_respects_without_list() {
         .map(|(_, p)| p.0)
         .collect();
     assert_eq!(matches, vec![2]);
+
+    let strict = spec
+        .changed::<Position>()
+        .exact_ids(vec![b, a], ExactIdPolicy::ErrorOnUnavailable);
+    assert!(
+        matches!(world.prepare_query1::<Position>(strict.clone(), QueryPolicy::Prepared),
+        Err(QueryError::MissingExactId { entity }) if entity == a)
+    );
+    world.remove::<Enemy>(a).unwrap();
+    let mut query = world
+        .prepare_query1::<Position>(strict, QueryPolicy::Prepared)
+        .unwrap();
+    assert!(query
+        .iter(&mut world, QueryWindow::All)
+        .unwrap()
+        .map(|(id, _)| id)
+        .eq([b, a]));
+    let since = world.change_tick();
+    world.insert(a, Position(3)).unwrap();
+    assert!(query
+        .iter(&mut world, QueryWindow::Since(since))
+        .unwrap()
+        .map(|(id, _)| id)
+        .eq([a]));
+    world.insert(b, Enemy).unwrap();
+    assert!(
+        matches!(query.iter(&mut world, QueryWindow::Since(since)), Err(QueryError::MissingExactId { entity }) if entity == b)
+    );
 }
 
 #[test]
@@ -354,7 +529,7 @@ fn query_with_tag_filter() {
 
     let spec = QuerySpec::new().with_tag::<Player>();
     let mut query = world
-        .prepare_query1::<Position>(spec, QueryPolicy::Prepared)
+        .prepare_query1::<Position>(spec.clone(), QueryPolicy::Prepared)
         .expect("prepare");
     let matches: Vec<_> = query
         .iter(&mut world, QueryWindow::All)
@@ -362,6 +537,19 @@ fn query_with_tag_filter() {
         .map(|(_, p)| p.0)
         .collect();
     assert_eq!(matches, vec![1]);
+
+    let strict = spec.exact_ids(vec![a, b], ExactIdPolicy::ErrorOnUnavailable);
+    assert!(matches!(
+        world.prepare_query1::<Position>(strict, QueryPolicy::Prepared),
+        Err(QueryError::MissingExactId { entity }) if entity == b
+    ));
+    let excluded = QuerySpec::new()
+        .without_tag::<Player>()
+        .exact_ids(vec![b, a], ExactIdPolicy::ErrorOnUnavailable);
+    assert!(
+        matches!(world.prepare_query1::<Position>(excluded, QueryPolicy::Prepared),
+        Err(QueryError::MissingExactId { entity }) if entity == a)
+    );
 }
 
 #[test]
@@ -599,13 +787,62 @@ fn query_exact_ids_error_on_unavailable() {
     let a = world.spawn().expect("spawn a");
     let missing = world.spawn().expect("spawn missing");
     world.insert(a, Position(1)).expect("insert a");
+    world.insert(missing, Position(2)).expect("insert second");
+    let spec = QuerySpec::new().exact_ids(vec![missing, a], ExactIdPolicy::ErrorOnUnavailable);
+    let mut query = world
+        .prepare_query1::<Position>(spec.clone(), QueryPolicy::Prepared)
+        .expect("prepare");
+    let mut seen = Vec::new();
+    query
+        .for_each_mut(&mut world, QueryWindow::All, |id, _| {
+            seen.push(id);
+            Ok(())
+        })
+        .expect("ordered batch");
+    assert_eq!(seen, [missing, a]);
     world.despawn(missing).expect("despawn");
 
-    let spec = QuerySpec::new().exact_ids(vec![a, missing], ExactIdPolicy::ErrorOnUnavailable);
+    assert!(
+        matches!(query.for_each_mut(&mut world, QueryWindow::All, |_, _| panic!("invalid batch")), Err(QueryError::MissingExactId { entity }) if entity == missing)
+    );
     assert!(matches!(
         world.prepare_query1::<Position>(spec, QueryPolicy::Prepared),
         Err(QueryError::MissingExactId { .. })
     ));
+}
+
+#[test]
+fn current_temporal_pair_skips_reads_and_writes_until_a_new_change() {
+    let mut world = sparse_world();
+    let id = world.spawn().unwrap();
+    world.insert(id, Position(1)).unwrap();
+    world.insert(id, Velocity(2)).unwrap();
+    let spec = QuerySpec::new().changed::<Velocity>();
+    let mut cursor = QueryCursor::from_spec2_now::<Position, Velocity>(&mut world, &spec).unwrap();
+    let mut query = world
+        .prepare_query2::<Position, Velocity>(spec, QueryPolicy::Prepared)
+        .unwrap();
+    let tick = world.change_tick();
+    assert_eq!(
+        query
+            .iter(&mut world, QueryWindow::cursor(&mut cursor))
+            .unwrap()
+            .next(),
+        None
+    );
+    query
+        .for_each_mut_read(&mut world, QueryWindow::cursor(&mut cursor), |_, _, _| {
+            panic!("no change")
+        })
+        .unwrap();
+    assert_eq!(world.change_tick(), tick);
+    world.get_mut::<Velocity>(id).unwrap().unwrap().0 += 1;
+    let rows: Vec<_> = query
+        .iter(&mut world, QueryWindow::cursor(&mut cursor))
+        .unwrap()
+        .map(|(id, _, v)| (id, v.0))
+        .collect();
+    assert_eq!(rows, [(id, 3)]);
 }
 
 #[test]
@@ -1109,6 +1346,56 @@ fn query2_table_primary_uses_table_traversal() {
         .map(|(_, a, b)| (a.0, b.0))
         .collect();
     assert_eq!(matches, vec![(7, 7)]);
+}
+
+#[test]
+fn prepared_table_reads_find_refilled_signatures_in_their_original_order() {
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<Position>(ComponentOptions::table())
+        .unwrap();
+    builder
+        .register_component::<Velocity>(ComponentOptions::table())
+        .unwrap();
+    builder
+        .register_component::<Enemy>(ComponentOptions::table())
+        .unwrap();
+    builder
+        .register_component::<Player>(ComponentOptions::table())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let place = |world: &mut World, mask: i32| {
+        let id = world.spawn().unwrap();
+        if mask & 1 != 0 {
+            world.insert(id, Velocity(mask)).unwrap();
+        }
+        if mask & 2 != 0 {
+            world.insert(id, Enemy).unwrap();
+        }
+        if mask & 4 != 0 {
+            world.insert(id, Player).unwrap();
+        }
+        world.insert(id, Position(mask)).unwrap();
+        id
+    };
+    for mask in 0..8 {
+        let id = place(&mut world, mask);
+        world.despawn(id).unwrap();
+    }
+    let mut query = world
+        .prepare_query2::<Position, Position>(QuerySpec::new(), QueryPolicy::Prepared)
+        .unwrap();
+    assert_eq!(
+        query.iter(&mut world, QueryWindow::All).unwrap().next(),
+        None
+    );
+    let last = place(&mut world, 7);
+    let middle = place(&mut world, 3);
+    assert!(query
+        .iter(&mut world, QueryWindow::All)
+        .unwrap()
+        .map(|(id, a, b)| (id, a.0, b.0))
+        .eq([(middle, 3, 3), (last, 7, 7)]));
 }
 
 #[test]

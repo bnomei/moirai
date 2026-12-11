@@ -42,12 +42,19 @@ fn register_tag_resolves_by_name() {
 }
 
 #[test]
-fn register_untyped_requires_tag() {
+fn untyped_schema_keeps_named_tags_distinct_from_the_unit_component() {
     let mut builder = WorldBuilder::new();
+    for i in 0..32 {
+        builder.register_tag(&format!("team/{i}")).expect("tag");
+    }
     let tag = builder.register_tag("marker").expect("tag");
     let mut world = builder.build().expect("build");
     let entity = world.spawn().expect("spawn");
     assert!(world.add_tag(entity, &tag).expect("add"));
+    assert!(matches!(
+        world.get::<()>(entity),
+        Err(WorldError::UnregisteredComponent { .. })
+    ));
 }
 
 #[test]

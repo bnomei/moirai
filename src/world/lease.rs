@@ -4,6 +4,7 @@
 //! and exposes idle-guard and mutation-poison probes to compiled systems.
 
 use alloc::rc::Weak;
+use alloc::vec::Vec;
 use core::any::TypeId;
 
 use crate::schedule::ExecutionLease;
@@ -14,22 +15,16 @@ impl super::World {
     pub(crate) fn attach_execution_lease_with_locks(
         &mut self,
         lease: Weak<()>,
-        locked_resources: &[TypeId],
+        locked_resources: Vec<TypeId>,
     ) {
+        self.resources.install_lease_locks(locked_resources);
         self.execution_lease = Some(lease);
-        self.lease_locked_resources = locked_resources.to_vec();
-        for type_id in locked_resources {
-            self.resources.lock_type(*type_id);
-        }
     }
 
     pub(crate) fn prune_dead_execution_lease(&mut self) {
         if let Some(weak) = &self.execution_lease {
             if !ExecutionLease::is_weak_alive(weak) {
-                for type_id in &self.lease_locked_resources {
-                    self.resources.unlock_type(*type_id);
-                }
-                self.lease_locked_resources.clear();
+                self.resources.release_lease_locks();
                 self.execution_lease = None;
             }
         }
@@ -61,6 +56,14 @@ impl super::World {
         self.resources.contains_type(type_id)
     }
 
+    pub(crate) fn resource_slot(&self, type_id: TypeId) -> Option<usize> {
+        self.resources.index_of(type_id)
+    }
+
+    pub(crate) fn resource_ticks_at(&self, slot: usize) -> Option<(ChangeTick, ChangeTick)> {
+        self.resources.ticks_at(slot)
+    }
+
     pub(crate) fn resource_type_name(&self, type_id: TypeId) -> Option<&str> {
         self.resources.type_name(type_id)
     }
@@ -80,18 +83,11 @@ impl super::World {
         self.fixed_step
     }
 
-    pub(crate) fn resource_added_tick_for(&self, type_id: TypeId) -> Option<ChangeTick> {
-        self.resources.added_tick_for(type_id).ok().flatten()
+    pub(crate) fn probe_state<S: Eq + 'static>(&self) -> Option<&State<S>> {
+        self.resources.get_optional::<State<S>>()
     }
 
-    pub(crate) fn resource_changed_tick_for(&self, type_id: TypeId) -> Option<ChangeTick> {
-        self.resources.changed_tick_for(type_id).ok().flatten()
-    }
-
-    pub(crate) fn state_current<S: Eq + 'static>(&self) -> Result<Option<&S>, ()> {
-        self.resources
-            .get::<State<S>>()
-            .map_err(|_| ())
-            .map(|state| state.map(|state| state.current()))
+    pub(crate) fn probe_state_at<S: Eq + 'static>(&self, slot: usize) -> Option<&State<S>> {
+        self.resources.get_optional_at::<State<S>>(slot)
     }
 }

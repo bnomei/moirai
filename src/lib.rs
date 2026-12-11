@@ -45,6 +45,7 @@ mod command;
 pub mod diagnostics;
 pub mod event;
 pub mod examples;
+mod hash;
 mod operation;
 pub mod prelude;
 pub mod query;

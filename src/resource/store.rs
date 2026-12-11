@@ -14,10 +14,10 @@ use crate::world::WorldError;
 #[allow(dead_code)]
 pub(crate) struct ResourceStore {
     registered: Vec<TypeId>,
-    registered_names: Vec<String>,
+    registered_names: Vec<&'static str>,
     entries: Vec<Option<ResourceEntry>>,
     locked: Vec<TypeId>,
-    scoped: Option<TypeId>,
+    scoped: Option<usize>,
 }
 
 pub(crate) struct ScopedResource<R> {
@@ -47,6 +47,12 @@ struct ResourceEntry {
     changed: ChangeTick,
 }
 
+impl ResourceEntry {
+    fn get<R: 'static>(&self) -> &R {
+        self.value.downcast_ref().expect("resource type match")
+    }
+}
+
 impl ResourceStore {
     pub fn new() -> Self {
         Self {
@@ -59,13 +65,16 @@ impl ResourceStore {
     }
 
     pub fn register<R: 'static>(&mut self) -> usize {
-        let type_id = TypeId::of::<R>();
+        self.register_type(TypeId::of::<R>(), type_name::<R>())
+    }
+
+    fn register_type(&mut self, type_id: TypeId, name: &'static str) -> usize {
         if let Some(index) = self.registered.iter().position(|id| *id == type_id) {
             return index;
         }
         let index = self.registered.len();
         self.registered.push(type_id);
-        self.registered_names.push(String::from(type_name::<R>()));
+        self.registered_names.push(name);
         self.entries.push(None);
         index
     }
@@ -79,47 +88,30 @@ impl ResourceStore {
     }
 
     pub(crate) fn contains_type(&self, type_id: TypeId) -> bool {
-        self.registered
-            .iter()
-            .position(|id| *id == type_id)
-            .and_then(|index| self.entries.get(index))
-            .map(|entry| entry.is_some())
-            .unwrap_or(false)
+        self.entry_for(type_id).is_some()
     }
 
-    pub fn prepare_insert<R: 'static>(&self) -> Result<(), WorldError> {
+    pub fn accessible_index<R: 'static>(&self) -> Result<usize, WorldError> {
         self.ensure_accessible::<R>()?;
-        self.require_registered::<R>()?;
-        Ok(())
+        self.require_registered::<R>()
     }
 
-    pub fn prepare_mut<R: 'static>(&self) -> Result<bool, WorldError> {
-        self.ensure_accessible::<R>()?;
-        let index = self.require_registered::<R>()?;
-        Ok(self.entries[index].is_some())
+    pub fn is_present_at(&self, index: usize) -> bool {
+        self.entries[index].is_some()
     }
 
-    pub fn prepare_scope<R: 'static>(&self) -> Result<bool, WorldError> {
-        self.ensure_accessible::<R>()?;
+    pub fn scope_index<R: 'static>(&self) -> Result<usize, WorldError> {
         if self.scoped.is_some() {
             return Err(WorldError::ResourceScoped {
                 name: String::from(type_name::<R>()),
             });
         }
-        let index = self.require_registered::<R>()?;
-        Ok(self.entries[index].is_some())
+        self.require_registered::<R>()
     }
 
-    pub fn take_for_scope<R: 'static>(&mut self) -> Result<Option<ScopedResource<R>>, WorldError> {
-        let type_id = TypeId::of::<R>();
-        if self.scoped.is_some() {
-            return Err(WorldError::ResourceScoped {
-                name: String::from(type_name::<R>()),
-            });
-        }
-        let index = self.require_registered::<R>()?;
-        self.scoped = Some(type_id);
-        Ok(self.entries[index].take().map(|entry| {
+    pub fn take_for_scope_at<R: 'static>(&mut self, index: usize) -> Option<ScopedResource<R>> {
+        self.scoped = Some(index);
+        self.entries[index].take().map(|entry| {
             debug_assert!(entry.value.is::<R>());
             ScopedResource {
                 value: entry.value,
@@ -127,7 +119,7 @@ impl ResourceStore {
                 changed: entry.changed,
                 marker: core::marker::PhantomData,
             }
-        }))
+        })
     }
 
     pub fn restore_scope<R: 'static>(
@@ -135,13 +127,14 @@ impl ResourceStore {
         resource: ScopedResource<R>,
         changed: Option<ChangeTick>,
     ) -> Result<(), WorldError> {
-        let type_id = TypeId::of::<R>();
-        if self.scoped != Some(type_id) {
-            return Err(WorldError::ResourceScoped {
+        // The callback may have swapped worlds, including two worlds scoping R
+        // at different slots. Validate and use the current store's active slot.
+        let index = self
+            .scoped
+            .filter(|&slot| self.registered[slot] == TypeId::of::<R>())
+            .ok_or_else(|| WorldError::ResourceScoped {
                 name: String::from(type_name::<R>()),
-            });
-        }
-        let index = self.require_registered::<R>()?;
+            })?;
         self.entries[index] = Some(ResourceEntry {
             value: resource.value,
             added: resource.added,
@@ -151,26 +144,34 @@ impl ResourceStore {
         Ok(())
     }
 
-    pub fn insert<R: 'static>(
-        &mut self,
-        value: R,
-        tick: ChangeTick,
-    ) -> Result<Option<R>, WorldError> {
-        self.ensure_accessible::<R>()?;
-        let index = self.require_registered::<R>()?;
-        let previous_added = self.entries[index].as_ref().map(|entry| entry.added);
-        let previous = self.entries[index].take().map(|entry| {
-            *entry
-                .value
-                .downcast::<R>()
-                .expect("resource type matches registration")
-        });
-        self.entries[index] = Some(ResourceEntry {
-            value: Box::new(value),
-            added: previous_added.unwrap_or(tick),
+    pub(crate) fn seed_vacant_at(&mut self, index: usize, value: Box<dyn Any>, tick: ChangeTick) {
+        debug_assert_eq!(value.as_ref().type_id(), self.registered[index]);
+        let slot = &mut self.entries[index];
+        debug_assert!(slot.is_none());
+        *slot = Some(ResourceEntry {
+            value,
+            added: tick,
             changed: tick,
         });
-        Ok(previous)
+    }
+
+    pub fn insert_at<R: 'static>(&mut self, index: usize, value: R, tick: ChangeTick) -> Option<R> {
+        let slot = &mut self.entries[index];
+        if let Some(entry) = slot.as_mut() {
+            let stored = entry
+                .value
+                .downcast_mut::<R>()
+                .expect("resource type matches registration");
+            let previous = core::mem::replace(stored, value);
+            entry.changed = tick;
+            return Some(previous);
+        }
+        *slot = Some(ResourceEntry {
+            value: Box::new(value),
+            added: tick,
+            changed: tick,
+        });
+        None
     }
 
     pub fn remove<R: 'static>(&mut self) -> Result<Option<R>, WorldError> {
@@ -190,67 +191,45 @@ impl ResourceStore {
     }
 
     pub fn get<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
-        self.ensure_accessible::<R>()?;
-        let index = self.require_registered::<R>()?;
-        Ok(self.entries[index].as_ref().map(|entry| {
-            entry
-                .value
-                .downcast_ref::<R>()
-                .expect("resource type match")
-        }))
+        let index = self.accessible_index::<R>()?;
+        Ok(self.entries[index].as_ref().map(ResourceEntry::get::<R>))
     }
 
-    pub fn get_mut<R: 'static>(&mut self, tick: ChangeTick) -> Result<Option<&mut R>, WorldError> {
-        self.ensure_accessible::<R>()?;
-        let index = self.require_registered::<R>()?;
-        if let Some(entry) = self.entries[index].as_mut() {
-            entry.changed = tick;
-            return Ok(Some(
-                entry
-                    .value
-                    .downcast_mut::<R>()
-                    .expect("resource type match"),
-            ));
-        }
-        Ok(None)
+    pub fn get_optional<R: 'static>(&self) -> Option<&R> {
+        self.entry_for(TypeId::of::<R>())
+            .map(ResourceEntry::get::<R>)
+    }
+
+    pub fn get_optional_at<R: 'static>(&self, slot: usize) -> Option<&R> {
+        // The caller resolved R in this registry. Scoped and vacant entries are None.
+        self.entries[slot].as_ref().map(ResourceEntry::get::<R>)
+    }
+
+    pub fn get_mut_at<R: 'static>(&mut self, index: usize, tick: ChangeTick) -> &mut R {
+        let entry = self.entries[index].as_mut().expect("resource is present");
+        entry.changed = tick;
+        entry
+            .value
+            .downcast_mut::<R>()
+            .expect("resource type match")
     }
 
     pub fn added_tick<R: 'static>(&self) -> Result<Option<ChangeTick>, WorldError> {
-        self.ensure_accessible::<R>()?;
-        let index = self.require_registered::<R>()?;
+        let index = self.accessible_index::<R>()?;
         Ok(self.entries[index].as_ref().map(|entry| entry.added))
     }
 
     pub fn changed_tick<R: 'static>(&self) -> Result<Option<ChangeTick>, WorldError> {
-        self.ensure_accessible::<R>()?;
-        let index = self.require_registered::<R>()?;
+        let index = self.accessible_index::<R>()?;
         Ok(self.entries[index].as_ref().map(|entry| entry.changed))
     }
 
-    pub fn lock<R: 'static>(&mut self) {
-        let type_id = TypeId::of::<R>();
-        if !self.locked.contains(&type_id) {
-            self.locked.push(type_id);
-        }
+    pub(crate) fn install_lease_locks(&mut self, required_resources: Vec<TypeId>) {
+        self.locked = required_resources;
     }
 
-    pub fn unlock<R: 'static>(&mut self) {
-        let type_id = TypeId::of::<R>();
-        if let Some(index) = self.locked.iter().position(|locked| *locked == type_id) {
-            self.locked.swap_remove(index);
-        }
-    }
-
-    pub fn lock_type(&mut self, type_id: TypeId) {
-        if !self.locked.contains(&type_id) {
-            self.locked.push(type_id);
-        }
-    }
-
-    pub fn unlock_type(&mut self, type_id: TypeId) {
-        if let Some(index) = self.locked.iter().position(|locked| *locked == type_id) {
-            self.locked.swap_remove(index);
-        }
+    pub(crate) fn release_lease_locks(&mut self) {
+        self.locked = Vec::new();
     }
 
     pub fn type_name(&self, type_id: TypeId) -> Option<&str> {
@@ -258,50 +237,38 @@ impl ResourceStore {
             .iter()
             .position(|id| *id == type_id)
             .and_then(|index| self.registered_names.get(index))
-            .map(String::as_str)
+            .copied()
     }
 
-    pub fn added_tick_for(&self, type_id: TypeId) -> Result<Option<ChangeTick>, WorldError> {
-        let index = self
-            .registered
-            .iter()
-            .position(|id| *id == type_id)
-            .ok_or_else(|| WorldError::UnregisteredResource {
-                name: String::from("<resource>"),
-            })?;
-        Ok(self.entries[index].as_ref().map(|entry| entry.added))
-    }
-
-    pub fn changed_tick_for(&self, type_id: TypeId) -> Result<Option<ChangeTick>, WorldError> {
-        let index = self
-            .registered
-            .iter()
-            .position(|id| *id == type_id)
-            .ok_or_else(|| WorldError::UnregisteredResource {
-                name: String::from("<resource>"),
-            })?;
-        Ok(self.entries[index].as_ref().map(|entry| entry.changed))
+    pub fn ticks_at(&self, slot: usize) -> Option<(ChangeTick, ChangeTick)> {
+        self.entries[slot].as_ref().map(|e| (e.added, e.changed))
     }
 
     pub fn cancel_scope(&mut self) {
         self.scoped = None;
     }
 
-    fn index_of<R: 'static>(&self) -> Option<usize> {
-        let type_id = TypeId::of::<R>();
+    fn entry_for(&self, type_id: TypeId) -> Option<&ResourceEntry> {
+        // A scoped resource's entry is taken until its guard restores it.
+        self.entries[self.index_of(type_id)?].as_ref()
+    }
+
+    pub fn index_of(&self, type_id: TypeId) -> Option<usize> {
         self.registered.iter().position(|id| *id == type_id)
     }
 
     fn require_registered<R: 'static>(&self) -> Result<usize, WorldError> {
-        self.index_of::<R>()
+        self.index_of(TypeId::of::<R>())
             .ok_or_else(|| WorldError::UnregisteredResource {
                 name: String::from(type_name::<R>()),
             })
     }
 
     fn ensure_accessible<R: 'static>(&self) -> Result<(), WorldError> {
-        let type_id = TypeId::of::<R>();
-        if self.scoped == Some(type_id) {
+        if self
+            .scoped
+            .is_some_and(|slot| self.registered[slot] == TypeId::of::<R>())
+        {
             return Err(WorldError::ResourceScoped {
                 name: String::from(type_name::<R>()),
             });
@@ -333,36 +300,26 @@ mod tests {
     struct Other(i32);
 
     #[test]
-    fn lock_blocks_remove_and_duplicate_lock_is_idempotent() {
+    fn lease_locks_block_removal_until_released() {
         let mut store = ResourceStore::new();
-        store.register::<Score>();
+        let index = store.register::<Score>();
         let tick = ChangeTick::from_raw(1);
-        store.insert(Score(1), tick).expect("insert");
-        store.lock::<Score>();
-        store.lock::<Score>();
+        assert!(store.insert_at(index, Score(1), tick).is_none());
+        store.install_lease_locks(alloc::vec![TypeId::of::<Score>()]);
         assert!(matches!(
             store.remove::<Score>(),
             Err(WorldError::ResourceInUse { .. })
         ));
-        store.unlock::<Score>();
-        assert!(!store.locked.contains(&TypeId::of::<Score>()));
-        store.unlock::<Score>();
+        store.release_lease_locks();
         assert_eq!(store.remove::<Score>().expect("remove"), Some(Score(1)));
-
-        store.lock_type(TypeId::of::<Other>());
-        store.lock_type(TypeId::of::<Other>());
-        assert!(store.locked.contains(&TypeId::of::<Other>()));
-        store.unlock_type(TypeId::of::<Other>());
-        assert!(!store.locked.contains(&TypeId::of::<Other>()));
-        store.unlock_type(TypeId::of::<Other>());
     }
 
     #[test]
     fn tick_helpers_and_default_constructor() {
         let mut default_store = ResourceStore::default();
-        default_store.register::<Score>();
+        let index = default_store.register::<Score>();
         let tick = ChangeTick::from_raw(3);
-        default_store.insert(Score(9), tick).expect("insert");
+        assert!(default_store.insert_at(index, Score(9), tick).is_none());
         assert_eq!(
             default_store.added_tick::<Score>().expect("added"),
             Some(tick)
@@ -372,16 +329,8 @@ mod tests {
             Some(tick)
         );
         let type_id = TypeId::of::<Score>();
-        assert_eq!(
-            default_store.added_tick_for(type_id).expect("added for"),
-            Some(tick)
-        );
-        assert_eq!(
-            default_store
-                .changed_tick_for(type_id)
-                .expect("changed for"),
-            Some(tick)
-        );
+        assert_eq!(default_store.get_optional::<Score>(), Some(&Score(9)));
+        assert_eq!(default_store.ticks_at(index), Some((tick, tick)));
         assert!(default_store
             .type_name(type_id)
             .is_some_and(|name| name.ends_with("Score")));
@@ -398,28 +347,31 @@ mod tests {
     #[test]
     fn scope_restore_and_tick_for_error_paths() {
         let mut store = ResourceStore::new();
-        store.register::<Score>();
+        let index = store.register::<Score>();
         let tick = ChangeTick::from_raw(1);
-        store.insert(Score(1), tick).expect("insert");
-        let _ = store.take_for_scope::<Score>().expect("scope");
+        assert!(store.insert_at(index, Score(1), tick).is_none());
+        let index = store.scope_index::<Score>().expect("scope");
+        let _ = store.take_for_scope_at::<Score>(index);
         assert!(matches!(
-            store.prepare_scope::<Score>(),
+            store.scope_index::<Score>(),
             Err(WorldError::ResourceScoped { .. })
         ));
         assert!(matches!(
-            store.prepare_scope::<Other>(),
+            store.scope_index::<Other>(),
             Err(WorldError::ResourceScoped { .. })
         ));
         assert!(matches!(
-            store.take_for_scope::<Score>(),
+            store.accessible_index::<Score>(),
             Err(WorldError::ResourceScoped { .. })
         ));
+        assert!(store.get_optional::<Score>().is_none());
+        assert!(store.ticks_at(index).is_none());
         store.cancel_scope();
 
         let mut other = ResourceStore::new();
         other.register::<Score>();
-        other.register::<Other>();
-        other.scoped = Some(TypeId::of::<Other>());
+        let index = other.register::<Other>();
+        let _ = other.take_for_scope_at::<Other>(index);
         assert!(matches!(
             other.restore_scope(
                 ScopedResource::<Score> {
@@ -434,17 +386,15 @@ mod tests {
         ));
 
         let mut store = ResourceStore::new();
-        store.register::<Score>();
-        assert!(store
-            .get_mut::<Score>(ChangeTick::from_raw(2))
-            .expect("absent")
-            .is_none());
+        let index = store.register::<Score>();
+        assert!(!store.is_present_at(index));
+        assert!(store.get_optional::<Score>().is_none());
+        assert!(store.get_optional::<i32>().is_none());
+        for id in [TypeId::of::<Score>(), TypeId::of::<i32>()] {
+            assert!(store.index_of(id).and_then(|i| store.ticks_at(i)).is_none());
+        }
         assert!(matches!(
-            store.added_tick_for(TypeId::of::<i32>()),
-            Err(WorldError::UnregisteredResource { .. })
-        ));
-        assert!(matches!(
-            store.changed_tick_for(TypeId::of::<i32>()),
+            store.changed_tick::<i32>(),
             Err(WorldError::UnregisteredResource { .. })
         ));
     }

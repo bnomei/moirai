@@ -22,10 +22,12 @@ pub(crate) use runner::RunOutcome;
 pub use stage::StageId;
 pub use system::{FlushMode, System, SystemId, SystemInitContext, SystemSet};
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::TypeId;
+use core::ops::Range;
 
 use crate::operation::StageOperation;
 use crate::schedule::compiled::CompiledSchedule;
@@ -67,8 +69,8 @@ impl RunContext {
         }
     }
 
-    pub(crate) fn clear_set_cache(&mut self) {
-        self.set_gate_cache.fill(None);
+    pub(crate) fn clear_set_cache(&mut self, range: Range<usize>) {
+        self.set_gate_cache[range].fill(None);
     }
 
     pub(crate) fn set_gate(&mut self, set_index: usize, allowed: bool) {
@@ -258,10 +260,21 @@ pub struct Schedule {
 ///
 /// The plan is schedule-owned through its opaque stage handles. Execution always
 /// follows the compiled stage order, never the caller's input order.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UpdatePlan {
     owner: ScheduleOwner,
     stages: Vec<usize>,
+    pub(crate) execution_order: Box<[usize]>,
+    pub(crate) fixed_stage: Option<usize>,
+}
+
+impl core::fmt::Debug for UpdatePlan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UpdatePlan")
+            .field("owner", &self.owner)
+            .field("stages", &self.stages)
+            .finish()
+    }
 }
 
 impl UpdatePlan {
@@ -337,6 +350,7 @@ impl Schedule {
         stages: impl IntoIterator<Item = StageId>,
     ) -> Result<UpdatePlan, ScheduleError> {
         let mut selected = Vec::new();
+        let mut fixed_stage = None;
         for id in stages {
             id.validate_owner(&self.compiled.owner)?;
             let index = id.index();
@@ -354,11 +368,26 @@ impl Schedule {
             if selected.contains(&index) {
                 return Err(ScheduleError::DuplicateStageInPlan);
             }
+            if stage.descriptor.label == stage::FIXED_UPDATE {
+                fixed_stage = Some(index);
+            }
             selected.push(index);
         }
+
+        let startup = self
+            .update_stage_indices()
+            .iter()
+            .copied()
+            .find(|&index| self.stage_label_at(index) == stage::STARTUP);
+        // Stage indices are assigned in compiled registration order. Keep the
+        // caller's order separately for Debug, which excludes automatic Startup.
+        let mut execution_order: Box<[_]> = selected.iter().copied().chain(startup).collect();
+        execution_order.sort_unstable();
         Ok(UpdatePlan {
             owner: self.compiled.owner.clone(),
             stages: selected,
+            execution_order,
+            fixed_stage,
         })
     }
 
@@ -426,10 +455,6 @@ impl Schedule {
 
     pub(crate) fn update_stage_indices(&self) -> &[usize] {
         &self.compiled.update_stage_order
-    }
-
-    pub(crate) fn plan_contains_stage(&self, plan: &UpdatePlan, stage_index: usize) -> bool {
-        plan.stages.contains(&stage_index)
     }
 
     pub(crate) fn validate_update_plan(&self, plan: &UpdatePlan) -> Result<(), ScheduleError> {
@@ -514,6 +539,20 @@ mod default_tests {
         assert_eq!(
             stage_flush_mode_for_test(&schedule, crate::schedule::stage::RENDER),
             Some(FlushMode::Final)
+        );
+
+        let update = schedule.stage_id(super::stage::UPDATE).expect("update");
+        let fixed = schedule
+            .stage_id(super::stage::FIXED_UPDATE)
+            .expect("fixed");
+        let requested = [update.index(), fixed.index()];
+        let plan = schedule.update_plan([update, fixed]).expect("plan");
+        assert_eq!(
+            alloc::format!("{plan:?}"),
+            alloc::format!(
+                "UpdatePlan {{ owner: {:?}, stages: {requested:?} }}",
+                schedule.compiled.owner
+            )
         );
     }
 }

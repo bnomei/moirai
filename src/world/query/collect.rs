@@ -6,7 +6,10 @@ use crate::entity::EntityId;
 use crate::time::ChangeTick;
 use crate::world::World;
 
-use super::filter::{entity_matches, entity_matches_structural};
+use super::filter::{
+    entity_matches, entity_matches_structural, entity_matches_structural_with_covered,
+    entity_matches_with_covered,
+};
 use super::plan::{ResolvedPlan, TraversalSource};
 
 pub(crate) fn collect_query1_structural_members(
@@ -23,7 +26,12 @@ pub(crate) fn collect_query1_structural_members(
             if let Some(slots) = world.sparse_dense_slots(*component_index) {
                 for &slot in slots {
                     let entity = world.entity_from_slot(slot);
-                    if entity_matches_structural(world, entity, plan) {
+                    if entity_matches_structural_with_covered(
+                        world,
+                        entity,
+                        plan,
+                        core::slice::from_ref(component_index),
+                    ) {
                         out.push(entity);
                     }
                 }
@@ -36,14 +44,19 @@ pub(crate) fn collect_query1_structural_members(
             {
                 for &slot in world.archetype_entity_slots(archetype) {
                     let entity = world.entity_from_slot(slot);
-                    if entity_matches_structural(world, entity, plan) {
+                    if entity_matches_structural_with_covered(
+                        world,
+                        entity,
+                        plan,
+                        core::slice::from_ref(component_index),
+                    ) {
                         out.push(entity);
                     }
                 }
             }
         }
         TraversalSource::Exact { ids } => {
-            for &entity in ids {
+            for &entity in ids.ordered().iter() {
                 if entity_matches_structural(world, entity, plan) {
                     out.push(entity);
                 }
@@ -81,7 +94,14 @@ pub(crate) fn collect_query1_entities_into(
             if let Some(slots) = world.sparse_dense_slots(*component_index) {
                 for &slot in slots {
                     let entity = world.entity_from_slot(slot);
-                    if entity_matches(world, entity, plan, since, captured_now) {
+                    if entity_matches_with_covered(
+                        world,
+                        entity,
+                        plan,
+                        since,
+                        captured_now,
+                        core::slice::from_ref(component_index),
+                    ) {
                         out.push(entity);
                     }
                 }
@@ -94,14 +114,21 @@ pub(crate) fn collect_query1_entities_into(
             {
                 for &slot in slots {
                     let entity = world.entity_from_slot(slot);
-                    if entity_matches(world, entity, plan, since, captured_now) {
+                    if entity_matches_with_covered(
+                        world,
+                        entity,
+                        plan,
+                        since,
+                        captured_now,
+                        core::slice::from_ref(component_index),
+                    ) {
                         out.push(entity);
                     }
                 }
             }
         }
         TraversalSource::Exact { ids } => {
-            for &entity in ids {
+            for &entity in ids.ordered().iter() {
                 if entity_matches(world, entity, plan, since, captured_now) {
                     out.push(entity);
                 }

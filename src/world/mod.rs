@@ -52,6 +52,21 @@ pub(crate) struct WorldEvents {
     pub lifecycle: ComponentLifecycleRegistry,
 }
 
+// The enclosing world supplies the owner, but a lagging reader needs the generation
+// of the edit, not the allocator's current generation for this slot.
+#[derive(Clone, Copy)]
+struct QueryDeltaChange {
+    slot: u32,
+    generation: u32,
+    component_index: u32,
+}
+
+impl QueryDeltaChange {
+    fn entity(self, owner: &WorldOwner) -> EntityId {
+        EntityId::from_owned_parts(owner.token(), self.slot, self.generation)
+    }
+}
+
 /// Live ECS world owning entities, component storage, resources, events, and commands.
 pub struct World {
     owner: WorldOwner,
@@ -68,18 +83,17 @@ pub struct World {
     mutation_poisoned: bool,
     lifecycle_events_suppressed: bool,
     execution_lease: Option<Weak<()>>,
-    lease_locked_resources: Vec<TypeId>,
     fixed_step: Option<crate::time::FixedStep>,
     query_topology_revision: u64,
     query_entity_revision: u64,
     query_component_revisions: Vec<u64>,
-    query_delta_changes: VecDeque<(u64, EntityId, usize)>,
+    query_delta_changes: VecDeque<QueryDeltaChange>,
     query_delta_next_sequence: u64,
     query_delta_cursors: Vec<Weak<Cell<u64>>>,
     membership_caches: Vec<crate::world::query::cache::MembershipCacheSlot>,
     result_caches: Vec<crate::world::query::result_cache::ResultCacheSlot>,
     table_archetype_cache: Vec<Option<alloc::vec::Vec<usize>>>,
-    table_archetype_cache_topology: u64,
+    table_archetype_cache_signature_count: usize,
     query_resolve_scratch: RefCell<crate::world::query::plan_cache::QueryResolveScratch>,
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
 }
@@ -118,7 +132,6 @@ impl World {
             mutation_poisoned: false,
             lifecycle_events_suppressed: false,
             execution_lease: None,
-            lease_locked_resources: Vec::new(),
             fixed_step: None,
             query_topology_revision: 1,
             query_entity_revision: 1,
@@ -129,7 +142,7 @@ impl World {
             membership_caches: Vec::new(),
             result_caches: Vec::new(),
             table_archetype_cache: Vec::new(),
-            table_archetype_cache_topology: 0,
+            table_archetype_cache_signature_count: 0,
             query_resolve_scratch: RefCell::new(
                 crate::world::query::plan_cache::QueryResolveScratch::default(),
             ),
@@ -140,8 +153,6 @@ impl World {
     pub(crate) fn bump_query_topology(&mut self) {
         self.query_topology_revision = self.query_topology_revision.saturating_add(1);
         self.query_entity_revision = self.query_entity_revision.saturating_add(1);
-        self.table_archetype_cache.clear();
-        self.table_archetype_cache_topology = 0;
     }
 
     pub(crate) fn bump_component_query_topology(&mut self, component_index: usize) {
@@ -149,22 +160,50 @@ impl World {
         if let Some(revision) = self.query_component_revisions.get_mut(component_index) {
             *revision = revision.saturating_add(1);
         }
-        self.table_archetype_cache.clear();
-        self.table_archetype_cache_topology = 0;
     }
 
     pub(crate) fn record_component_query_topology(
         &mut self,
         entity: EntityId,
         component_index: usize,
+        prune: bool,
     ) {
         self.bump_component_query_topology(component_index);
-        self.prune_query_delta_changes();
+        if self.query_delta_cursors.is_empty() {
+            return;
+        }
+        if prune {
+            self.prune_query_delta_changes();
+            if self.query_delta_cursors.is_empty() {
+                return;
+            }
+        }
         self.rebase_query_delta_sequences_if_exhausted();
-        let sequence = self.query_delta_next_sequence;
+        self.push_query_delta_change(entity, component_index);
         self.query_delta_next_sequence += 1;
-        self.query_delta_changes
-            .push_back((sequence, entity, component_index));
+    }
+
+    fn push_query_delta_change(&mut self, entity: EntityId, component_index: usize) {
+        debug_assert!(self.owns_entity(entity));
+        self.query_delta_changes.push_back(QueryDeltaChange {
+            slot: entity.slot(),
+            generation: entity.generation(),
+            // Table signatures and command IDs use u32. A built world's sparse
+            // indices also fit: build indexes the factory vector, which is grown
+            // only through a ComponentId (u32). This is not a registry length cap.
+            component_index: u32::try_from(component_index).expect("populated component index"),
+        });
+    }
+
+    fn query_delta_retained_start(&self) -> u64 {
+        // Every successful append advances the edge once. Only a prefix is pruned.
+        self.query_delta_next_sequence - self.query_delta_changes.len() as u64
+    }
+
+    fn query_delta_offset(&self, sequence: u64) -> usize {
+        sequence
+            .min(self.query_delta_next_sequence)
+            .saturating_sub(self.query_delta_retained_start()) as usize
     }
 
     fn rebase_query_delta_sequences_if_exhausted(&mut self) {
@@ -172,17 +211,11 @@ impl World {
             return;
         }
 
-        let retained_start = self
-            .query_delta_changes
-            .front()
-            .map_or(self.query_delta_next_sequence, |(sequence, _, _)| *sequence);
+        let retained_start = self.query_delta_retained_start();
         assert!(
             retained_start != 0,
             "query delta sequence space exhausted while the entire u64 log remains live"
         );
-        for (sequence, _, _) in &mut self.query_delta_changes {
-            *sequence -= retained_start;
-        }
         for cursor in self.query_delta_cursors.iter().filter_map(Weak::upgrade) {
             cursor.set(cursor.get().saturating_sub(retained_start));
         }
@@ -190,28 +223,25 @@ impl World {
     }
 
     fn prune_query_delta_changes(&mut self) {
-        self.query_delta_cursors
-            .retain(|cursor| cursor.strong_count() != 0);
-        let retain_from = self
-            .query_delta_cursors
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|cursor| cursor.get())
-            .min()
-            .unwrap_or(self.query_delta_next_sequence);
-        while self
-            .query_delta_changes
-            .front()
-            .is_some_and(|(sequence, _, _)| *sequence < retain_from)
-        {
-            self.query_delta_changes.pop_front();
-        }
+        let mut retain_from = self.query_delta_next_sequence;
+        self.query_delta_cursors.retain(|cursor| {
+            if let Some(cursor) = cursor.upgrade() {
+                retain_from = retain_from.min(cursor.get());
+                true
+            } else {
+                false
+            }
+        });
+        let consumed = self.query_delta_offset(retain_from);
+        self.query_delta_changes.drain(..consumed);
     }
 
     pub(crate) fn ensure_table_archetypes(&mut self, component_index: usize) -> &[usize] {
-        if self.table_archetype_cache_topology != self.query_topology_revision {
+        // Lists include empty tables; only an appended signature can change them.
+        let count = self.archetypes.signature_count();
+        if self.table_archetype_cache_signature_count != count {
             self.table_archetype_cache.clear();
-            self.table_archetype_cache_topology = self.query_topology_revision;
+            self.table_archetype_cache_signature_count = count;
         }
         if self.table_archetype_cache.len() <= component_index {
             self.table_archetype_cache
@@ -225,10 +255,6 @@ impl World {
             );
         }
         slot.as_deref().expect("table archetype cache initialized")
-    }
-
-    pub(crate) fn run_guard_state(&self) -> guard::RunGuard {
-        self.run_guard.clone()
     }
 
     /// World tick advanced once per compiled schedule pass.
@@ -306,10 +332,7 @@ impl World {
 
         match write_result {
             Ok(()) => {
-                let components = self.component_indices_for(entity);
-                for component_index in components {
-                    self.emit_component_added(entity, component_index, true)?;
-                }
+                self.visit_component_indices(entity, Self::notify_component_added)?;
                 Ok(entity)
             }
             Err(error) => {
@@ -336,14 +359,7 @@ impl World {
     /// Includes entities with no components. A queued spawn is invisible until flush;
     /// a queued despawn remains visible until flush. Slot order is local to this world.
     pub fn entity_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
-        (0..self.allocator.slot_capacity()).filter_map(|slot| {
-            let id = EntityId::from_owned_parts(
-                self.owner.token(),
-                slot as u32,
-                self.allocator.generation_for_slot(slot),
-            );
-            self.is_alive(id).then_some(id)
-        })
+        self.allocator.live_ids()
     }
 
     pub(crate) fn owns_entity(&self, entity: EntityId) -> bool {
@@ -472,17 +488,19 @@ impl World {
     /// Immutable access to component `T` on a live entity.
     pub fn get<T: 'static>(&self, entity: EntityId) -> Result<Option<&T>, WorldError> {
         self.ensure_live_access(entity)?;
-        let component_id = self.component_id::<T>()?;
-        component_id.validate_owner(&self.owner)?;
-        if self.is_tag_component(&component_id) {
+        let index = self.component_index::<T>()?;
+        if self.registry.entry_is_tag(index) {
             return Ok(None);
         }
-        if self.registry.is_table_component(&component_id) {
-            return Ok(self
-                .archetypes
-                .get_table(entity, component_id.index() as u32));
+        if self.registry.entry_is_table(index) {
+            return Ok(self.archetypes.get_table(entity, index as u32));
         }
-        Ok(self.sparse_store::<T>(component_id)?.get(entity))
+        let store =
+            self.typed_sparse_store::<T>(index)
+                .ok_or_else(|| WorldError::WrongStorageKind {
+                    name: String::from(type_name::<T>()),
+                })?;
+        Ok(store.get(entity))
     }
 
     /// Mutable access to component `T` on a live entity.
@@ -498,43 +516,25 @@ impl World {
                 name: String::from(type_name::<T>()),
             });
         }
-        if self.registry.is_table_component(&component_id) {
-            if self
-                .archetypes
-                .get_table::<T>(entity, component_id.index() as u32)
-                .is_none()
-            {
-                return Ok(None);
-            }
-            let tick = self.issue_change_tick()?;
-            return Ok(self
-                .archetypes
-                .get_table_mut(entity, component_id.index() as u32, tick));
-        }
-        self.ensure_sparse_kind(&component_id)?;
         let index = component_id.index();
-        let has_component = match self
-            .sparse_stores
-            .get(index)
-            .and_then(|store| store.typed::<T>())
-        {
-            Some(store) => store.contains(entity),
-            None => {
-                return Err(WorldError::WrongStorageKind {
+        let entry = if self.registry.is_table_component(&component_id) {
+            self.archetypes
+                .table_value_and_changed_mut(entity, index as u32)
+        } else {
+            self.ensure_sparse_kind(&component_id)?;
+            self.sparse_stores
+                .get_mut(index)
+                .and_then(|store| store.typed_mut::<T>())
+                .ok_or_else(|| WorldError::WrongStorageKind {
                     name: String::from(type_name::<T>()),
-                });
-            }
+                })?
+                .value_and_changed_mut(entity)
         };
-        if !has_component {
+        let Some((value, changed)) = entry else {
             return Ok(None);
-        }
-        let tick = self.issue_change_tick()?;
-        Ok(self
-            .sparse_stores
-            .get_mut(index)
-            .and_then(|store| store.typed_mut::<T>())
-            .expect("typed sparse store checked above")
-            .get_mut_with_tick(entity, tick))
+        };
+        *changed = Self::issue_tick(&mut self.change_tick, &mut self.mutation_poisoned)?.raw();
+        Ok(Some(value))
     }
 
     /// Remove component `T` from `entity`, returning the stored value when present.
@@ -663,12 +663,17 @@ impl World {
         &self,
         index: usize,
     ) -> Result<&TypedSparseStorage<T>, crate::query::QueryError> {
-        self.sparse_stores
-            .get(index)
-            .and_then(|store| store.typed::<T>())
+        self.typed_sparse_store(index)
             .ok_or_else(|| crate::query::QueryError::WrongStorageKind {
                 name: alloc::format!("component {index}"),
             })
+    }
+
+    pub(crate) fn typed_sparse_store<T: 'static>(
+        &self,
+        index: usize,
+    ) -> Option<&TypedSparseStorage<T>> {
+        self.sparse_stores.get(index)?.typed()
     }
 
     fn archetype_has_component(&self, entity: EntityId, component_index: u32) -> bool {
@@ -680,20 +685,21 @@ impl World {
     }
 
     pub(crate) fn commit_command_ops(&mut self, tick: ChangeTick) -> Result<usize, WorldError> {
-        let mut ops = self.command_queue.take_ops();
+        let (mut ops, mut payloads) = self.command_queue.take_ops();
         let count = ops.len();
         let result = {
             let mut drained = ops.drain(..);
+            let mut values = payloads.drain(..);
             let mut result = Ok(count);
             for op in drained.by_ref() {
-                if let Err(error) = op.commit(self, tick) {
+                if let Err(error) = op.commit(self, tick, &mut values) {
                     result = Err(error);
                     break;
                 }
             }
             result
         };
-        self.command_queue.restore_ops(ops);
+        self.command_queue.restore_ops((ops, payloads));
         result
     }
 
@@ -728,40 +734,26 @@ impl World {
         self.collect_live_entities_from_slots(out);
     }
 
-    pub(crate) fn validate_component_insert(
+    pub(crate) fn validate_component_payload(
         &self,
-        entity: EntityId,
         component_index: u32,
         type_id: TypeId,
-    ) -> Result<(), WorldError> {
-        self.ensure_command_target(entity)?;
-        let component_id = ComponentId::new(self.owner.clone(), component_index);
-        component_id.validate_owner(&self.owner)?;
-        if self.is_tag_component(&component_id) {
-            if type_id != TypeId::of::<()>() {
-                return Err(WorldError::WrongStorageKind {
-                    name: format!("component {component_index}"),
-                });
-            }
-            return Ok(());
-        }
-        if type_id != self.expected_type_id(component_index)? {
-            return Err(WorldError::WrongStorageKind {
-                name: format!("component {component_index}"),
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_component_remove(
-        &self,
-        entity: EntityId,
-        component_index: u32,
-    ) -> Result<(), WorldError> {
-        self.ensure_command_target(entity)?;
-        let component_id = ComponentId::new(self.owner.clone(), component_index);
-        component_id.validate_owner(&self.owner)?;
-        Ok(())
+    ) -> Result<(), String> {
+        let index = component_index as usize;
+        let expected = if self.registry.entry_is_tag(index) {
+            Some(TypeId::of::<()>())
+        } else {
+            self.registry.type_id_for_index(index)
+        };
+        let kind = match expected {
+            Some(expected) if expected == type_id => return Ok(()),
+            Some(_) => "WrongStorageKind",
+            None => "UnregisteredComponent",
+        };
+        // Match WorldError's Debug detail; this generated name never needs escaping.
+        Err(format!(
+            r#"{kind} {{ name: "component {component_index}" }}"#
+        ))
     }
 
     pub(crate) fn commit_reserved_spawn(
@@ -956,23 +948,8 @@ impl World {
     }
 
     fn remove_all_components(&mut self, entity: EntityId) -> Result<(), WorldError> {
-        let sparse_removals = self
-            .sparse_stores
-            .iter()
-            .enumerate()
-            .filter_map(|(index, store)| store.contains_entity(entity).then_some(index))
-            .collect::<Vec<_>>();
-        let table_removals = self
-            .archetypes
-            .table_component_indices(entity)
-            .into_iter()
-            .map(|index| index as usize)
-            .collect::<Vec<_>>();
-        for index in sparse_removals {
-            self.emit_component_removed(entity, index)?;
-        }
-        for index in table_removals {
-            self.emit_component_removed(entity, index)?;
+        if !self.lifecycle_events_suppressed {
+            self.visit_component_indices(entity, Self::notify_component_removed)?;
         }
         for store in &mut self.sparse_stores {
             store.remove_entity(entity);
@@ -981,28 +958,27 @@ impl World {
         Ok(())
     }
 
-    fn component_indices_for(&self, entity: EntityId) -> Vec<usize> {
-        let mut indices = self
-            .sparse_stores
-            .iter()
-            .enumerate()
-            .filter_map(|(index, store)| store.contains_entity(entity).then_some(index))
-            .collect::<Vec<_>>();
-        indices.extend(
-            self.archetypes
-                .table_component_indices(entity)
-                .into_iter()
-                .map(|index| index as usize),
-        );
-        indices
-    }
-
-    fn expected_type_id(&self, component_index: u32) -> Result<TypeId, WorldError> {
-        self.registry
-            .type_id_for_index(component_index as usize)
-            .ok_or_else(|| WorldError::UnregisteredComponent {
-                name: format!("component {component_index}"),
-            })
+    // Lifecycle emission updates event channels and query revisions, never membership.
+    fn visit_component_indices(
+        &mut self,
+        entity: EntityId,
+        mut emit: impl FnMut(&mut Self, EntityId, usize, bool) -> Result<(), WorldError>,
+    ) -> Result<(), WorldError> {
+        // Only lifecycle payloads are sent here, with no user callbacks or component
+        // drops between sends. No reader can advance or disappear between indices.
+        let mut first = true;
+        for index in 0..self.sparse_stores.len() {
+            if self.sparse_stores[index].contains_entity(entity) {
+                emit(self, entity, index, first)?;
+                first = false;
+            }
+        }
+        for pos in 0..self.archetypes.table_component_indices(entity).len() {
+            let index = self.archetypes.table_component_indices(entity)[pos];
+            emit(self, entity, index as usize, first)?;
+            first = false;
+        }
+        Ok(())
     }
 
     fn collect_live_entities_from_slots(&self, out: &mut Vec<EntityId>) {
@@ -1055,10 +1031,17 @@ impl World {
     }
 
     fn issue_change_tick(&mut self) -> Result<ChangeTick, WorldError> {
-        match self.change_tick.issue() {
+        Self::issue_tick(&mut self.change_tick, &mut self.mutation_poisoned)
+    }
+
+    fn issue_tick(
+        change_tick: &mut ChangeTick,
+        poisoned: &mut bool,
+    ) -> Result<ChangeTick, WorldError> {
+        match change_tick.issue() {
             Ok(tick) => Ok(tick),
             Err(ChangeTickError::Exhausted) => {
-                self.mutation_poisoned = true;
+                *poisoned = true;
                 Err(WorldError::ChangeTickExhausted)
             }
         }
@@ -1352,6 +1335,53 @@ mod tests {
     }
 
     #[test]
+    fn get_mut_stamps_only_successful_access_for_both_storage_kinds() {
+        for options in [ComponentOptions::table(), ComponentOptions::sparse()] {
+            let mut builder = WorldBuilder::new();
+            let index = builder
+                .register_component::<i32>(options)
+                .expect("register")
+                .index();
+            let mut world = builder.build().expect("build");
+            let hit = world.spawn().expect("spawn");
+            let miss = world.spawn().expect("spawn");
+            world.insert(hit, 42_i32).expect("insert");
+            let added = world.change_tick();
+            assert_eq!(
+                world.get_mut::<i32>(hit).expect("lookup").as_deref(),
+                Some(&42)
+            );
+            let stamp = ChangeTick::from_raw(added.raw() + 1);
+            assert_eq!(world.change_tick(), stamp);
+            assert_eq!(world.component_changed_tick(hit, index), Some(stamp));
+            assert_eq!(world.component_added_tick(hit, index), Some(added));
+
+            let max = ChangeTick::from_raw(u64::MAX);
+            world.set_change_tick_for_test(max);
+            assert!(world.get_mut::<i32>(miss).expect("absent").is_none());
+            assert_eq!(world.change_tick(), max);
+            assert!(!world.is_mutation_poisoned());
+            assert_eq!(
+                world.get_mut::<i32>(hit),
+                Err(WorldError::ChangeTickExhausted)
+            );
+            assert!(world.is_mutation_poisoned());
+            assert_eq!(world.change_tick(), max);
+            assert_eq!(world.get::<i32>(hit).expect("read"), Some(&42));
+            assert_eq!(world.component_changed_tick(hit, index), Some(stamp));
+            assert_eq!(world.component_added_tick(hit, index), Some(added));
+            assert_eq!(
+                world.get_mut::<i32>(miss),
+                Err(WorldError::ChangeTickExhausted)
+            );
+            assert_eq!(
+                world.get_mut::<u8>(hit),
+                Err(WorldError::ChangeTickExhausted)
+            );
+        }
+    }
+
+    #[test]
     fn component_ticks_track_sparse_table_and_tag() {
         let mut builder = WorldBuilder::new();
         builder
@@ -1461,35 +1491,6 @@ mod tests {
         world.insert(a, Marker(1)).expect("a");
         world.insert(b, Marker(2)).expect("b");
         assert_eq!(world.len_sparse::<Marker>().expect("len"), 2);
-    }
-
-    #[test]
-    fn validate_component_insert_rejects_value_on_tag() {
-        use core::any::TypeId;
-
-        let mut builder = WorldBuilder::new();
-        let tag = builder
-            .register_component::<Player>(ComponentOptions::tag())
-            .expect("tag");
-        let mut world = builder.build().expect("build");
-        let entity = world.spawn().expect("spawn");
-        assert!(matches!(
-            world.validate_component_insert(entity, tag.index() as u32, TypeId::of::<Marker>()),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
-    }
-
-    #[test]
-    fn validate_component_insert_rejects_type_mismatch() {
-        use core::any::TypeId;
-
-        let mut world = test_world();
-        let entity = world.spawn().expect("spawn");
-        let marker_index = world.registry_id_of::<Marker>().expect("id").index() as u32;
-        assert!(matches!(
-            world.validate_component_insert(entity, marker_index, TypeId::of::<Other>()),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
     }
 
     #[test]
@@ -1813,15 +1814,6 @@ mod tests {
     }
 
     #[test]
-    fn expected_type_id_rejects_unregistered_index() {
-        let world = test_world();
-        assert!(matches!(
-            world.expected_type_id(99),
-            Err(WorldError::UnregisteredComponent { .. })
-        ));
-    }
-
-    #[test]
     fn commit_remove_sparse_missing_entity_is_noop() {
         let mut world = test_world();
         let entity = world.spawn().expect("spawn");
@@ -1928,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_sparse_store_reports_wrong_kind_on_insert_and_get_mut() {
+    fn corrupted_sparse_store_reports_wrong_kind_on_read_and_write() {
         use crate::storage::SparseStore;
 
         let mut world = test_world();
@@ -1937,6 +1929,10 @@ mod tests {
         world.sparse_stores[index] = SparseStore::new_tag();
         assert!(matches!(
             world.insert(entity, Marker(1)),
+            Err(WorldError::WrongStorageKind { .. })
+        ));
+        assert!(matches!(
+            world.get::<Marker>(entity),
             Err(WorldError::WrongStorageKind { .. })
         ));
         assert!(matches!(
@@ -2011,20 +2007,35 @@ mod tests {
     }
 
     #[test]
-    fn lock_resource_blocks_remove_while_locked() {
+    fn required_resource_stays_locked_until_dead_lease_is_pruned() {
+        use crate::{stage, ScheduleBuilder, System};
+
         #[derive(Debug, PartialEq)]
         struct Score(i32);
 
         let mut builder = WorldBuilder::new();
-        builder.register_resource::<Score>();
+        builder.insert_resource(Score(1));
         let mut world = builder.build().expect("build");
-        world.insert_resource(Score(1)).expect("seed");
-        world.lock_resource::<Score>();
+        let mut builder = ScheduleBuilder::standard();
+        builder
+            .add_system(System::new("score", stage::UPDATE, |_, _| {}).requires_resource::<Score>())
+            .expect("add");
+        let schedule = builder.build(&mut world).expect("schedule");
+        world.prune_dead_execution_lease();
         assert!(matches!(
             world.remove_resource::<Score>(),
             Err(WorldError::ResourceInUse { .. })
         ));
-        world.unlock_resource::<Score>();
+        drop(schedule);
+        assert!(matches!(
+            world.remove_resource::<Score>(),
+            Err(WorldError::ResourceInUse { .. })
+        ));
+        world.prune_dead_execution_lease();
+        assert_eq!(
+            world.remove_resource::<Score>().expect("remove"),
+            Some(Score(1))
+        );
     }
 
     #[test]

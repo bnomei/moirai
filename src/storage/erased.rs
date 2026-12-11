@@ -44,12 +44,12 @@ impl<T: 'static> TypedSparseStorage<T> {
         self.set.get(entity)
     }
 
-    pub fn get_mut_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> Option<&mut T> {
-        self.set.get_mut_with_tick(entity, tick)
+    pub(crate) fn value_and_changed_mut(&mut self, entity: EntityId) -> Option<(&mut T, &mut u64)> {
+        self.set.value_and_changed_mut(entity)
     }
 
-    pub fn contains(&self, entity: EntityId) -> bool {
-        self.set.contains_slot(entity)
+    pub fn get_mut_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> Option<&mut T> {
+        self.set.get_mut_with_tick(entity, tick)
     }
 
     pub fn remove(&mut self, entity: EntityId) -> Option<T> {
@@ -116,59 +116,65 @@ impl<T: 'static> ErasedSparseStorage for TypedSparseStorage<T> {
 /// Sparse tag-marker storage backed by unit payloads in a [`SparseSet`].
 #[allow(dead_code)]
 pub(crate) struct TagSparseStorage {
-    set: SparseSet<()>,
+    // None means registered but never populated. Retain the set after the last removal.
+    set: Option<Box<SparseSet<()>>>,
 }
 
 #[allow(dead_code)]
 impl TagSparseStorage {
     pub fn new() -> Self {
-        Self {
-            set: SparseSet::new(),
-        }
+        Self { set: None }
     }
 
     pub fn insert_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> bool {
-        self.set.insert_with_tick(entity, (), tick).is_none()
+        self.set
+            .get_or_insert_with(Box::default)
+            .insert_with_tick(entity, (), tick)
+            .is_none()
     }
 
     pub fn contains(&self, entity: EntityId) -> bool {
-        self.set.contains_slot(entity)
+        self.set
+            .as_ref()
+            .is_some_and(|set| set.contains_slot(entity))
     }
 
     pub fn remove(&mut self, entity: EntityId) -> bool {
-        self.set.remove(entity).is_some()
+        self.set
+            .as_mut()
+            .is_some_and(|set| set.remove(entity).is_some())
     }
 
     pub fn len(&self) -> usize {
-        self.set.len()
+        self.set.as_deref().map_or(0, SparseSet::len)
     }
 
     pub fn added_tick(&self, entity: EntityId) -> Option<ChangeTick> {
-        let dense_idx = self.set.dense_index(entity)?;
-        self.set.added_tick(dense_idx)
+        let set = self.set.as_deref()?;
+        set.added_tick(set.dense_index(entity)?)
     }
 
     pub fn changed_tick(&self, entity: EntityId) -> Option<ChangeTick> {
-        let dense_idx = self.set.dense_index(entity)?;
-        self.set.changed_tick(dense_idx)
+        let set = self.set.as_deref()?;
+        set.changed_tick(set.dense_index(entity)?)
     }
 
     pub fn dense_slots(&self) -> &[u32] {
-        self.set.dense_slots()
+        self.set.as_deref().map_or(&[], SparseSet::dense_slots)
     }
 }
 
 impl ErasedSparseStorage for TagSparseStorage {
     fn remove_entity(&mut self, entity: EntityId) {
-        let _ = self.set.remove(entity);
+        self.remove(entity);
     }
 
     fn contains_entity(&self, entity: EntityId) -> bool {
-        self.set.contains_slot(entity)
+        self.contains(entity)
     }
 
     fn len(&self) -> usize {
-        self.set.len()
+        TagSparseStorage::len(self)
     }
 
     fn added_tick(&self, entity: EntityId) -> Option<ChangeTick> {
@@ -180,7 +186,7 @@ impl ErasedSparseStorage for TagSparseStorage {
     }
 
     fn dense_slots(&self) -> &[u32] {
-        self.set.dense_slots()
+        TagSparseStorage::dense_slots(self)
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -189,12 +189,20 @@ impl SystemSet {
     pub fn label(&self) -> &str {
         &self.label
     }
+
+    pub(super) fn into_boxed_label(self) -> Box<str> {
+        self.label.into_boxed_str()
+    }
 }
 
 /// Authoring-time system node: stage placement, ordering, conditions, and event roles.
 pub struct System {
+    pub(super) stage_label: String,
+    pub(super) data: SystemData,
+}
+
+pub(super) struct SystemData {
     pub(crate) name: String,
-    pub(crate) stage_label: String,
     pub(crate) body: SystemBodySource,
     pub(crate) enabled: bool,
     pub(crate) flush_mode: FlushMode,
@@ -299,62 +307,65 @@ impl System {
         stage: impl Into<String>,
         body: SystemBodySource,
     ) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
             stage_label: stage.into(),
-            body,
-            enabled: true,
-            flush_mode: FlushMode::Final,
-            before: Vec::new(),
-            after: Vec::new(),
-            before_sets: Vec::new(),
-            after_sets: Vec::new(),
-            in_set: None,
-            conditions: Vec::new(),
-            required_resources: Vec::new(),
-            event_roles: Vec::new(),
+            data: SystemData {
+                name,
+                body,
+                enabled: true,
+                flush_mode: FlushMode::Final,
+                before: Vec::new(),
+                after: Vec::new(),
+                before_sets: Vec::new(),
+                after_sets: Vec::new(),
+                in_set: None,
+                conditions: Vec::new(),
+                required_resources: Vec::new(),
+                event_roles: Vec::new(),
+            },
         }
     }
 
     /// Runs before the named system within the same stage.
     pub fn before(mut self, label: impl Into<String>) -> Self {
-        self.before.push(label.into());
+        self.data.before.push(label.into());
         self
     }
 
     /// Runs after the named system within the same stage.
     pub fn after(mut self, label: impl Into<String>) -> Self {
-        self.after.push(label.into());
+        self.data.after.push(label.into());
         self
     }
 
     /// Runs before every system in the set that shares this stage.
     pub fn before_set(mut self, set: &SystemSet) -> Self {
-        self.before_sets.push(set.label.clone());
+        self.data.before_sets.push(set.label.clone());
         self
     }
 
     /// Runs after every system in the set that shares this stage.
     pub fn after_set(mut self, set: &SystemSet) -> Self {
-        self.after_sets.push(set.label.clone());
+        self.data.after_sets.push(set.label.clone());
         self
     }
 
     /// Membership for set-level ordering edges and shared run-if gates.
     pub fn in_set(mut self, set: &SystemSet) -> Self {
-        self.in_set = Some(set.label.clone());
+        self.data.in_set = Some(set.label.clone());
         self
     }
 
     /// Skips the system body when the condition evaluates false.
     pub fn run_if(mut self, condition: Condition) -> Self {
-        self.conditions.push(condition);
+        self.data.conditions.push(condition);
         self
     }
 
     /// Build fails unless the resource is present; attaches a world lease lock.
     pub fn requires_resource<R: 'static>(mut self) -> Self {
-        self.required_resources.push(TypeId::of::<R>());
+        self.data.required_resources.push(TypeId::of::<R>());
         self
     }
 
@@ -385,13 +396,14 @@ impl System {
     fn push_event_role<T: 'static>(&mut self, kind: EventRoleKind) {
         let type_id = TypeId::of::<T>();
         if self
+            .data
             .event_roles
             .iter()
             .any(|role| role.type_id == type_id && role.kind == kind)
         {
             return;
         }
-        self.event_roles.push(EventRole {
+        self.data.event_roles.push(EventRole {
             type_id,
             type_name: core::any::type_name::<T>(),
             kind,
@@ -400,25 +412,25 @@ impl System {
 
     /// Overrides deferred-command flush timing for this system on Update stages.
     pub fn flush_mode(mut self, mode: FlushMode) -> Self {
-        self.flush_mode = mode;
+        self.data.flush_mode = mode;
         self
     }
 
     /// Shorthand for [`FlushMode::AfterSystem`] on Update stages.
     pub fn flush_after(mut self) -> Self {
-        self.flush_mode = FlushMode::AfterSystem;
+        self.data.flush_mode = FlushMode::AfterSystem;
         self
     }
 
     /// Registers the system but leaves it disabled until toggled at runtime.
     pub fn disabled(mut self) -> Self {
-        self.enabled = false;
+        self.data.enabled = false;
         self
     }
 
     /// Authoring label and runtime diagnostic name.
     pub fn name(&self) -> &str {
-        &self.name
+        &self.data.name
     }
 }
 
@@ -507,10 +519,43 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_event_role_is_suppressed() {
-        let system = System::new("writer", "Update", |_world, _dt| {})
-            .emits::<u32>()
-            .emits::<u32>();
-        assert_eq!(system.event_roles.len(), 1);
+    fn duplicate_producer_role_preserves_ordering_requirements() {
+        let mut builder = WorldBuilder::new();
+        builder
+            .add_event::<u32>(EventOptions::manual())
+            .expect("event");
+        let mut world = builder.build().expect("world");
+        for ordered in [false, true] {
+            let mut writer = System::new("writer", "Update", |_, _| {})
+                .emits::<u32>()
+                .emits::<u32>();
+            assert_eq!(writer.data.event_roles.len(), 1);
+            // Public authoring deduplicates roles; also check the compiler's defensive path.
+            writer
+                .data
+                .event_roles
+                .push(writer.data.event_roles[0].clone());
+            if ordered {
+                writer = writer.before("reader");
+            }
+            let mut schedule = crate::schedule::ScheduleBuilder::standard();
+            schedule.add_system(writer).expect("writer");
+            schedule
+                .add_system(System::new("reader", "Update", |_, _| {}).consumes::<u32>())
+                .expect("reader");
+            let result = schedule.build(&mut world);
+            if ordered {
+                result.expect("ordered producer");
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(crate::BuildError::UnreachableEventProducer {
+                        producer: "writer".into(),
+                        consumer: "reader".into(),
+                        event: "u32".into(),
+                    })
+                );
+            }
+        }
     }
 }

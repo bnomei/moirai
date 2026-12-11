@@ -3,41 +3,22 @@
 //! Each [`TypedTableColumn`] is a dense value column with parallel added/changed tick arrays.
 //! [`ErasedTableColumn`] supports archetype migration without monomorphizing over every component.
 
-use alloc::boxed::Box;
 use core::any::{Any, TypeId};
 
 use crate::time::ChangeTick;
 
 /// Column operations used while relocating entities between archetype tables.
 pub(crate) trait ErasedTableColumn: Any {
-    fn len(&self) -> usize;
     #[allow(dead_code)]
     fn type_id(&self) -> TypeId;
-    fn take_row(&mut self, row: usize) -> ErasedTableRow;
+    fn remove_row(&mut self, row: usize, output: Option<&mut dyn Any>);
     fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn);
+    fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn append_value(&mut self, value: Box<dyn Any>, tick: ChangeTick) -> usize;
-    fn replace_value(
-        &mut self,
-        row: usize,
-        value: Box<dyn Any>,
-        tick: ChangeTick,
-    ) -> Option<Box<dyn Any>>;
     fn get_value(&self, row: usize) -> Option<&dyn Any>;
     fn get_value_mut(&mut self, row: usize, tick: ChangeTick) -> Option<&mut dyn Any>;
     fn added_tick(&self, row: usize) -> Option<ChangeTick>;
     fn changed_tick(&self, row: usize) -> Option<ChangeTick>;
-}
-
-/// One boxed component value removed from a table column during migration.
-pub(crate) struct ErasedTableRow {
-    value: Box<dyn Any>,
-}
-
-impl ErasedTableRow {
-    pub(crate) fn into_value(self) -> Box<dyn Any> {
-        self.value
-    }
 }
 
 /// Dense component column inside one archetype table.
@@ -56,6 +37,28 @@ impl<T: 'static> TypedTableColumn<T> {
         }
     }
 
+    pub(crate) fn values(&self) -> &[T] {
+        &self.data
+    }
+
+    pub(crate) fn replace_value(&mut self, row: usize, value: T, tick: ChangeTick) -> Option<T> {
+        if row >= self.data.len() {
+            let raw = tick.raw();
+            self.data.push(value);
+            self.added.push(raw);
+            self.changed.push(raw);
+            return None;
+        }
+        let replaced = core::mem::replace(&mut self.data[row], value);
+        let fresh = self.added[row] == 0 && self.changed[row] == 0;
+        self.stamp_row(row, tick, fresh);
+        Some(replaced)
+    }
+
+    pub(crate) fn value_and_changed_mut(&mut self, row: usize) -> Option<(&mut T, &mut u64)> {
+        Some((self.data.get_mut(row)?, &mut self.changed[row]))
+    }
+
     fn stamp_row(&mut self, row: usize, tick: ChangeTick, is_new: bool) {
         let raw = tick.raw();
         if is_new {
@@ -66,19 +69,19 @@ impl<T: 'static> TypedTableColumn<T> {
 }
 
 impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
-    fn len(&self) -> usize {
-        self.data.len()
-    }
-
     fn type_id(&self) -> TypeId {
         TypeId::of::<T>()
     }
 
-    fn take_row(&mut self, row: usize) -> ErasedTableRow {
-        let value = Box::new(self.data.swap_remove(row));
-        let _ = self.added.swap_remove(row);
-        let _ = self.changed.swap_remove(row);
-        ErasedTableRow { value }
+    fn remove_row(&mut self, row: usize, output: Option<&mut dyn Any>) {
+        let value = self.data.swap_remove(row);
+        self.added.swap_remove(row);
+        self.changed.swap_remove(row);
+        if let Some(output) = output {
+            *output
+                .downcast_mut::<Option<T>>()
+                .expect("table column type mismatch") = Some(value);
+        }
     }
 
     fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn) {
@@ -91,35 +94,12 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
         destination.changed.push(self.changed.swap_remove(row));
     }
 
-    fn as_any_mut(&mut self) -> &mut dyn Any {
+    fn as_any(&self) -> &dyn Any {
         self
     }
 
-    fn append_value(&mut self, value: Box<dyn Any>, tick: ChangeTick) -> usize {
-        let value = *value.downcast::<T>().expect("table column type mismatch");
-        let row = self.data.len();
-        let raw = tick.raw();
-        self.data.push(value);
-        self.added.push(raw);
-        self.changed.push(raw);
-        row
-    }
-
-    fn replace_value(
-        &mut self,
-        row: usize,
-        value: Box<dyn Any>,
-        tick: ChangeTick,
-    ) -> Option<Box<dyn Any>> {
-        let value = *value.downcast::<T>().expect("table column type mismatch");
-        if row >= self.data.len() {
-            self.append_value(Box::new(value), tick);
-            return None;
-        }
-        let replaced = core::mem::replace(&mut self.data[row], value);
-        let fresh = self.added[row] == 0 && self.changed[row] == 0;
-        self.stamp_row(row, tick, fresh);
-        Some(Box::new(replaced))
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 
     fn get_value(&self, row: usize) -> Option<&dyn Any> {
@@ -158,8 +138,8 @@ mod tests {
     fn replace_value_appends_when_row_is_out_of_range() {
         let mut column = TypedTableColumn::<Score>::new();
         let tick = ChangeTick::from_raw(3);
-        assert!(column.replace_value(4, Box::new(Score(7)), tick).is_none());
-        assert_eq!(column.len(), 1);
+        assert!(column.replace_value(4, Score(7), tick).is_none());
+        assert_eq!(column.data.len(), 1);
         assert_eq!(
             column
                 .get_value(0)
@@ -172,23 +152,19 @@ mod tests {
     fn replace_value_refreshes_added_tick_for_unstamped_rows() {
         let mut column = TypedTableColumn::<Score>::new();
         let tick = ChangeTick::from_raw(8);
-        let row = column.append_value(Box::new(Score(1)), ChangeTick::from_raw(1));
-        column.added[row] = 0;
-        column.changed[row] = 0;
-        assert!(column
-            .replace_value(row, Box::new(Score(2)), tick)
-            .is_some());
-        assert_eq!(column.added[row], tick.raw());
+        assert_eq!(column.replace_value(0, Score(1), ChangeTick::ZERO), None);
+        assert_eq!(column.replace_value(0, Score(2), tick), Some(Score(1)));
+        assert_eq!(column.added[0], tick.raw());
     }
 
     #[test]
     fn stamp_row_marks_added_for_fresh_rows() {
         let mut column = TypedTableColumn::<Score>::new();
         let first = ChangeTick::from_raw(1);
-        let row = column.append_value(Box::new(Score(1)), first);
+        assert_eq!(column.replace_value(0, Score(1), first), None);
         let second = ChangeTick::from_raw(2);
-        let _ = column.replace_value(row, Box::new(Score(2)), second);
-        assert_eq!(column.added_tick(row), Some(first));
-        assert_eq!(column.changed_tick(row), Some(second));
+        assert_eq!(column.replace_value(0, Score(2), second), Some(Score(1)));
+        assert_eq!(column.added_tick(0), Some(first));
+        assert_eq!(column.changed_tick(0), Some(second));
     }
 }

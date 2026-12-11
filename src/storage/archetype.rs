@@ -5,12 +5,30 @@
 
 use crate::component::{ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::EntityId;
-use crate::storage::table::{ErasedTableColumn, ErasedTableRow, TypedTableColumn};
+use crate::storage::table::{ErasedTableColumn, TypedTableColumn};
 use crate::time::ChangeTick;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::Any;
+use core::num::NonZeroU32;
 
 pub(crate) type TableColumnFactory = fn() -> Box<dyn ErasedTableColumn>;
+
+const WORD_BITS: usize = usize::BITS as usize;
+
+// A failed row may have stamped A already. Acquire in physical column order.
+fn ordered_pair<A, B>(
+    a_first: bool,
+    a: impl FnOnce() -> Option<A>,
+    b: impl FnOnce() -> Option<B>,
+) -> Option<(A, B)> {
+    if a_first {
+        Some((a()?, b()?))
+    } else {
+        let b = b()?;
+        Some((a()?, b))
+    }
+}
 
 /// Sorted set of table component indices that identifies one archetype.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,6 +45,14 @@ impl Signature {
 
     fn contains(&self, component_index: u32) -> bool {
         self.components.binary_search(&component_index).is_ok()
+    }
+
+    fn position(&self, component_index: u32) -> Option<usize> {
+        if self.components.len() <= 16 {
+            self.components.iter().position(|&i| i == component_index)
+        } else {
+            self.components.binary_search(&component_index).ok()
+        }
     }
 
     fn with_added(mut self, component_index: u32) -> Self {
@@ -48,7 +74,31 @@ impl Signature {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Location {
     archetype: u32,
-    row: u32,
+    row_one: NonZeroU32,
+}
+
+impl Location {
+    fn from_appended_len(archetype: u32, len: usize) -> Self {
+        // The allocator issues at most u32::MAX distinct slots, one entry per entity.
+        let row_one = u32::try_from(len)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .expect("nonempty table within entity slot limit");
+        Self { archetype, row_one }
+    }
+
+    fn row(self) -> u32 {
+        self.row_one.get() - 1
+    }
+}
+
+/// Both directions of the last component migration. Archetype IDs are append-only;
+/// `None` denotes the empty signature, which has no table.
+#[derive(Clone, Copy)]
+struct Transition {
+    component: u32,
+    without: Option<u32>,
+    with: u32,
 }
 
 /// Table-backed component storage keyed by archetype signature and entity slot.
@@ -57,7 +107,10 @@ pub(crate) struct ArchetypeStorage {
     signatures: Vec<Signature>,
     columns: Vec<Vec<Box<dyn ErasedTableColumn>>>,
     entity_slots: Vec<Vec<u32>>,
+    // Bit i is set exactly while entity_slots[i] is nonempty. Shared by every driver.
+    occupied: Vec<usize>,
     locations: Vec<Option<Location>>,
+    last_transition: Option<Transition>,
 }
 
 impl ArchetypeStorage {
@@ -67,7 +120,9 @@ impl ArchetypeStorage {
             signatures: Vec::new(),
             columns: Vec::new(),
             entity_slots: Vec::new(),
+            occupied: Vec::new(),
             locations: Vec::new(),
+            last_transition: None,
         }
     }
 
@@ -78,57 +133,73 @@ impl ArchetypeStorage {
         value: T,
         tick: ChangeTick,
     ) -> Option<T> {
-        let current = self.signature_for(entity);
-        if current.contains(component_index) {
-            let location = self.location(entity).expect("entity located");
-            let archetype = location.archetype as usize;
-            let row = location.row as usize;
-            let column = self.column_position(archetype, component_index);
-            return self.columns[archetype][column]
-                .replace_value(row, Box::new(value), tick)
-                .map(|boxed| *boxed.downcast::<T>().expect("type match"));
+        let location = self.location(entity);
+        let source = location.map(|loc| loc.archetype);
+        let dest = self.add_destination(source, component_index);
+        let archetype = dest as usize;
+        if let Some(location) = location.filter(|loc| loc.archetype == dest) {
+            return self.write_table_value(
+                archetype,
+                component_index,
+                location.row() as usize,
+                value,
+                tick,
+            );
         }
 
-        let destination = current.with_added(component_index);
-        let row = self.place_entity(entity, &destination) as usize;
-        let archetype = self.location(entity).expect("placed").archetype as usize;
-        let column = self.column_position(archetype, component_index);
-        if self.columns[archetype][column].len() <= row {
-            self.columns[archetype][column].append_value(Box::new(value), tick);
-        } else {
-            let _ = self.columns[archetype][column].replace_value(row, Box::new(value), tick);
-        }
+        let row = self.place_entity(entity, Some(dest)) as usize;
+        let _ = self.write_table_value(archetype, component_index, row, value, tick);
         None
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_migration_column_for_test<T: 'static>(
+    fn write_table_value<T: 'static>(
         &mut self,
         archetype: usize,
         component_index: u32,
         row: usize,
         value: T,
         tick: ChangeTick,
-    ) {
+    ) -> Option<T> {
         let column = self.column_position(archetype, component_index);
-        if self.columns[archetype][column].len() <= row {
-            self.columns[archetype][column].append_value(Box::new(value), tick);
-        } else {
-            let _ = self.columns[archetype][column].replace_value(row, Box::new(value), tick);
-        }
+        self.columns[archetype][column]
+            .as_any_mut()
+            .downcast_mut::<TypedTableColumn<T>>()
+            .expect("table column type mismatch")
+            .replace_value(row, value, tick)
     }
 
     pub fn get_table<T: 'static>(&self, entity: EntityId, component_index: u32) -> Option<&T> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        if !self.signatures[archetype].contains(component_index) {
-            return None;
-        }
-        let row = location.row as usize;
-        let column = self.column_position(archetype, component_index);
+        let column = self.signatures[archetype].position(component_index)?;
+        let row = location.row() as usize;
         self.columns[archetype][column]
             .get_value(row)?
             .downcast_ref::<T>()
+    }
+
+    pub(crate) fn table_values<T: 'static>(&self, archetype: usize, index: u32) -> Option<&[T]> {
+        let column = self.signatures[archetype].position(index)?;
+        Some(
+            self.columns[archetype][column]
+                .as_any()
+                .downcast_ref::<TypedTableColumn<T>>()?
+                .values(),
+        )
+    }
+
+    pub(crate) fn table_value_and_changed_mut<T: 'static>(
+        &mut self,
+        entity: EntityId,
+        component_index: u32,
+    ) -> Option<(&mut T, &mut u64)> {
+        let location = self.location(entity)?;
+        let archetype = location.archetype as usize;
+        let column = self.signatures[archetype].position(component_index)?;
+        self.columns[archetype][column]
+            .as_any_mut()
+            .downcast_mut::<TypedTableColumn<T>>()?
+            .value_and_changed_mut(location.row() as usize)
     }
 
     pub(crate) fn get_two_table_mut<TA: 'static, TB: 'static>(
@@ -143,14 +214,10 @@ impl ArchetypeStorage {
         }
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        if !self.signatures[archetype].contains(index_a)
-            || !self.signatures[archetype].contains(index_b)
-        {
-            return None;
-        }
-        let row = location.row as usize;
-        let col_a = self.column_position(archetype, index_a);
-        let col_b = self.column_position(archetype, index_b);
+        let signature = &self.signatures[archetype];
+        let col_a = signature.position(index_a)?;
+        let col_b = signature.position(index_b)?;
+        let row = location.row() as usize;
         let columns = &mut self.columns[archetype];
         if col_a < col_b {
             let (left, right) = columns.split_at_mut(col_b);
@@ -165,38 +232,83 @@ impl ArchetypeStorage {
         }
     }
 
-    pub(crate) fn get_mut_read_table<TA: 'static, TB: 'static>(
+    #[inline(never)]
+    pub(crate) fn visit_mut_read_rows<A: 'static, B: 'static, E>(
         &mut self,
-        entity: EntityId,
         index_a: u32,
         index_b: u32,
-        tick: ChangeTick,
-    ) -> Option<(&mut TA, &TB)> {
-        if index_a == index_b {
-            return None;
+        rows: impl Iterator<Item = (EntityId, ChangeTick)>,
+        missing: impl Fn(EntityId) -> E,
+        mut visit: impl FnMut(EntityId, &mut A, &B) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let locations = &self.locations;
+        let mut rows = rows.map(|(entity, tick)| {
+            let loc = locations.get(entity.slot() as usize).copied().flatten();
+            (entity, tick, loc)
+        });
+        let mut pending = rows.next();
+        while let Some((entity, tick, loc)) = pending {
+            let loc = loc.ok_or_else(|| missing(entity))?;
+            let arch = loc.archetype as usize;
+            let signature = &self.signatures[arch];
+            let col_a = signature.position(index_a).ok_or_else(|| missing(entity))?;
+            let col_b = signature.position(index_b).ok_or_else(|| missing(entity))?;
+            let (lo, hi) = self.columns[arch].split_at_mut(col_a.max(col_b));
+            let (a, b) = if col_a < col_b {
+                (&mut lo[col_a], &hi[0])
+            } else if col_a > col_b {
+                (&mut hi[0], &lo[col_b])
+            } else {
+                return Err(missing(entity));
+            };
+            let row = loc.row() as usize;
+            let first_a = &mut **a;
+            let (first_a, first_b) = ordered_pair(
+                col_a < col_b,
+                move || first_a.get_value_mut(row, tick)?.downcast_mut::<A>(),
+                || b.get_value(row)?.downcast_ref::<B>(),
+            )
+            .ok_or_else(|| missing(entity))?;
+            visit(entity, first_a, first_b)?;
+
+            // Advance only after a successful visit. Leave the first foreign (or
+            // unlocated) row in pending; its tick must not be issued a second time.
+            let mut tail = core::iter::from_fn(|| {
+                pending = rows.next();
+                let (entity, tick, next) = pending?;
+                let next = next?;
+                (next.archetype == loc.archetype).then_some((entity, tick, next.row() as usize))
+            });
+            let Some(second) = tail.next() else {
+                continue;
+            };
+            // The erased row succeeded. TypedTableColumn<T> is the only erased
+            // implementation and always exposes T, so these checked casts must match.
+            let a = a
+                .as_any_mut()
+                .downcast_mut::<TypedTableColumn<A>>()
+                .expect("first row verified column A");
+            let b = b
+                .as_any()
+                .downcast_ref::<TypedTableColumn<B>>()
+                .expect("first row verified column B")
+                .values();
+            for (entity, tick, row) in core::iter::once(second).chain(tail) {
+                let a = &mut *a;
+                let (a, b) = ordered_pair(
+                    col_a < col_b,
+                    move || {
+                        let (value, changed) = a.value_and_changed_mut(row)?;
+                        *changed = tick.raw();
+                        Some(value)
+                    },
+                    || b.get(row),
+                )
+                .ok_or_else(|| missing(entity))?;
+                visit(entity, a, b)?;
+            }
         }
-        let location = self.location(entity)?;
-        let archetype = location.archetype as usize;
-        if !self.signatures[archetype].contains(index_a)
-            || !self.signatures[archetype].contains(index_b)
-        {
-            return None;
-        }
-        let row = location.row as usize;
-        let col_a = self.column_position(archetype, index_a);
-        let col_b = self.column_position(archetype, index_b);
-        let columns = &mut self.columns[archetype];
-        if col_a < col_b {
-            let (left, right) = columns.split_at_mut(col_b);
-            let a = left[col_a].get_value_mut(row, tick)?.downcast_mut::<TA>()?;
-            let b = right[0].get_value(row)?.downcast_ref::<TB>()?;
-            Some((a, b))
-        } else {
-            let (left, right) = columns.split_at_mut(col_a);
-            let b = left[col_b].get_value(row)?.downcast_ref::<TB>()?;
-            let a = right[0].get_value_mut(row, tick)?.downcast_mut::<TA>()?;
-            Some((a, b))
-        }
+        Ok(())
     }
 
     pub fn get_table_mut<T: 'static>(
@@ -207,23 +319,22 @@ impl ArchetypeStorage {
     ) -> Option<&mut T> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        if !self.signatures[archetype].contains(component_index) {
-            return None;
-        }
-        let row = location.row as usize;
-        let column = self.column_position(archetype, component_index);
+        let column = self.signatures[archetype].position(component_index)?;
+        let row = location.row() as usize;
         self.columns[archetype][column]
             .get_value_mut(row, tick)?
             .downcast_mut::<T>()
     }
 
     pub fn remove_table_index(&mut self, entity: EntityId, component_index: u32) -> bool {
-        let current = self.signature_for(entity);
-        if !current.contains(component_index) {
+        let Some(source) = self.location(entity) else {
+            return false;
+        };
+        let dest = self.remove_destination(source.archetype, component_index);
+        if dest == Some(source.archetype) {
             return false;
         }
-        let destination = current.with_removed(component_index);
-        let _ = self.relocate_entity(entity, &destination, None);
+        self.relocate_entity(entity, dest, None);
         true
     }
 
@@ -232,21 +343,24 @@ impl ArchetypeStorage {
         entity: EntityId,
         component_index: u32,
     ) -> Option<T> {
-        let current = self.signature_for(entity);
-        if !current.contains(component_index) {
+        let source = self.location(entity)?.archetype;
+        let dest = self.remove_destination(source, component_index);
+        if dest == Some(source) {
             return None;
         }
-        let destination = current.with_removed(component_index);
-        let (_, removed) = self.relocate_entity(entity, &destination, Some(component_index));
-        removed?
-            .into_value()
-            .downcast::<T>()
-            .ok()
-            .map(|value| *value)
+        let mut removed = None;
+        self.relocate_entity(entity, dest, Some(&mut removed));
+        removed
     }
 
-    pub fn table_component_indices(&self, entity: EntityId) -> Vec<u32> {
-        self.signature_for(entity).components.clone()
+    pub fn table_component_indices(&self, entity: EntityId) -> &[u32] {
+        self.location(entity)
+            .map(|loc| {
+                self.signatures[loc.archetype as usize]
+                    .components
+                    .as_slice()
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn has_component(&self, entity: EntityId, component_index: u32) -> bool {
@@ -254,6 +368,10 @@ impl ArchetypeStorage {
             return false;
         };
         self.signatures[location.archetype as usize].contains(component_index)
+    }
+
+    pub(crate) fn signature_count(&self) -> usize {
+        self.signatures.len()
     }
 
     pub(crate) fn archetypes_with_component(&self, component_index: u32) -> Vec<usize> {
@@ -292,6 +410,38 @@ impl ArchetypeStorage {
         &self.entity_slots[archetype]
     }
 
+    /// After an empty table, discard only a provably empty prefix of a sorted driver list.
+    pub(crate) fn skip_empty_prefix<'a>(&self, rest: &'a [usize]) -> &'a [usize] {
+        if rest.len() < 4 {
+            return rest;
+        }
+        let first = rest[0];
+        let first_word = first / WORD_BITS;
+        let last = rest[rest.len() - 1];
+        let last_word = last / WORD_BITS;
+        // Probe at most one bitmap word per two remaining driver entries. A
+        // handful of widely scattered signatures is cheaper to check directly.
+        if last_word - first_word >= rest.len() / 2 {
+            return rest;
+        }
+        let mut mask = usize::MAX << (first % WORD_BITS);
+        for (offset, &word) in self.occupied[first_word..=last_word].iter().enumerate() {
+            let live = word & mask;
+            if live != 0 {
+                let next = (first_word + offset) * WORD_BITS + live.trailing_zeros() as usize;
+                if next > last {
+                    return &[];
+                }
+                // The next live table may be unrelated. Resume at the first driver
+                // ID >= next; distinct IDs limit the search even for a long list.
+                let prefix = &rest[..(next - first).min(rest.len())];
+                return &rest[prefix.partition_point(|&id| id < next)..];
+            }
+            mask = usize::MAX;
+        }
+        &[]
+    }
+
     pub(crate) fn table_added_tick(
         &self,
         entity: EntityId,
@@ -299,11 +449,8 @@ impl ArchetypeStorage {
     ) -> Option<ChangeTick> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        if !self.signatures[archetype].contains(component_index) {
-            return None;
-        }
-        let row = location.row as usize;
-        let column = self.column_position(archetype, component_index);
+        let column = self.signatures[archetype].position(component_index)?;
+        let row = location.row() as usize;
         self.columns[archetype][column].added_tick(row)
     }
 
@@ -314,11 +461,8 @@ impl ArchetypeStorage {
     ) -> Option<ChangeTick> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        if !self.signatures[archetype].contains(component_index) {
-            return None;
-        }
-        let row = location.row as usize;
-        let column = self.column_position(archetype, component_index);
+        let column = self.signatures[archetype].position(component_index)?;
+        let row = location.row() as usize;
         self.columns[archetype][column].changed_tick(row)
     }
 
@@ -327,64 +471,116 @@ impl ArchetypeStorage {
             self.clear_location(entity);
             return;
         }
-        let _ = self.relocate_entity(entity, &Signature::empty(), None);
+        self.relocate_entity(entity, None, None);
     }
 
-    fn place_entity(&mut self, entity: EntityId, signature: &Signature) -> u32 {
-        if signature.components.is_empty() {
+    fn add_destination(&mut self, source: Option<u32>, component: u32) -> u32 {
+        if let Some(edge) = self.last_transition {
+            if edge.component == component && edge.without == source {
+                return edge.with;
+            }
+        }
+        let current = if let Some(source) = source {
+            let current = &self.signatures[source as usize];
+            if current.contains(component) {
+                return source;
+            }
+            current.clone()
+        } else {
+            Signature::empty()
+        };
+        let with = self.find_or_create_archetype(&current.with_added(component));
+        self.last_transition = Some(Transition {
+            component,
+            without: source,
+            with,
+        });
+        with
+    }
+
+    fn remove_destination(&mut self, source: u32, component: u32) -> Option<u32> {
+        if let Some(edge) = self
+            .last_transition
+            .filter(|edge| edge.component == component && edge.with == source)
+        {
+            return edge.without;
+        }
+        let current = &self.signatures[source as usize];
+        if !current.contains(component) {
+            return Some(source);
+        }
+        let without = if current.components.len() == 1 {
+            None
+        } else {
+            let destination = current.clone().with_removed(component);
+            Some(self.find_or_create_archetype(&destination))
+        };
+        self.last_transition = Some(Transition {
+            component,
+            without,
+            with: source,
+        });
+        without
+    }
+
+    fn place_entity(&mut self, entity: EntityId, destination: Option<u32>) -> u32 {
+        let Some(dest) = destination else {
             if self.location(entity).is_some() {
-                let _ = self.relocate_entity(entity, signature, None);
+                self.relocate_entity(entity, None, None);
             }
             self.clear_location(entity);
             return 0;
-        }
+        };
 
-        let dest = self.find_or_create_archetype(signature);
         if let Some(source) = self.location(entity) {
             if source.archetype == dest {
-                return source.row;
+                return source.row();
             }
-            return self.relocate_entity(entity, signature, None).0;
+            return self.relocate_entity(entity, Some(dest), None);
         }
 
-        let row = self.entity_slots[dest as usize].len() as u32;
-        self.entity_slots[dest as usize].push(entity.slot());
-        *self.ensure_location_slot(entity) = Some(Location {
-            archetype: dest,
-            row,
-        });
-        row
+        self.append_entity_slot(entity, dest)
+    }
+
+    fn append_entity_slot(&mut self, entity: EntityId, archetype: u32) -> u32 {
+        let index = archetype as usize;
+        let slots = &mut self.entity_slots[index];
+        let row = slots.len();
+        slots.push(entity.slot());
+        if row == 0 {
+            self.occupied[index / WORD_BITS] |= 1 << (index % WORD_BITS);
+        }
+        let location = Location::from_appended_len(archetype, slots.len());
+        *self.ensure_location_slot(entity) = Some(location);
+        location.row()
     }
 
     fn relocate_entity(
         &mut self,
         entity: EntityId,
-        destination: &Signature,
-        removed_component: Option<u32>,
-    ) -> (u32, Option<ErasedTableRow>) {
-        let dest_archetype = if destination.components.is_empty() {
-            None
-        } else {
-            Some(self.find_or_create_archetype(destination) as usize)
-        };
+        destination: Option<u32>,
+        mut output: Option<&mut dyn Any>,
+    ) -> u32 {
+        let dest_archetype = destination.map(|dest| dest as usize);
         let source = self.location(entity).expect("entity located");
         let source_archetype = source.archetype as usize;
-        let source_row = source.row as usize;
+        let source_row = source.row() as usize;
         self.entity_slots[source_archetype].swap_remove(source_row);
+        // Publish the slot's removal before a component destructor can unwind.
+        if self.entity_slots[source_archetype].is_empty() {
+            self.occupied[source_archetype / WORD_BITS] &=
+                !(1usize << (source_archetype % WORD_BITS));
+        }
         if source_row < self.entity_slots[source_archetype].len() {
             let repaired_slot = self.entity_slots[source_archetype][source_row];
-            self.locations[repaired_slot as usize] = Some(Location {
-                archetype: source.archetype,
-                row: source.row,
-            });
+            self.locations[repaired_slot as usize] = Some(source);
         }
 
-        let mut removed = None;
         let source_column_count = self.signatures[source_archetype].components.len();
         for source_column in 0..source_column_count {
             let component_index = self.signatures[source_archetype].components[source_column];
             if let Some(dest_archetype) = dest_archetype {
-                if destination.contains(component_index) {
+                if self.signatures[dest_archetype].contains(component_index) {
                     let dest_column = self.column_position(dest_archetype, component_index);
                     self.move_table_row(
                         source_archetype,
@@ -396,25 +592,16 @@ impl ArchetypeStorage {
                     continue;
                 }
             }
-            let row = self.columns[source_archetype][source_column].take_row(source_row);
-            if removed_component == Some(component_index) {
-                removed = Some(row);
-            }
+            // Only typed removal supplies an output, and it removes exactly one column.
+            self.columns[source_archetype][source_column].remove_row(source_row, output.take());
         }
 
-        let dest_row = if let Some(dest_archetype) = dest_archetype {
-            let dest_row = self.entity_slots[dest_archetype].len() as u32;
-            self.entity_slots[dest_archetype].push(entity.slot());
-            *self.ensure_location_slot(entity) = Some(Location {
-                archetype: dest_archetype as u32,
-                row: dest_row,
-            });
-            dest_row
+        if let Some(dest) = destination {
+            self.append_entity_slot(entity, dest)
         } else {
             self.clear_location(entity);
             0
-        };
-        (dest_row, removed)
+        }
     }
 
     fn move_table_row(
@@ -446,18 +633,21 @@ impl ArchetypeStorage {
             return index as u32;
         }
 
-        let mut columns = Vec::new();
+        let mut columns = Vec::with_capacity(signature.components.len());
         for component_index in &signature.components {
             let factory =
                 self.column_factories[*component_index as usize].expect("table component factory");
             columns.push(factory());
         }
 
-        let index = self.signatures.len() as u32;
+        let index = self.signatures.len();
+        if self.occupied.len() == index / WORD_BITS {
+            self.occupied.push(0);
+        }
         self.signatures.push(signature.clone());
         self.columns.push(columns);
         self.entity_slots.push(Vec::new());
-        index
+        index as u32
     }
 
     fn column_position(&self, archetype: usize, component_index: u32) -> usize {
@@ -466,12 +656,6 @@ impl ArchetypeStorage {
             .iter()
             .position(|index| *index == component_index)
             .expect("component in archetype")
-    }
-
-    fn signature_for(&self, entity: EntityId) -> Signature {
-        self.location(entity)
-            .map(|location| self.signatures[location.archetype as usize].clone())
-            .unwrap_or_else(Signature::empty)
     }
 
     fn location(&self, entity: EntityId) -> Option<Location> {
@@ -540,6 +724,86 @@ mod tests {
     }
 
     #[test]
+    fn empty_prefix_masks_earlier_bits_and_stops_before_unrelated_live_tables() {
+        let mut storage = table_storage();
+        let w = WORD_BITS;
+        let driver = [1, w - 1, w + 1, w + 3, w + 5, 2 * w, 2 * w + 1, 2 * w + 2];
+        // Before first, between driver entries, and after last in the final word.
+        storage.occupied = vec![1, 1 << 2, 1 << 3];
+        assert_eq!(storage.skip_empty_prefix(&driver), &driver[3..]);
+        storage.occupied[1] = 0;
+        assert!(storage.skip_empty_prefix(&driver).is_empty());
+        storage.occupied[2] |= 1 << 2;
+        assert_eq!(storage.skip_empty_prefix(&driver), &driver[7..]);
+        let sparse = [1, w, w + 1, 2 * w];
+        assert_eq!(storage.skip_empty_prefix(&sparse), sparse.as_slice());
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn final_slot_is_cleared_before_component_drop_unwinds() {
+        struct Panics;
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                panic!("component drop");
+            }
+        }
+        let mut storage = ArchetypeStorage::new(vec![Some(table_column_factory::<Panics>())]);
+        storage.insert_table(entity(0), 0, Panics, ChangeTick::from_raw(1));
+        assert_eq!(storage.occupied, [1]);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || storage.remove_entity(entity(0))
+        ))
+        .is_err());
+        assert_eq!(storage.occupied, [0]);
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn despawn_drops_in_column_order_after_repairing_the_removed_column() {
+        use alloc::rc::Rc;
+        use core::cell::RefCell;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct Probe(u32, Rc<RefCell<Vec<u32>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+                if self.0 == 1 {
+                    panic!("second column");
+                }
+            }
+        }
+
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let mut storage = ArchetypeStorage::new(vec![Some(table_column_factory::<Probe>()); 3]);
+        for slot in 0..2 {
+            for column in 0..3 {
+                storage.insert_table(
+                    entity(slot),
+                    column,
+                    Probe(slot * 3 + column, drops.clone()),
+                    ChangeTick::from_raw(slot as u64 + 1),
+                );
+            }
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| storage.remove_entity(entity(0)))).is_err());
+        assert_eq!(drops.borrow().as_slice(), &[0, 1]);
+        assert_eq!(storage.get_table::<Probe>(entity(1), 1).unwrap().0, 4);
+        assert_eq!(
+            storage.table_added_tick(entity(1), 1),
+            Some(ChangeTick::from_raw(2))
+        );
+        assert_eq!(
+            storage.table_changed_tick(entity(1), 1),
+            Some(ChangeTick::from_raw(2))
+        );
+        drop(storage);
+        drops.borrow_mut().sort_unstable();
+        assert_eq!(drops.borrow().as_slice(), &[0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
     fn insert_replace_and_remove_table_paths() {
         let mut storage = table_storage();
         let tick = ChangeTick::from_raw(1);
@@ -590,22 +854,39 @@ mod tests {
         let tick = ChangeTick::from_raw(2);
         let id = entity(30);
         storage.insert_table(id, 0, Health(5), tick);
+        let rows = || core::iter::once((id, tick));
         assert!(storage
-            .get_mut_read_table::<Health, Health>(id, 0, 0, tick)
-            .is_none());
+            .visit_mut_read_rows::<Health, Health, _>(0, 0, rows(), |_| (), |_, _, _| Ok(()))
+            .is_err());
         assert!(storage
-            .get_mut_read_table::<Health, Mana>(id, 0, 1, tick)
-            .is_none());
+            .visit_mut_read_rows::<Health, Mana, _>(0, 1, rows(), |_| (), |_, _, _| Ok(()))
+            .is_err());
         storage.insert_table(id, 1, Mana(6), tick);
 
-        let (health, mana) = storage
-            .get_mut_read_table::<Health, Mana>(id, 0, 1, tick)
+        storage
+            .visit_mut_read_rows::<Health, Mana, _>(
+                0,
+                1,
+                rows(),
+                |_| (),
+                |_, health, mana| {
+                    health.0 += mana.0;
+                    Ok(())
+                },
+            )
             .expect("forward");
-        health.0 += mana.0;
-        let (mana, health) = storage
-            .get_mut_read_table::<Mana, Health>(id, 1, 0, tick)
+        storage
+            .visit_mut_read_rows::<Mana, Health, _>(
+                1,
+                0,
+                rows(),
+                |_| (),
+                |_, mana, health| {
+                    mana.0 += health.0;
+                    Ok(())
+                },
+            )
             .expect("reverse");
-        mana.0 += health.0;
         assert_eq!(storage.get_table::<Health>(id, 0), Some(&Health(11)));
         assert_eq!(storage.get_table::<Mana>(id, 1), Some(&Mana(17)));
     }
@@ -616,9 +897,9 @@ mod tests {
         let tick = ChangeTick::from_raw(3);
         let present = entity(31);
         storage.insert_table(present, 0, Health(1), tick);
-        assert_eq!(storage.place_entity(present, &Signature::empty()), 0);
+        assert_eq!(storage.place_entity(present, None), 0);
         assert!(storage.location(present).is_none());
-        assert_eq!(storage.place_entity(entity(32), &Signature::empty()), 0);
+        assert_eq!(storage.place_entity(entity(32), None), 0);
     }
 
     #[test]
@@ -646,15 +927,21 @@ mod tests {
     }
 
     #[test]
-    fn table_tick_and_mut_access_reject_missing_component_index() {
-        let mut storage = table_storage();
+    fn wide_table_lookup_preserves_values_across_a_missing_component_index() {
+        let mut storage = ArchetypeStorage::new(vec![Some(table_column_factory::<u32>()); 18]);
         let tick = ChangeTick::from_raw(5);
-        storage.insert_table(entity(6), 0, Health(4), tick);
-        assert!(storage
-            .get_table_mut::<Health>(entity(6), 1, tick)
-            .is_none());
-        assert!(storage.table_added_tick(entity(6), 1).is_none());
-        assert!(storage.table_changed_tick(entity(6), 1).is_none());
+        let id = entity(6);
+        for index in (0..18).rev().filter(|&index| index != 8) {
+            storage.insert_table(id, index, 100 + index, tick);
+        }
+        assert_eq!(storage.remove_table::<u32>(id, 8), None);
+        assert!(storage.get_table_mut::<u32>(id, 8, tick).is_none());
+        assert_eq!(storage.table_added_tick(id, 8), None);
+        assert_eq!(storage.table_changed_tick(id, 8), None);
+        for index in 0..18 {
+            let expected = (index != 8).then_some(100 + index);
+            assert_eq!(storage.get_table::<u32>(id, index).copied(), expected);
+        }
     }
 
     #[test]
@@ -676,13 +963,45 @@ mod tests {
     }
 
     #[test]
+    fn repeated_transitions_distinguish_source_and_component() {
+        let mut storage = table_storage();
+        let tick = ChangeTick::from_raw(1);
+        let mixed = entity(1);
+        let single = entity(2);
+        storage.insert_table(mixed, 0, Health(1), tick);
+        storage.insert_table(mixed, 1, Mana(2), tick);
+        storage.insert_table(single, 1, Mana(3), tick);
+
+        for _ in 0..2 {
+            assert_eq!(storage.remove_table::<Mana>(single, 1), Some(Mana(3)));
+            assert!(storage.location(single).is_none());
+            assert_eq!(storage.remove_table::<Mana>(mixed, 1), Some(Mana(2)));
+            assert_eq!(storage.get_table::<Health>(mixed, 0), Some(&Health(1)));
+            storage.insert_table(mixed, 1, Mana(2), tick);
+            storage.insert_table(single, 1, Mana(3), tick);
+        }
+
+        assert!(storage.remove_table_index(mixed, 1));
+        storage.insert_table(mixed, 1, Mana(4), tick);
+        assert_eq!(storage.remove_table::<Health>(mixed, 0), Some(Health(1)));
+        assert_eq!(storage.get_table::<Mana>(mixed, 1), Some(&Mana(4)));
+        assert_eq!(storage.remove_table::<Mana>(mixed, 1), Some(Mana(4)));
+        assert!(!storage.remove_table_index(mixed, 1));
+        assert_eq!(storage.get_table::<Mana>(single, 1), Some(&Mana(3)));
+        assert_eq!(storage.signatures.len(), 3);
+    }
+
+    #[test]
     fn migration_column_write_uses_replace_when_len_exceeds_row() {
         let mut storage = table_storage();
         let tick = ChangeTick::from_raw(9);
         storage.insert_table(entity(40), 0, Health(1), tick);
         storage.insert_table(entity(40), 1, Mana(1), tick);
         let archetype = storage.location(entity(40)).expect("located").archetype as usize;
-        storage.write_migration_column_for_test(archetype, 1, 0, Mana(7), tick);
+        assert_eq!(
+            storage.write_table_value(archetype, 1, 0, Mana(7), tick),
+            Some(Mana(1))
+        );
         assert_eq!(
             storage.get_table::<Mana>(entity(40), 1).map(|m| m.0),
             Some(7)
@@ -697,8 +1016,11 @@ mod tests {
         storage.insert_table(entity(20), 1, Mana(3), tick);
         storage.insert_table(entity(21), 0, Health(2), tick);
         let archetype = storage.location(entity(20)).expect("located").archetype as usize;
-        storage.write_migration_column_for_test(archetype, 1, 1, Mana(99), tick);
-        storage.insert_table(entity(21), 1, Mana(5), tick);
+        assert_eq!(
+            storage.write_table_value(archetype, 1, 1, Mana(99), tick),
+            None
+        );
+        assert_eq!(storage.insert_table(entity(21), 1, Mana(5), tick), None);
         assert_eq!(
             storage.get_table::<Mana>(entity(21), 1).map(|m| m.0),
             Some(5)
@@ -711,8 +1033,7 @@ mod tests {
         let tick = ChangeTick::from_raw(6);
         storage.insert_table(entity(7), 0, Health(1), tick);
         let location = storage.location(entity(7)).expect("location");
-        let signature = storage.signature_for(entity(7));
-        let row = storage.place_entity(entity(7), &signature);
-        assert_eq!(row, location.row);
+        let row = storage.place_entity(entity(7), Some(location.archetype));
+        assert_eq!(row, location.row());
     }
 }

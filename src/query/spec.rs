@@ -25,7 +25,7 @@ pub struct QuerySpec {
     pub(crate) added_ids: Vec<ComponentId>,
     pub(crate) changed: Vec<TypeId>,
     pub(crate) changed_ids: Vec<ComponentId>,
-    pub(crate) exact_ids: Option<Vec<EntityId>>,
+    pub(crate) exact_ids: Option<crate::world::query::plan::ExactInput>,
     pub(crate) exact_id_policy: Option<ExactIdPolicy>,
 }
 
@@ -109,7 +109,7 @@ impl QuerySpec {
 
     /// Visit only the listed entity ids in caller order.
     pub fn exact_ids(mut self, ids: Vec<EntityId>, policy: ExactIdPolicy) -> Self {
-        self.exact_ids = Some(ids);
+        self.exact_ids = Some(ids.into());
         self.exact_id_policy = Some(policy);
         self
     }

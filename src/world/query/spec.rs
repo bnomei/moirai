@@ -7,101 +7,104 @@ use core::any::{type_name, TypeId};
 use core::hash::{Hash, Hasher};
 
 use crate::component::ComponentId;
+use crate::hash::FnvHasher;
 use crate::query::{ExactIdPolicy, QueryError, QuerySpec};
 use crate::world::World;
+use crate::EntityId;
 
 use super::plan::{ResolvedPlan, TraversalSource};
 use super::plan_cache::QueryResolveScratch;
 
-struct PreparedQuery1 {
-    fingerprint: u64,
+pub(super) struct PreparedSpec<'a> {
+    pub(super) fingerprint: u64,
     primary_index: usize,
     primary_is_table: bool,
-    traversal: TraversalSource,
+    spec: &'a QuerySpec,
+    scratch: &'a QueryResolveScratch,
     added_indices: Vec<usize>,
     changed_indices: Vec<usize>,
-    exact_id_policy: Option<ExactIdPolicy>,
 }
 
-struct PreparedQuery2 {
-    fingerprint: u64,
-    primary_index: usize,
-    primary_is_table: bool,
-    second_index: usize,
-    second_is_table: bool,
-    traversal: TraversalSource,
-    added_indices: Vec<usize>,
-    changed_indices: Vec<usize>,
-    exact_id_policy: Option<ExactIdPolicy>,
+impl PreparedSpec<'_> {
+    pub(super) fn into_plan(self, second: Option<(&World, usize, bool)>) -> ResolvedPlan {
+        let traversal = if let Some(ids) = &self.spec.exact_ids {
+            TraversalSource::from_input(ids)
+        } else {
+            let primary = (self.primary_index, self.primary_is_table);
+            let (component_index, is_table) = match second {
+                Some((world, index, table))
+                    if world.query_component_population(primary.0, primary.1)
+                        > world.query_component_population(index, table) =>
+                {
+                    (index, table)
+                }
+                _ => primary,
+            };
+            if is_table {
+                TraversalSource::Table { component_index }
+            } else {
+                TraversalSource::Sparse { component_index }
+            }
+        };
+        ResolvedPlan {
+            fingerprint: self.fingerprint,
+            primary_index: self.primary_index,
+            primary_is_table: self.primary_is_table,
+            traversal,
+            required_indices: self.scratch.required.clone(),
+            without_indices: self.scratch.without.clone(),
+            with_tag_indices: self.scratch.with_tags.clone(),
+            without_tag_indices: self.scratch.without_tags.clone(),
+            added_indices: self.added_indices,
+            changed_indices: self.changed_indices,
+            exact_id_policy: self.spec.exact_id_policy,
+        }
+    }
 }
 
-pub(crate) fn peek_query1_fingerprint<T: 'static>(
+pub(super) fn prepare_query1<'a, T: 'static>(
     world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
-) -> Result<u64, QueryError> {
-    Ok(prepare_query1::<T>(world, spec, scratch)?.fingerprint)
-}
-
-pub(crate) fn resolve_query1<T: 'static>(
-    world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
-) -> Result<ResolvedPlan, QueryError> {
-    let prepared = prepare_query1::<T>(world, spec, scratch)?;
-    Ok(ResolvedPlan {
-        fingerprint: prepared.fingerprint,
-        primary_index: prepared.primary_index,
-        primary_is_table: prepared.primary_is_table,
-        traversal: prepared.traversal,
-        required_indices: scratch.required.clone(),
-        without_indices: scratch.without.clone(),
-        with_tag_indices: scratch.with_tags.clone(),
-        without_tag_indices: scratch.without_tags.clone(),
-        added_indices: prepared.added_indices,
-        changed_indices: prepared.changed_indices,
-        exact_id_policy: prepared.exact_id_policy,
-    })
-}
-
-fn prepare_query1<T: 'static>(
-    world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
-) -> Result<PreparedQuery1, QueryError> {
+    spec: &'a QuerySpec,
+    scratch: &'a mut QueryResolveScratch,
+) -> Result<PreparedSpec<'a>, QueryError> {
     let primary = resolve_component::<T>(world)?;
-    prepare_query1_for_component(world, spec, scratch, primary)
+    prepare_for_components(world, spec, scratch, primary, None)
+}
+
+pub(super) fn prepare_query2<'a, A: 'static, B: 'static>(
+    world: &World,
+    spec: &'a QuerySpec,
+    scratch: &'a mut QueryResolveScratch,
+) -> Result<(PreparedSpec<'a>, usize, bool), QueryError> {
+    let primary = resolve_component::<A>(world)?;
+    let second = resolve_component::<B>(world)?;
+    let index = second.index();
+    let is_table = world.registry_is_table(&second);
+    let prepared = prepare_for_components(world, spec, scratch, primary, Some((index, is_table)))?;
+    Ok((prepared, index, is_table))
 }
 
 // Keep type-independent planning shared across typed query instantiations.
 #[inline(never)]
-fn prepare_query1_for_component(
+fn prepare_for_components<'a>(
     world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
+    spec: &'a QuerySpec,
+    scratch: &'a mut QueryResolveScratch,
     primary: ComponentId,
-) -> Result<PreparedQuery1, QueryError> {
+    secondary: Option<(usize, bool)>,
+) -> Result<PreparedSpec<'a>, QueryError> {
     let primary_index = primary.index();
     let primary_is_table = world.registry_is_table(&primary);
-
     let (added_indices, changed_indices) = fill_spec_indices(world, spec, scratch)?;
-    if !scratch.required.contains(&primary_index) {
-        scratch.required.push(primary_index);
+    if let Err(at) = scratch.required.binary_search(&primary_index) {
+        scratch.required.insert(at, primary_index);
     }
-    normalize(&mut scratch.required);
+    if let Some((index, _)) = secondary {
+        if let Err(at) = scratch.required.binary_search(&index) {
+            scratch.required.insert(at, index);
+        }
+    }
     validate_overlaps(scratch)?;
-
-    let traversal = if let Some(ids) = &spec.exact_ids {
-        TraversalSource::Exact { ids: ids.clone() }
-    } else if primary_is_table {
-        TraversalSource::Table {
-            component_index: primary_index,
-        }
-    } else {
-        TraversalSource::Sparse {
-            component_index: primary_index,
-        }
-    };
 
     let fingerprint = fingerprint_plan(
         &scratch.required,
@@ -110,125 +113,20 @@ fn prepare_query1_for_component(
         &scratch.without_tags,
         &added_indices,
         &changed_indices,
-        &traversal,
+        spec.exact_ids.as_deref(),
         Some(primary_index),
-        None,
+        secondary.map(|(index, _)| index),
         spec.exact_id_policy,
     );
 
-    Ok(PreparedQuery1 {
+    Ok(PreparedSpec {
         fingerprint,
         primary_index,
         primary_is_table,
-        traversal,
+        spec,
+        scratch,
         added_indices,
         changed_indices,
-        exact_id_policy: spec.exact_id_policy,
-    })
-}
-
-pub(crate) fn resolve_query2<A: 'static, B: 'static>(
-    world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
-) -> Result<(ResolvedPlan, usize, bool), QueryError> {
-    let prepared = prepare_query2::<A, B>(world, spec, scratch)?;
-    let plan = ResolvedPlan {
-        fingerprint: prepared.fingerprint,
-        primary_index: prepared.primary_index,
-        primary_is_table: prepared.primary_is_table,
-        traversal: prepared.traversal,
-        required_indices: scratch.required.clone(),
-        without_indices: scratch.without.clone(),
-        with_tag_indices: scratch.with_tags.clone(),
-        without_tag_indices: scratch.without_tags.clone(),
-        added_indices: prepared.added_indices,
-        changed_indices: prepared.changed_indices,
-        exact_id_policy: prepared.exact_id_policy,
-    };
-
-    Ok((plan, prepared.second_index, prepared.second_is_table))
-}
-
-pub(crate) fn peek_query2_fingerprint<A: 'static, B: 'static>(
-    world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
-) -> Result<(u64, usize, bool), QueryError> {
-    let prepared = prepare_query2::<A, B>(world, spec, scratch)?;
-    Ok((
-        prepared.fingerprint,
-        prepared.second_index,
-        prepared.second_is_table,
-    ))
-}
-
-fn prepare_query2<A: 'static, B: 'static>(
-    world: &World,
-    spec: &QuerySpec,
-    scratch: &mut QueryResolveScratch,
-) -> Result<PreparedQuery2, QueryError> {
-    let primary_a = resolve_component::<A>(world)?;
-    let primary_b = resolve_component::<B>(world)?;
-    let second_index = primary_b.index();
-    let second_is_table = world.registry_is_table(&primary_b);
-
-    let (added_indices, changed_indices) = fill_spec_indices(world, spec, scratch)?;
-    for index in [primary_a.index(), primary_b.index()] {
-        if !scratch.required.contains(&index) {
-            scratch.required.push(index);
-        }
-    }
-    normalize(&mut scratch.required);
-    validate_overlaps(scratch)?;
-
-    let primary_index = primary_a.index();
-    let primary_is_table = world.registry_is_table(&primary_a);
-
-    let traversal = if let Some(ids) = &spec.exact_ids {
-        TraversalSource::Exact { ids: ids.clone() }
-    } else {
-        let primary_len = world.query_component_population(primary_index, primary_is_table);
-        let second_len = world.query_component_population(second_index, second_is_table);
-        let (driver_index, driver_is_table) = if second_len < primary_len {
-            (second_index, second_is_table)
-        } else {
-            (primary_index, primary_is_table)
-        };
-        if driver_is_table {
-            TraversalSource::Table {
-                component_index: driver_index,
-            }
-        } else {
-            TraversalSource::Sparse {
-                component_index: driver_index,
-            }
-        }
-    };
-
-    let fingerprint = fingerprint_plan(
-        &scratch.required,
-        &scratch.without,
-        &scratch.with_tags,
-        &scratch.without_tags,
-        &added_indices,
-        &changed_indices,
-        &traversal,
-        Some(primary_index),
-        Some(second_index),
-        spec.exact_id_policy,
-    );
-
-    Ok(PreparedQuery2 {
-        fingerprint,
-        primary_index,
-        primary_is_table,
-        traversal,
-        added_indices,
-        changed_indices,
-        exact_id_policy: spec.exact_id_policy,
-        second_index,
-        second_is_table,
     })
 }
 
@@ -249,7 +147,7 @@ pub(crate) fn resolve_entities(
     validate_overlaps(scratch)?;
 
     let traversal = if let Some(ids) = &spec.exact_ids {
-        TraversalSource::Exact { ids: ids.clone() }
+        TraversalSource::from_input(ids)
     } else if let Some(&index) = scratch.required.first() {
         traversal_for_index(world, index)
     } else if let Some(&index) = scratch.with_tags.first() {
@@ -266,7 +164,7 @@ pub(crate) fn resolve_entities(
         &scratch.without_tags,
         &added_indices,
         &changed_indices,
-        &traversal,
+        spec.exact_ids.as_deref(),
         None,
         None,
         spec.exact_id_policy,
@@ -454,8 +352,14 @@ fn validate_no_overlap(
     left_name: &str,
     right_name: &str,
 ) -> Result<(), QueryError> {
-    for index in left {
-        if right.contains(index) {
+    // Both groups are sorted, so either reports the lowest conflicting index first.
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    for index in short {
+        if long.binary_search(index).is_ok() {
             return Err(QueryError::ConflictingFilters {
                 detail: format!("{left_name} and {right_name} both reference index {index}"),
             });
@@ -472,7 +376,7 @@ fn fingerprint_plan(
     without_tags: &[usize],
     added: &[usize],
     changed: &[usize],
-    traversal: &TraversalSource,
+    exact_ids: Option<&[EntityId]>,
     primary: Option<usize>,
     secondary: Option<usize>,
     exact_id_policy: Option<ExactIdPolicy>,
@@ -504,55 +408,18 @@ fn fingerprint_plan(
     added.hash(&mut hasher);
     changed.hash(&mut hasher);
     exact_id_policy.hash(&mut hasher);
-    match traversal {
-        TraversalSource::All => {
-            0u8.hash(&mut hasher);
+    if let Some(ids) = exact_ids {
+        3u8.hash(&mut hasher);
+        ids.len().hash(&mut hasher);
+        for id in ids {
+            id.hash(&mut hasher);
         }
-        TraversalSource::Sparse { .. } | TraversalSource::Table { .. } => {
-            // Sparse/table traversal and the selected component are physical
-            // execution choices. The semantic identity is already captured by
-            // the primary and normalized filter component sets above.
-            1u8.hash(&mut hasher);
-        }
-        TraversalSource::Exact { ids } => {
-            3u8.hash(&mut hasher);
-            ids.len().hash(&mut hasher);
-            for id in ids {
-                id.hash(&mut hasher);
-            }
-        }
+    } else if required.is_empty() && with_tags.is_empty() {
+        0u8.hash(&mut hasher); // All entities.
+    } else {
+        1u8.hash(&mut hasher); // Component driver; storage and population are not semantic.
     }
     hasher.finish()
-}
-
-struct FnvHasher(u64);
-
-impl FnvHasher {
-    fn new() -> Self {
-        Self(0xcbf29ce484222325)
-    }
-}
-
-impl Hasher for FnvHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= *byte as u64;
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-
-    fn write_u64(&mut self, i: u64) {
-        self.0 ^= i;
-        self.0 = self.0.wrapping_mul(0x100000001b3);
-    }
-
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
 }
 
 #[cfg(test)]
@@ -605,7 +472,7 @@ mod tests {
     fn exact_ids_without_policy_is_rejected() {
         let mut world = world();
         let mut spec = QuerySpec::new();
-        spec.exact_ids = Some(vec![]);
+        spec.exact_ids = Some(vec![].into());
         assert!(matches!(
             world.resolve_query1_plan::<Position>(&spec),
             Err(QueryError::WrongQuery { .. })
@@ -824,19 +691,19 @@ mod tests {
     }
 
     #[test]
+    fn world_tokens_preserve_the_native_byte_fingerprint() {
+        let mut tokens = FnvHasher::new();
+        let mut bytes = FnvHasher::new();
+        for owner in [0u32, 1, 255, 256, 0xabcd, 0xffff, 0x10000, u32::MAX] {
+            tokens.write_u32(owner);
+            bytes.write(&owner.to_ne_bytes());
+            assert_eq!(tokens.finish(), bytes.finish());
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "secondary query component requires a primary")]
     fn fingerprint_rejects_secondary_without_primary() {
-        let _ = fingerprint_plan(
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TraversalSource::All,
-            None,
-            Some(0),
-            None,
-        );
+        let _ = fingerprint_plan(&[], &[], &[], &[], &[], &[], None, None, Some(0), None);
     }
 }

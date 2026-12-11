@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::any::{type_name, TypeId};
 
+use crate::event::component::LifecycleKind;
 use crate::operation::StageOperation;
 use crate::world::WorldOwner;
 
@@ -97,18 +98,40 @@ pub enum EventRegistrationError {
     InvalidCapacity,
 }
 
+impl EventRegistrationError {
+    fn type_conflict(existing: String, requested: &str) -> Self {
+        Self::TypeConflict {
+            name: requested.to_string(),
+            existing,
+            requested: requested.to_string(),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum EventName {
+    Ordinary(&'static str),
+    Lifecycle(LifecycleKind, usize),
+}
+
+impl EventName {
+    fn render(self) -> String {
+        match self {
+            Self::Ordinary(name) => name.to_string(),
+            Self::Lifecycle(kind, index) => alloc::format!("__lifecycle_{kind:?}_{index}"),
+        }
+    }
+}
+
 struct EventEntry {
-    name: String,
+    name: EventName,
     type_id: TypeId,
     options: EventOptions,
-    #[allow(dead_code)]
-    lifecycle_component_index: Option<usize>,
 }
 
 pub(crate) struct EventRegistry {
     entries: Vec<EventEntry>,
     ordinary_by_type: BTreeMap<TypeId, u32>,
-    ordinary_count: usize,
 }
 
 const LINEAR_TYPE_LOOKUP_PREFIX: usize = 16;
@@ -123,8 +146,12 @@ impl EventId {
         self.index as usize
     }
 
+    pub(crate) fn has_owner(&self, owner: &WorldOwner) -> bool {
+        self.owner.same(owner)
+    }
+
     pub(crate) fn validate_owner(&self, owner: &WorldOwner) -> Result<(), EventRegistrationError> {
-        if self.owner.same(owner) {
+        if self.has_owner(owner) {
             Ok(())
         } else {
             Err(EventRegistrationError::TypeConflict {
@@ -141,12 +168,16 @@ impl EventRegistry {
         Self {
             entries: Vec::new(),
             ordinary_by_type: BTreeMap::new(),
-            ordinary_count: 0,
         }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn retentions(&self) -> impl Iterator<Item = EventRetention> + '_ {
+        self.entries.iter().map(|entry| entry.options.retention())
     }
 
     pub fn register<E: Clone + 'static>(
@@ -154,61 +185,57 @@ impl EventRegistry {
         owner: &WorldOwner,
         options: EventOptions,
     ) -> Result<EventId, EventRegistrationError> {
-        let name = type_name::<E>().to_string();
+        let name = type_name::<E>();
         let type_id = TypeId::of::<E>();
         if let Some(index) = self.ordinary_index_of_type_id(type_id) {
-            let index = index as usize;
-            let entry = &self.entries[index];
+            let entry = &self.entries[index as usize];
             if entry.options == options {
-                return Ok(EventId::new(owner.clone(), index as u32));
+                return Ok(EventId::new(owner.clone(), index));
             }
-            return Err(EventRegistrationError::TypeConflict {
-                name: name.clone(),
-                existing: entry.name.clone(),
-                requested: name,
-            });
+            return Err(EventRegistrationError::type_conflict(
+                entry.name.render(),
+                name,
+            ));
         }
-        if let Some((_index, entry)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| entry.name == name)
-        {
-            return Err(EventRegistrationError::TypeConflict {
-                name: name.clone(),
-                existing: entry.name.clone(),
-                requested: name,
-            });
+        if self.contains_name(name) {
+            return Err(EventRegistrationError::type_conflict(
+                name.to_string(),
+                name,
+            ));
         }
         let index = self.entries.len() as u32;
         self.entries.push(EventEntry {
-            name,
+            name: EventName::Ordinary(name),
             type_id,
             options,
-            lifecycle_component_index: None,
         });
-        if self.ordinary_count >= LINEAR_TYPE_LOOKUP_PREFIX {
+        if index as usize >= LINEAR_TYPE_LOOKUP_PREFIX {
             self.ordinary_by_type.insert(type_id, index);
         }
-        self.ordinary_count += 1;
         Ok(EventId::new(owner.clone(), index))
+    }
+
+    fn contains_name(&self, name: &str) -> bool {
+        let check_lifecycle = name.starts_with("__lifecycle_");
+        self.entries.iter().any(|entry| match entry.name {
+            EventName::Ordinary(existing) => existing == name,
+            EventName::Lifecycle(..) => check_lifecycle && entry.name.render() == name,
+        })
     }
 
     pub(crate) fn register_lifecycle<E: Clone + 'static>(
         &mut self,
         owner: &WorldOwner,
         component_index: usize,
-        kind: crate::event::component::LifecycleKind,
+        kind: LifecycleKind,
         options: EventOptions,
     ) -> Result<EventId, EventRegistrationError> {
-        let name = alloc::format!("__lifecycle_{kind:?}_{component_index}");
         let type_id = TypeId::of::<E>();
         let index = self.entries.len() as u32;
         self.entries.push(EventEntry {
-            name,
+            name: EventName::Lifecycle(kind, component_index),
             type_id,
             options,
-            lifecycle_component_index: Some(component_index),
         });
         Ok(EventId::new(owner.clone(), index))
     }
@@ -232,17 +259,14 @@ impl EventRegistry {
     }
 
     fn ordinary_index_of_type_id(&self, type_id: TypeId) -> Option<u32> {
-        let mut ordinary_entries = 0;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.lifecycle_component_index.is_some() {
-                continue;
-            }
-            ordinary_entries += 1;
-            if entry.type_id == type_id {
+        for (index, entry) in self
+            .entries
+            .iter()
+            .take(LINEAR_TYPE_LOOKUP_PREFIX)
+            .enumerate()
+        {
+            if matches!(entry.name, EventName::Ordinary(_)) && entry.type_id == type_id {
                 return Some(index as u32);
-            }
-            if ordinary_entries == LINEAR_TYPE_LOOKUP_PREFIX {
-                break;
             }
         }
         self.ordinary_by_type.get(&type_id).copied()
@@ -317,17 +341,69 @@ mod tests {
     fn same_name_different_type_is_rejected() {
         let owner = WorldOwner::new();
         let mut registry = EventRegistry::new();
-        let name = type_name::<Damage>().to_string();
+        let name = type_name::<Damage>();
         registry.entries.push(EventEntry {
-            name: name.clone(),
+            name: EventName::Ordinary(name),
             type_id: TypeId::of::<Heal>(),
             options: EventOptions::manual(),
-            lifecycle_component_index: None,
         });
         let err = registry
             .register::<Damage>(&owner, EventOptions::manual())
             .expect_err("conflict");
-        assert!(matches!(err, EventRegistrationError::TypeConflict { .. }));
+        assert_eq!(
+            err,
+            EventRegistrationError::TypeConflict {
+                name: name.into(),
+                existing: name.into(),
+                requested: name.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn same_type_conflict_reports_stored_name() {
+        let owner = WorldOwner::new();
+        let mut registry = EventRegistry::new();
+        registry.entries.push(EventEntry {
+            name: EventName::Ordinary("stored"),
+            type_id: TypeId::of::<Damage>(),
+            options: EventOptions::manual(),
+        });
+        let name = type_name::<Damage>();
+        let err = registry
+            .register::<Damage>(&owner, EventOptions::manual().external_source())
+            .expect_err("conflict");
+        assert_eq!(
+            err,
+            EventRegistrationError::TypeConflict {
+                name: name.into(),
+                existing: "stored".into(),
+                requested: name.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn lifecycle_name_scan_requires_exact_rendered_name() {
+        let owner = WorldOwner::new();
+        let mut registry = EventRegistry::new();
+        for kind in [LifecycleKind::Added, LifecycleKind::Removed] {
+            for index in [0, 12, usize::MAX] {
+                registry
+                    .register_lifecycle::<Damage>(&owner, index, kind, EventOptions::manual())
+                    .expect("lifecycle");
+                assert!(registry.contains_name(&alloc::format!("__lifecycle_{kind:?}_{index}")));
+            }
+        }
+        for name in [
+            "__lifecycle_Added_00",
+            "__lifecycle_Added_+12",
+            "__lifecycle_Removed_",
+            "__lifecycle_added_12",
+            "__lifecycle_Removed_12x",
+        ] {
+            assert!(!registry.contains_name(name));
+        }
     }
 
     #[test]
@@ -350,8 +426,6 @@ mod tests {
 
     #[test]
     fn ordinary_type_index_ignores_lifecycle_entries_of_the_same_payload_type() {
-        use crate::event::component::LifecycleKind;
-
         let owner = WorldOwner::new();
         let mut registry = EventRegistry::new();
         let lifecycle = registry
@@ -362,12 +436,23 @@ mod tests {
                 EventOptions::frame(StageOperation::Update),
             )
             .expect("lifecycle");
+        for component_index in 1..LINEAR_TYPE_LOOKUP_PREFIX {
+            registry
+                .register_lifecycle::<Heal>(
+                    &owner,
+                    component_index,
+                    LifecycleKind::Added,
+                    EventOptions::manual(),
+                )
+                .expect("lifecycle");
+        }
         assert!(registry.id_of::<Damage>(&owner).is_none());
 
         let ordinary = registry
             .register::<Damage>(&owner, EventOptions::manual())
             .expect("ordinary");
         assert_ne!(ordinary, lifecycle);
+        assert_eq!(registry.ordinary_by_type.len(), 1);
         assert_eq!(registry.id_of::<Damage>(&owner), Some(ordinary));
     }
 
@@ -400,7 +485,7 @@ mod tests {
         register!(15);
         register!(16);
 
-        assert_eq!(registry.ordinary_count, 17);
+        assert_eq!(registry.len(), 17);
         assert_eq!(registry.ordinary_by_type.len(), 1);
 
         assert_eq!(

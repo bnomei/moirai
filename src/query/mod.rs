@@ -33,5 +33,6 @@ pub use exact_id::ExactIdPolicy;
 pub(crate) use iter::Query1State;
 pub use iter::{Query1, Query2};
 pub(crate) use params::QueryParams;
+pub(crate) use prepared::{decode_delta_row, encode_delta_row};
 pub use prepared::{PreparedQuery1, PreparedQuery2, QueryPolicy, QueryWindow};
 pub use spec::QuerySpec;

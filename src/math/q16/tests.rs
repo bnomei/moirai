@@ -16,6 +16,10 @@ fn bit_round_trip() {
 }
 
 #[rstest]
+#[case(f32::from_bits(0x36ff_ffff), 0)]
+#[case(-f32::from_bits(0x36ff_ffff), 0)]
+#[case(0.5 / 65536.0, 1)]
+#[case(-0.5 / 65536.0, -1)]
 #[case(0.5, 32_768)]
 #[case(-0.5, -32_768)]
 #[case(1.5, 98_304)]
@@ -24,6 +28,10 @@ fn half_away_from_zero_f32(#[case] input: f32, #[case] expected: i32) {
     assert_eq!(
         Q16::try_from_f32(input).expect("finite").to_bits(),
         expected
+    );
+    assert_eq!(
+        Q16::saturating_from_f32(input),
+        Ok(Q16::from_bits(expected))
     );
 }
 
@@ -119,6 +127,17 @@ fn saturating_div_rounds_and_clamps() {
         half.saturating_div(Q16::ONE).expect("div").to_bits(),
         half.to_bits()
     );
+    for sign in [-1, 1] {
+        let numerator = Q16::from_bits(sign);
+        for (denominator, rounded) in [(-131_073, 0), (-131_072, -sign), (131_072, sign)] {
+            let divisor = Q16::from_bits(denominator);
+            assert_eq!(numerator.checked_div(divisor), Ok(Q16::from_bits(rounded)));
+            assert_eq!(
+                numerator.saturating_div(divisor),
+                Ok(Q16::from_bits(rounded))
+            );
+        }
+    }
     assert_eq!(
         Q16::MIN
             .saturating_div(Q16::ONE)
@@ -178,12 +197,16 @@ fn randomized_mul_matches_reference() {
         let a = Q16::from_bits(ai);
         let b = Q16::from_bits(bi);
         let product = (ai as i64) * (bi as i64);
-        let expected = (product + (1 << 15)) >> 16;
-        if let Ok(result) = a.checked_mul(b) {
-            if (i32::MIN as i64..=i32::MAX as i64).contains(&expected) {
-                assert_eq!(result, Q16(expected as i32));
-            }
-        }
+        let expected = (product + product.signum() * (1 << 15)) / (1 << 16);
+        assert_eq!(a.checked_mul(b), Ok(Q16(expected as i32)));
+    }
+}
+
+#[test]
+fn multiply_rounds_on_both_sides_of_negative_tie() {
+    for (raw, expected) in [(-32_769, -1), (-32_768, -1), (-32_767, 0)] {
+        assert_eq!(Q16(raw).checked_mul(Q16(1)), Ok(Q16(expected)));
+        assert_eq!(Q16(raw).saturating_mul(Q16(1)), Q16(expected));
     }
 }
 

@@ -34,6 +34,12 @@ impl World {
                 change_tick: self.change_tick,
             });
         }
+        self.flush_nonempty()
+    }
+
+    // Keep preflight and rollback scratch off the empty flush path.
+    #[inline(never)]
+    fn flush_nonempty(&mut self) -> Result<FlushReport, WorldError> {
         self.ensure_mutable()?;
         let mut preflight_scratch = self.command_queue.take_preflight_scratch();
         let preflight = self.command_queue.preflight(self, &mut preflight_scratch);

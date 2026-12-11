@@ -63,9 +63,8 @@ impl<'world, R: 'static> ResourceScopeGuard<'world, R> {
 
 impl<R: 'static> Drop for ResourceScopeGuard<'_, R> {
     fn drop(&mut self) {
-        // `restore` can only fail if ResourceStore's private scope invariant is
-        // broken. The public callback cannot alter registration or the scope
-        // sentinel, so unwinding remains non-panicking in normal operation.
+        // The callback can replace the world. Don't panic on a restore error
+        // while unwinding; the normal return path reports the error explicitly.
         let _ = self.restore();
     }
 }
@@ -79,9 +78,9 @@ impl World {
     /// Insert or replace resource `R`, returning any previous value.
     pub fn insert_resource<R: 'static>(&mut self, value: R) -> Result<Option<R>, WorldError> {
         self.ensure_mutable()?;
-        self.resources.prepare_insert::<R>()?;
+        let index = self.resources.accessible_index::<R>()?;
         let tick = self.issue_change_tick()?;
-        self.resources.insert(value, tick)
+        Ok(self.resources.insert_at(index, value, tick))
     }
 
     /// Remove resource `R` when it is not locked or scoped.
@@ -98,11 +97,12 @@ impl World {
     /// Mutable access to resource `R`, issuing a change tick when present.
     pub fn resource_mut<R: 'static>(&mut self) -> Result<Option<&mut R>, WorldError> {
         self.ensure_mutable()?;
-        if !self.resources.prepare_mut::<R>()? {
+        let index = self.resources.accessible_index::<R>()?;
+        if !self.resources.is_present_at(index) {
             return Ok(None);
         }
         let tick = self.issue_change_tick()?;
-        self.resources.get_mut::<R>(tick)
+        Ok(Some(self.resources.get_mut_at::<R>(index, tick)))
     }
 
     /// Change tick recorded when resource `R` was last inserted.
@@ -121,13 +121,13 @@ impl World {
         f: impl FnOnce(Option<&mut R>, &mut World) -> T,
     ) -> Result<T, WorldError> {
         self.ensure_mutable()?;
-        let present = self.resources.prepare_scope::<R>()?;
-        let changed = if present {
+        let index = self.resources.scope_index::<R>()?;
+        let changed = if self.resources.is_present_at(index) {
             Some(self.issue_change_tick()?)
         } else {
             None
         };
-        let taken = self.resources.take_for_scope::<R>()?;
+        let taken = self.resources.take_for_scope_at::<R>(index);
         let mut guard = ResourceScopeGuard::new(self, taken, changed);
         let result = guard.call_mut(f);
         guard.restore()?;
@@ -140,22 +140,12 @@ impl World {
         f: impl FnOnce(Option<&R>, &mut World) -> T,
     ) -> Result<T, WorldError> {
         self.ensure_mutable()?;
-        self.resources.prepare_scope::<R>()?;
-        let taken = self.resources.take_for_scope::<R>()?;
+        let index = self.resources.scope_index::<R>()?;
+        let taken = self.resources.take_for_scope_at::<R>(index);
         let mut guard = ResourceScopeGuard::new(self, taken, None);
         let result = guard.call_ref(f);
         guard.restore()?;
         Ok(result)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn lock_resource<R: 'static>(&mut self) {
-        self.resources.lock::<R>();
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn unlock_resource<R: 'static>(&mut self) {
-        self.resources.unlock::<R>();
     }
 }
 
@@ -173,24 +163,23 @@ mod tests {
         builder.insert_resource(Primary);
         builder.insert_resource(Other);
         let mut world = builder.build().expect("world");
-        let primary = world
+        let index = world
             .resources
-            .take_for_scope::<Primary>()
-            .expect("primary scope");
+            .scope_index::<Primary>()
+            .expect("primary slot");
+        let primary = world.resources.take_for_scope_at::<Primary>(index);
         let mut guard = ResourceScopeGuard::new(&mut world, primary, None);
 
         guard.world.resources.cancel_scope();
-        let other = guard
-            .world
-            .resources
-            .take_for_scope::<Other>()
-            .expect("other scope");
+        let store = &mut guard.world.resources;
+        let index = store.scope_index::<Other>().expect("other slot");
+        let other = store.take_for_scope_at::<Other>(index);
         assert!(guard.restore().is_err());
-        assert!(!guard
-            .world
-            .resources
-            .prepare_scope::<Other>()
-            .expect("scope sentinel cleared"));
+        let store = &guard.world.resources;
+        let index = store
+            .scope_index::<Other>()
+            .expect("scope sentinel cleared");
+        assert!(!store.is_present_at(index));
         drop(other);
     }
 }

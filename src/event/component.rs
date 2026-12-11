@@ -81,28 +81,6 @@ impl ComponentLifecycleRegistry {
         Ok(())
     }
 
-    pub fn ensure_storage_channels(
-        &self,
-        storage: &mut EventStorage,
-        registry: &EventRegistry,
-        owner: &WorldOwner,
-    ) {
-        for index in 0..self.added_event_indices.len() {
-            if let Some(event_index) = self.added_event_indices[index] {
-                let event_id = EventId::new(owner.clone(), event_index);
-                if let Some(options) = registry.options(&event_id) {
-                    storage.ensure_channel(event_index as usize, options.retention())
-                }
-            }
-            if let Some(event_index) = self.removed_event_indices[index] {
-                let event_id = EventId::new(owner.clone(), event_index);
-                if let Some(options) = registry.options(&event_id) {
-                    storage.ensure_channel(event_index as usize, options.retention())
-                }
-            }
-        }
-    }
-
     pub fn emit_added(
         &self,
         storage: &mut EventStorage,
@@ -230,8 +208,9 @@ mod tests {
         lifecycle
             .register_component(&mut registry, &owner, 4)
             .expect("register");
-        let mut storage = EventStorage::new(0);
-        lifecycle.ensure_storage_channels(&mut storage, &registry, &owner);
+        let mut storage = EventStorage::from_retentions(registry.retentions());
+        assert!(lifecycle.added_event_id(&owner, 3).is_none());
+        assert!(lifecycle.removed_event_id(&owner, 3).is_none());
         let entity = EntityId::from_parts(0, 1);
         let component = ComponentId::new(owner.clone(), 4);
         let added = lifecycle.added_event_id(&owner, 4).expect("added");
@@ -247,15 +226,14 @@ mod tests {
     }
 
     #[test]
-    fn ensure_storage_channels_opens_registered_lifecycle_events() {
+    fn storage_opens_registered_lifecycle_events() {
         let owner = WorldOwner::new();
         let mut registry = EventRegistry::new();
         let mut lifecycle = ComponentLifecycleRegistry::new();
         lifecycle
             .register_component(&mut registry, &owner, 0)
             .expect("register");
-        let mut storage = EventStorage::new(2);
-        lifecycle.ensure_storage_channels(&mut storage, &registry, &owner);
+        let mut storage = EventStorage::from_retentions(registry.retentions());
         let entity = EntityId::from_parts(0, 1);
         let component = ComponentId::new(owner.clone(), 0);
         let added = lifecycle.added_event_id(&owner, 0).expect("added");
@@ -272,9 +250,6 @@ mod tests {
         storage
             .send(&removed, ComponentRemoved { entity, component })
             .expect("send removed");
-
-        let empty_registry = EventRegistry::new();
-        lifecycle.ensure_storage_channels(&mut storage, &empty_registry, &owner);
 
         lifecycle.clear_added_event_for_test(0);
         lifecycle.clear_removed_event_for_test(0);

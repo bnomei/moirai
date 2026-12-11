@@ -5,6 +5,26 @@ use alloc::vec;
 use rstest::rstest;
 
 #[rstest]
+fn sparse_holes_do_not_alias_dense_row_zero() {
+    let mut alloc = EntityAllocator::new();
+    let low = alloc.alloc();
+    let high = alloc.alloc();
+    let mut set = SparseSet::new();
+    set.insert_with_tick(high, 7, ChangeTick::ZERO);
+    assert_eq!(set.dense_index(high), Some(0));
+    assert_eq!(set.remove(low), None);
+
+    let later = ChangeTick::from_raw(2);
+    set.insert_with_tick(low, 9, later);
+    assert_eq!(set.remove(high), Some(7));
+    assert_eq!(set.dense_index(high), None);
+    assert_eq!(set.dense_index(low), Some(0));
+    assert_eq!(set.get(low), Some(&9));
+    assert_eq!(set.added_tick(0), Some(later));
+    assert_eq!(set.changed_tick(0), Some(later));
+}
+
+#[rstest]
 fn swap_remove_repairs_reverse_indices() {
     let mut alloc = EntityAllocator::new();
     let a = alloc.alloc();

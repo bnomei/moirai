@@ -7,32 +7,11 @@ use crate::world::World;
 
 use super::plan::{ResolvedPlan, TraversalSource};
 
-pub(crate) fn validate_exact_id_duplicates(
-    world: &World,
-    ids: &[EntityId],
-) -> Result<(), QueryError> {
-    for (index, &entity) in ids.iter().enumerate() {
-        if !world.owns_entity(entity)
-            || !world.is_alive(entity)
-            || world.allocator_is_reserved(entity)
-        {
-            continue;
-        }
-        if ids[..index].contains(&entity) {
-            return Err(QueryError::DuplicateExactId { entity });
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn entity_matches_structural(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
 ) -> bool {
-    if world.allocator_is_reserved(entity) {
-        return false;
-    }
     if !world.is_alive(entity) {
         return false;
     }
@@ -65,9 +44,6 @@ pub(crate) fn entity_matches_structural_with_covered(
     plan: &ResolvedPlan,
     covered_required: &[usize],
 ) -> bool {
-    if world.allocator_is_reserved(entity) {
-        return false;
-    }
     if !world.is_alive(entity) {
         return false;
     }
@@ -157,20 +133,35 @@ pub(crate) fn validate_exact_ids(world: &World, plan: &ResolvedPlan) -> Result<(
     let TraversalSource::Exact { ids } = &plan.traversal else {
         return Ok(());
     };
-    if ids.iter().any(|&entity| !world.owns_entity(entity)) {
+    if ids
+        .ordered()
+        .iter()
+        .any(|&entity| !world.owns_entity(entity))
+    {
         return Err(QueryError::WrongOwner);
     }
+    validate_exact_availability(world, plan)
+}
+
+/// Prepared handles already validated ownership of their immutable ordered list.
+pub(crate) fn validate_exact_availability(
+    world: &World,
+    plan: &ResolvedPlan,
+) -> Result<(), QueryError> {
+    let TraversalSource::Exact { ids } = &plan.traversal else {
+        return Ok(());
+    };
     if plan.exact_id_policy == Some(ExactIdPolicy::ErrorOnUnavailable) {
-        for &entity in ids {
-            if !world.is_alive(entity)
-                || world.allocator_is_reserved(entity)
-                || !entity_matches_structural(world, entity, plan)
-            {
+        for &entity in ids.ordered().iter() {
+            if !entity_matches_structural(world, entity, plan) {
                 return Err(QueryError::MissingExactId { entity });
             }
         }
     }
-    validate_exact_id_duplicates(world, ids)
+    if let Some(entity) = ids.repeated_ids().find(|&entity| world.is_alive(entity)) {
+        return Err(QueryError::DuplicateExactId { entity });
+    }
+    Ok(())
 }
 
 fn tick_in_window(tick: Option<ChangeTick>, since: ChangeTick, captured_now: ChangeTick) -> bool {
@@ -422,13 +413,15 @@ mod tests {
         let mut world = builder.build().expect("build");
         let stale = world.spawn().expect("spawn");
         world.despawn(stale).expect("despawn");
-        assert!(validate_exact_id_duplicates(&world, &[stale, stale]).is_ok());
 
         let reserved = world
             .commands()
             .expect("commands")
             .spawn()
             .expect("reserve");
-        assert!(validate_exact_id_duplicates(&world, &[reserved, reserved]).is_ok());
+        let mut plan = sparse_plan(0);
+        plan.traversal = TraversalSource::exact(&[stale, reserved, stale, reserved]);
+        plan.exact_id_policy = Some(ExactIdPolicy::SkipUnavailable);
+        assert!(validate_exact_ids(&world, &plan).is_ok());
     }
 }

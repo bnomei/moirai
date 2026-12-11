@@ -45,12 +45,18 @@ impl Drop for IdentityTracked {
 #[test]
 fn spawn_bundle_with_table_components() {
     let mut builder = WorldBuilder::new();
-    builder
+    let position = builder
         .register_component::<Position>(ComponentOptions::table())
         .expect("position");
     builder
         .register_component::<Velocity>(ComponentOptions::table())
         .expect("velocity");
+    assert_eq!(
+        builder
+            .register_component::<Position>(ComponentOptions::table())
+            .unwrap(),
+        position
+    );
     let mut world = builder.build().expect("build");
 
     let entity = world
@@ -111,6 +117,88 @@ fn tuple_and_dynamic_bundles_spawn_non_clone_values() {
             .0,
         4
     );
+}
+
+#[test]
+fn exact_table_mutation_reads_the_requested_rows_across_migrations() {
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<Velocity>(ComponentOptions::table())
+        .unwrap();
+    builder
+        .register_component::<Position>(ComponentOptions::table())
+        .unwrap();
+    builder
+        .register_component::<Mass>(ComponentOptions::table())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let ids: Vec<_> = (0..5)
+        .map(|i| world.spawn_bundle((Position(i), Velocity(10 + i))).unwrap())
+        .collect();
+    world.insert(ids[1], Mass(7)).unwrap();
+    world.insert(ids[3], Mass(9)).unwrap();
+    let order = [4, 0, 3, 1, 2].map(|i| ids[i]);
+    let spec =
+        QuerySpec::new().exact_ids(order.to_vec(), moirai::ExactIdPolicy::ErrorOnUnavailable);
+    let mut query = world
+        .prepare_query2::<Position, Velocity>(spec, QueryPolicy::Prepared)
+        .unwrap();
+    let mut visited = Vec::new();
+    query
+        .for_each_mut_read(&mut world, QueryWindow::All, |id, p, v| {
+            visited.push(id);
+            p.0 += v.0;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(visited, order);
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            world.get::<Position>(id).unwrap(),
+            Some(&Position(10 + 2 * i as i32))
+        );
+    }
+}
+
+#[test]
+fn table_mutation_reports_the_first_missing_row_after_unwinding_despawn() {
+    struct Fragile(bool);
+    impl Drop for Fragile {
+        fn drop(&mut self) {
+            if self.0 {
+                panic!("component drop");
+            }
+        }
+    }
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<Fragile>(ComponentOptions::table())
+        .unwrap();
+    builder
+        .register_component::<Position>(ComponentOptions::table())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let first = world.spawn_bundle((Fragile(false), Position(1))).unwrap();
+    let last = world.spawn_bundle((Fragile(true), Position(2))).unwrap();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.despawn(last))).is_err()
+    );
+    let spec =
+        QuerySpec::new().exact_ids(vec![first, last], moirai::ExactIdPolicy::ErrorOnUnavailable);
+    let mut query = world
+        .prepare_query2::<Position, Fragile>(spec, QueryPolicy::Prepared)
+        .unwrap();
+    let tick = world.change_tick();
+    let result = query.for_each_mut_read(&mut world, QueryWindow::All, |_, p, _| {
+        p.0 += 10;
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(moirai::QueryError::TraversalAborted { entity, .. }) if entity == last)
+    );
+    assert_eq!(world.change_tick().raw(), tick.raw() + 2);
+    assert_eq!(world.get::<Position>(first).unwrap(), Some(&Position(11)));
+    assert_eq!(world.get::<Position>(last).unwrap(), Some(&Position(2)));
 }
 
 #[test]

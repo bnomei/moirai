@@ -213,6 +213,16 @@ impl FixedAccumulator {
     }
 
     fn substep_plan(total: Duration, config: &FixedConfig) -> (FixedPlan, Duration) {
+        if total < config.delta() {
+            return (
+                FixedPlan {
+                    work: FixedWork::Steps(0),
+                    dropped: None,
+                    coalesced: None,
+                },
+                total,
+            );
+        }
         let delta_nanos = config.delta().as_nanos();
         let total_nanos = total.as_nanos();
         let due = total_nanos / delta_nanos;

@@ -348,18 +348,24 @@ fn rejected_existing_entity_bundle_leaves_the_batch_unchanged() {
     let mut world = builder.build().expect("build");
     let entity = world.spawn().expect("spawn");
 
-    let error = world
-        .commands()
-        .expect("commands")
-        .insert_bundle(
-            entity,
-            RejectedExistingBundle {
-                drops: Rc::clone(&drops),
-            },
-        )
-        .expect_err("reject");
-
-    assert!(matches!(error, WorldError::WrongStorageKind { .. }));
-    assert_eq!(drops.get(), 1);
-    assert!(!world.has_pending_commands());
+    for pending in [false, true] {
+        let mut commands = world.commands().expect("commands");
+        let reserved = pending.then(|| commands.spawn().expect("queue spawn"));
+        let before = drops.get();
+        let error = commands
+            .insert_bundle(
+                entity,
+                RejectedExistingBundle {
+                    drops: Rc::clone(&drops),
+                },
+            )
+            .expect_err("reject");
+        assert!(matches!(error, WorldError::WrongStorageKind { .. }));
+        assert_eq!(drops.get(), before + 1);
+        assert_eq!(world.has_pending_commands(), pending);
+        world.flush().expect("flush original batch");
+        if let Some(reserved) = reserved {
+            assert!(world.is_alive(reserved));
+        }
+    }
 }

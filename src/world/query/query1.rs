@@ -1,8 +1,11 @@
 //! Single-component query execution, matching, and delta collection.
 
+use core::num::NonZeroU32;
+
 use crate::entity::EntityId;
-use crate::query::{Query1, QueryError, QueryParams, QuerySpec};
-use crate::storage::TypedSparseStorage;
+use crate::query::{
+    decode_delta_row, encode_delta_row, Query1, QueryError, QueryParams, QuerySpec,
+};
 use crate::time::ChangeTick;
 use crate::world::World;
 
@@ -87,12 +90,12 @@ impl World {
                 let archetypes = table_archetypes.expect("table archetypes prepared");
                 Ok(crate::query::Query1State::Table {
                     archetypes,
-                    archetype_index: 0,
-                    row: 0,
+                    rows: [].iter().zip([].iter()),
+                    row_type: core::any::TypeId::of::<T>(),
                 })
             }
             TraversalSource::Exact { ids } => Ok(crate::query::Query1State::Exact {
-                ids: ids.clone(),
+                ids: ids.ordered().clone(),
                 index: 0,
             }),
         }
@@ -117,38 +120,12 @@ impl World {
         )
     }
 
-    #[allow(clippy::needless_lifetimes)]
-    pub(crate) fn query1_match_sparse<'w, T: 'static>(
-        &'w self,
-        entity: EntityId,
-        plan: &ResolvedPlan,
-        since: ChangeTick,
-        captured_now: ChangeTick,
-        store: &'w TypedSparseStorage<T>,
-    ) -> Option<&'w T> {
-        if !entity_matches(self, entity, plan, since, captured_now) {
-            return None;
-        }
-        store.get(entity)
-    }
-
-    pub(crate) fn query1_match_table<T: 'static>(
+    pub(crate) fn query_table_values<T: 'static>(
         &self,
-        entity: EntityId,
-        plan: &ResolvedPlan,
-        since: ChangeTick,
-        captured_now: ChangeTick,
-        additional_covered_required: Option<usize>,
-    ) -> Option<&T> {
-        let matches = if let Some(additional) = additional_covered_required {
-            self.query1_accept_source_covered(entity, plan, since, captured_now, additional)
-        } else {
-            entity_matches(self, entity, plan, since, captured_now)
-        };
-        if !matches {
-            return None;
-        }
-        self.archetypes.get_table(entity, plan.primary_index as u32)
+        archetype: usize,
+        index: usize,
+    ) -> Option<&[T]> {
+        self.archetypes.table_values(archetype, index as u32)
     }
 
     pub(crate) fn query1_match_cached<T: 'static>(
@@ -193,6 +170,10 @@ impl World {
         self.archetypes.entity_slots(archetype)
     }
 
+    pub(crate) fn skip_empty_table_prefix<'a>(&self, rest: &'a [usize]) -> &'a [usize] {
+        self.archetypes.skip_empty_prefix(rest)
+    }
+
     pub(crate) fn table_archetypes(&self, component_index: usize) -> Option<&[usize]> {
         self.table_archetype_cache
             .get(component_index)
@@ -210,55 +191,47 @@ impl World {
         cursor
     }
 
+    /// A single relevant record is returned directly; otherwise the result is in
+    /// `entities`. Only buffered rows have reverse entries to clear on the next call.
     pub(crate) fn collect_query_delta_entities(
         &self,
         cursor: &core::cell::Cell<u64>,
         plan: &ResolvedPlan,
         entities: &mut alloc::vec::Vec<EntityId>,
-        reverse: &mut alloc::vec::Vec<Option<usize>>,
-    ) {
+        reverse: &mut alloc::vec::Vec<Option<NonZeroU32>>,
+    ) -> Option<EntityId> {
         for entity in entities.drain(..) {
             reverse[entity.slot() as usize] = None;
         }
 
-        let since = cursor.get();
-        let retained_start = self
-            .query_delta_changes
-            .front()
-            .map_or(self.query_delta_next_sequence, |(sequence, _, _)| *sequence);
-        // Entries are assigned contiguous sequence numbers. Convert the cursor
-        // directly into a VecDeque index so a current query does not rescan a
-        // long prefix retained for another, lagging query. Clamp deliberately:
-        // an older cursor consumes everything retained, while a newer cursor
-        // consumes nothing and is brought back to the world's current edge.
-        let offset = if since <= retained_start {
-            0
-        } else if since >= self.query_delta_next_sequence {
-            self.query_delta_changes.len()
-        } else {
-            usize::try_from(since - retained_start)
-                .unwrap_or(self.query_delta_changes.len())
-                .min(self.query_delta_changes.len())
-        };
-        for &(_, entity, component_index) in self.query_delta_changes.range(offset..) {
-            if !plan_depends_on_component(plan, component_index) {
+        let offset = self.query_delta_offset(cursor.get());
+        if self.query_delta_changes.len() - offset == 1 {
+            let change = self.query_delta_changes[offset];
+            cursor.set(self.query_delta_next_sequence);
+            return plan_depends_on_component(plan, change.component_index as usize)
+                .then(|| change.entity(&self.owner));
+        }
+        for &change in self.query_delta_changes.range(offset..) {
+            if !plan_depends_on_component(plan, change.component_index as usize) {
                 continue;
             }
 
-            let slot = entity.slot() as usize;
+            let entity = change.entity(&self.owner);
+            let slot = change.slot as usize;
             if reverse.len() <= slot {
                 reverse.resize(slot + 1, None);
             }
-            if let Some(index) = reverse[slot] {
+            if let Some(row) = reverse[slot] {
                 // Slot reuse can put multiple generations in the retained log.
                 // Only the most recent generation can determine final membership.
-                entities[index] = entity;
+                entities[decode_delta_row(row)] = entity;
             } else {
-                reverse[slot] = Some(entities.len());
+                reverse[slot] = Some(encode_delta_row(entities.len()));
                 entities.push(entity);
             }
         }
         cursor.set(self.query_delta_next_sequence);
+        None
     }
 
     pub(crate) fn query_component_population(
@@ -291,17 +264,13 @@ impl World {
         component_index: usize,
     ) {
         cursor.set(u64::MAX - 1);
-        self.query_delta_changes
-            .push_back((u64::MAX - 1, entity, component_index));
+        self.push_query_delta_change(entity, component_index);
         self.query_delta_next_sequence = u64::MAX;
     }
 
     #[cfg(test)]
     pub(crate) fn query_delta_sequences_for_test(&self) -> alloc::vec::Vec<u64> {
-        self.query_delta_changes
-            .iter()
-            .map(|(sequence, _, _)| *sequence)
-            .collect()
+        (self.query_delta_retained_start()..self.query_delta_next_sequence).collect()
     }
 }
 
@@ -334,6 +303,35 @@ mod tests {
             .register_component::<Table>(ComponentOptions::table())
             .expect("table");
         builder.build().expect("world")
+    }
+
+    #[test]
+    fn delta_removal_keeps_its_generation_after_unrelated_slot_reuse() {
+        let mut world = world();
+        let old = world.spawn().unwrap();
+        world.insert(old, Sparse(1)).unwrap();
+        let plan = world
+            .resolve_query1_plan::<Sparse>(&QuerySpec::new())
+            .unwrap();
+        let fast = world.register_query_delta_cursor();
+        let slow = world.register_query_delta_cursor();
+        world.despawn(old).unwrap();
+        let new = world.spawn().unwrap();
+        assert_eq!(new.slot(), old.slot());
+        assert_ne!(new, old);
+
+        let mut changed = alloc::vec::Vec::new();
+        let mut reverse = alloc::vec::Vec::new();
+        assert_eq!(
+            world.collect_query_delta_entities(&fast, &plan, &mut changed, &mut reverse),
+            Some(old)
+        );
+        world.insert(new, Table(2)).unwrap();
+        assert_eq!(
+            world.collect_query_delta_entities(&slow, &plan, &mut changed, &mut reverse),
+            None
+        );
+        assert_eq!(changed.as_slice(), &[old]);
     }
 
     #[test]
@@ -399,20 +397,18 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Sparse(5)).expect("sparse");
         world.insert(entity, Table(6)).expect("table");
+        let sparse_only = world.spawn().expect("sparse only");
+        world.insert(sparse_only, Sparse(7)).expect("sparse");
         let now = world.change_tick();
 
+        assert!(world
+            .query::<Sparse>(&QuerySpec::new().with::<Table>(), QueryParams::new())
+            .expect("sparse driver with table requirement")
+            .map(|(entity, value)| (entity, value.0))
+            .eq([(entity, 5)]));
         let sparse_plan = world
             .resolve_query1_plan::<Sparse>(&QuerySpec::new())
             .expect("sparse plan");
-        let sparse_store = world
-            .sparse_store_by_index::<Sparse>(sparse_plan.primary_index)
-            .expect("sparse store");
-        assert_eq!(
-            world
-                .query1_match_sparse(entity, &sparse_plan, ChangeTick::ZERO, now, sparse_store)
-                .map(|value| value.0),
-            Some(5)
-        );
         assert_eq!(
             world
                 .query1_match_cached::<Sparse>(entity, &sparse_plan)
@@ -426,22 +422,9 @@ mod tests {
             Some(5)
         );
 
-        let sparse_index = world.component_index::<Sparse>().expect("sparse index");
         let table_plan = world
             .resolve_query1_plan::<Table>(&QuerySpec::new().with::<Sparse>())
             .expect("table plan");
-        assert_eq!(
-            world
-                .query1_match_table::<Table>(
-                    entity,
-                    &table_plan,
-                    ChangeTick::ZERO,
-                    now,
-                    Some(sparse_index),
-                )
-                .map(|value| value.0),
-            Some(6)
-        );
         assert_eq!(
             world
                 .query1_match_cached::<Table>(entity, &table_plan)
@@ -460,14 +443,10 @@ mod tests {
             .query1_match_any_storage::<Sparse>(missing, &sparse_plan, ChangeTick::ZERO, now,)
             .is_none());
         assert!(world
-            .query1_match_table::<Table>(
-                missing,
-                &table_plan,
-                ChangeTick::ZERO,
-                now,
-                Some(sparse_index),
-            )
-            .is_none());
+            .query::<Table>(&QuerySpec::new().with::<Sparse>(), QueryParams::new())
+            .expect("table driver with sparse requirement")
+            .map(|(id, value)| (id, value.0))
+            .eq([(entity, 6)]));
 
         let all_plan = world
             .resolve_entity_plan(&QuerySpec::new())

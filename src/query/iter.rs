@@ -2,9 +2,10 @@
 //!
 //! Iterators walk sparse dense slots, archetype tables, exact id lists, or materialized caches.
 //! Change-detection cursors commit on exhaustion, not on partial prefix iteration.
+//! A caller can widen a covariant iterator between polls. Cached columns that replace
+//! per-row downcasts must still match the exact type at the next poll.
 
 use alloc::rc::Rc;
-use alloc::vec::Vec;
 
 use crate::entity::EntityId;
 use crate::world::query::cached_source::QueryCachedSource;
@@ -32,11 +33,11 @@ pub(crate) enum Query1State<'w, T: 'static> {
     /// Row scan across archetypes that contain the driver table component.
     Table {
         archetypes: &'w [usize],
-        archetype_index: usize,
-        row: usize,
+        rows: core::iter::Zip<core::slice::Iter<'w, u32>, core::slice::Iter<'w, T>>,
+        row_type: core::any::TypeId,
     },
     /// Caller-ordered exact entity id list.
-    Exact { ids: Vec<EntityId>, index: usize },
+    Exact { ids: Rc<[EntityId]>, index: usize },
     /// Membership or result cache lookup with optional temporal re-filtering.
     Cached {
         source: QueryCachedSource,
@@ -47,6 +48,8 @@ pub(crate) enum Query1State<'w, T: 'static> {
         ids: &'w [EntityId],
         index: usize,
         apply_temporal: bool,
+        sparse: Option<&'w crate::storage::TypedSparseStorage<T>>,
+        bound_type: core::any::TypeId,
     },
     /// Iterator exhausted; cursor may commit on drop.
     Done,
@@ -61,24 +64,25 @@ pub struct Query2<'w, 'c, A: 'static, B: 'static> {
     pub(crate) since: crate::time::ChangeTick,
     pub(crate) cursor_committed: bool,
     pub(crate) cursor: Option<&'c mut crate::query::QueryCursor>,
-    pub(crate) state: Query2State<'w>,
+    pub(crate) state: Query2State<'w, A, B>,
     pub(crate) second_index: usize,
     pub(crate) second_is_table: bool,
-    pub(crate) marker: core::marker::PhantomData<fn() -> (A, B)>,
 }
 
 /// Active traversal source for a [`Query2`] iterator.
-pub(crate) enum Query2State<'w> {
+pub(crate) enum Query2State<'w, A: 'static, B: 'static> {
     /// Dense iteration over the smaller sparse driver population.
     Sparse { slots: &'w [u32], index: usize },
     /// Row scan across archetypes that contain the driver table component.
     Table {
         archetypes: &'w [usize],
-        archetype_index: usize,
-        row: usize,
+        rows: core::iter::Enumerate<core::slice::Iter<'w, u32>>,
+        first: RunColumn<'w, A>,
+        second: RunColumn<'w, B>,
+        row_type: core::any::TypeId,
     },
     /// Caller-ordered exact entity id list.
-    Exact { ids: Vec<EntityId>, index: usize },
+    Exact { ids: Rc<[EntityId]>, index: usize },
     /// Membership or result cache lookup.
     Cached {
         source: QueryCachedSource,
@@ -92,6 +96,34 @@ pub(crate) enum Query2State<'w> {
     },
     /// Iterator exhausted; cursor may commit on drop.
     Done,
+}
+
+/// Columns borrowed only for the current immutable table run.
+pub(crate) enum RunColumn<'w, T: 'static> {
+    Table(&'w [T]),
+    Sparse(&'w crate::storage::TypedSparseStorage<T>),
+}
+
+impl<'w, T: 'static> RunColumn<'w, T> {
+    fn bind(
+        world: &'w crate::world::World,
+        archetype: usize,
+        index: usize,
+        table: bool,
+    ) -> Option<Self> {
+        if table {
+            world.query_table_values(archetype, index).map(Self::Table)
+        } else {
+            world.sparse_store_by_index(index).ok().map(Self::Sparse)
+        }
+    }
+
+    fn get(&self, row: usize, entity: EntityId) -> Option<&'w T> {
+        match *self {
+            Self::Table(values) => values.get(row),
+            Self::Sparse(store) => store.get(entity),
+        }
+    }
 }
 
 impl<'w, 'c, T: 'static> Query1<'w, 'c, T> {
@@ -135,9 +167,28 @@ impl<'w, 'c, T: 'static> Query1<'w, 'c, T> {
                 ids,
                 index: 0,
                 apply_temporal,
+                bound_type: core::any::TypeId::of::<T>(),
+                sparse: if plan.primary_is_table || ids.is_empty() {
+                    None
+                } else {
+                    world.typed_sparse_store(plan.primary_index)
+                },
             }
         } else {
             world.query1_state::<T>(&plan, None, table_archetypes)?
+        };
+        // Construct the real source first to preserve storage errors. An empty
+        // borrowed source, unlike Done, cannot commit an unpolled cursor on drop.
+        let state = if plan.empty_temporal_window(since, captured_now) {
+            Query1State::Borrowed {
+                ids: &[],
+                index: 0,
+                apply_temporal: false,
+                sparse: None,
+                bound_type: core::any::TypeId::of::<T>(),
+            }
+        } else {
+            state
         };
         Ok(Self {
             world,
@@ -181,65 +232,69 @@ impl<'w, 'c, T: 'static> Iterator for Query1<'w, 'c, T> {
                 }
                 Query1State::Sparse { store, index } => {
                     let slots = store.dense_slots();
+                    let covered = self
+                        .additional_covered_required
+                        .unwrap_or(self.plan.primary_index);
                     while *index < slots.len() {
                         let dense_index = *index;
                         let slot = slots[dense_index];
                         *index += 1;
                         let entity = self.world.entity_from_slot(slot);
-                        if let Some(additional) = self.additional_covered_required {
-                            if !self.world.query1_accept_source_covered(
-                                entity,
-                                &self.plan,
-                                self.since,
-                                self.captured_now,
-                                additional,
-                            ) {
-                                continue;
-                            }
-                            let value = store
-                                .dense_value(dense_index)
-                                .expect("sparse dense slot and value vectors stay aligned");
-                            return Some((entity, value));
-                        }
-                        if let Some(value) = self.world.query1_match_sparse::<T>(
+                        if !self.world.query1_accept_source_covered(
                             entity,
                             &self.plan,
                             self.since,
                             self.captured_now,
-                            store,
+                            covered,
                         ) {
-                            return Some((entity, value));
+                            continue;
                         }
+                        let value = store
+                            .dense_value(dense_index)
+                            .expect("sparse dense slot and value vectors stay aligned");
+                        return Some((entity, value));
                     }
                     self.state = Query1State::Done;
                 }
                 Query1State::Table {
                     archetypes,
-                    archetype_index,
-                    row,
-                } => {
-                    while *archetype_index < archetypes.len() {
-                        let archetype = archetypes[*archetype_index];
-                        let slots = self.world.archetype_entity_slots(archetype);
-                        while *row < slots.len() {
-                            let slot = slots[*row];
-                            *row += 1;
-                            let entity = self.world.entity_from_slot(slot);
-                            if let Some(value) = self.world.query1_match_table::<T>(
-                                entity,
-                                &self.plan,
-                                self.since,
-                                self.captured_now,
-                                self.additional_covered_required,
-                            ) {
-                                return Some((entity, value));
-                            }
-                        }
-                        *archetype_index += 1;
-                        *row = 0;
+                    rows,
+                    row_type,
+                } => loop {
+                    if *row_type != core::any::TypeId::of::<T>() {
+                        *rows = [].iter().zip([].iter());
+                        *row_type = core::any::TypeId::of::<T>();
                     }
-                    self.state = Query1State::Done;
-                }
+                    for (&slot, value) in rows.by_ref() {
+                        let entity = self.world.entity_from_slot(slot);
+                        if self.world.query1_accept_source_covered(
+                            entity,
+                            &self.plan,
+                            self.since,
+                            self.captured_now,
+                            self.additional_covered_required
+                                .unwrap_or(self.plan.primary_index),
+                        ) {
+                            return Some((entity, value));
+                        }
+                    }
+                    let Some((&archetype, rest)) = archetypes.split_first() else {
+                        self.state = Query1State::Done;
+                        break;
+                    };
+                    *archetypes = rest;
+                    let slots = self.world.archetype_entity_slots(archetype);
+                    if !slots.is_empty() {
+                        if let Some(values) = self
+                            .world
+                            .query_table_values(archetype, self.plan.primary_index)
+                        {
+                            *rows = slots.iter().zip(values);
+                        }
+                    } else {
+                        *archetypes = self.world.skip_empty_table_prefix(rest);
+                    }
+                },
                 Query1State::Exact { ids, index } => {
                     while *index < ids.len() {
                         let entity = ids[*index];
@@ -293,6 +348,8 @@ impl<'w, 'c, T: 'static> Iterator for Query1<'w, 'c, T> {
                     ids,
                     index,
                     apply_temporal,
+                    sparse,
+                    bound_type,
                 } => {
                     while *index < ids.len() {
                         let entity = ids[*index];
@@ -308,7 +365,12 @@ impl<'w, 'c, T: 'static> Iterator for Query1<'w, 'c, T> {
                         {
                             continue;
                         }
-                        let value = self.world.query1_match_cached::<T>(entity, &self.plan);
+                        let value = match *sparse {
+                            Some(store) if *bound_type == core::any::TypeId::of::<T>() => {
+                                store.get(entity)
+                            }
+                            _ => self.world.query1_match_cached::<T>(entity, &self.plan),
+                        };
                         let value = match value {
                             Some(value) => value,
                             None => continue,
@@ -355,7 +417,6 @@ impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
             state,
             second_index,
             second_is_table,
-            marker: core::marker::PhantomData,
         })
     }
 
@@ -372,6 +433,15 @@ impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
         second_is_table: bool,
     ) -> Result<Self, crate::query::QueryError> {
         let state = Self::state(world, &plan, None, materialized, table_archetypes)?;
+        let state = if plan.empty_temporal_window(since, captured_now) {
+            Query2State::Borrowed {
+                ids: &[],
+                index: 0,
+                apply_temporal: false,
+            }
+        } else {
+            state
+        };
         Ok(Self {
             world,
             params_fingerprint: plan.fingerprint,
@@ -383,7 +453,6 @@ impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
             state,
             second_index,
             second_is_table,
-            marker: core::marker::PhantomData,
         })
     }
 
@@ -393,7 +462,7 @@ impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
         cached: Option<QueryCachedSource>,
         materialized: Option<(&'w [EntityId], bool)>,
         table_archetypes: Option<&'w [usize]>,
-    ) -> Result<Query2State<'w>, crate::query::QueryError> {
+    ) -> Result<Query2State<'w, A, B>, crate::query::QueryError> {
         if let Some((ids, apply_temporal)) = materialized {
             return Ok(Query2State::Borrowed {
                 ids,
@@ -422,11 +491,13 @@ impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
             }
             crate::world::query::plan::TraversalSource::Table { .. } => Ok(Query2State::Table {
                 archetypes: table_archetypes.expect("table archetypes prepared"),
-                archetype_index: 0,
-                row: 0,
+                rows: [].iter().enumerate(),
+                first: RunColumn::Table(&[]),
+                second: RunColumn::Table(&[]),
+                row_type: core::any::TypeId::of::<(A, B)>(),
             }),
             crate::world::query::plan::TraversalSource::Exact { ids } => Ok(Query2State::Exact {
-                ids: ids.clone(),
+                ids: ids.ordered().clone(),
                 index: 0,
             }),
         }
@@ -450,12 +521,13 @@ impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
 
     fn match_entity(&self, entity: EntityId, filter: CandidateFilter) -> Option<(&'w A, &'w B)> {
         let matches = match filter {
-            CandidateFilter::Full => crate::world::query::filter::entity_matches(
+            CandidateFilter::Full => crate::world::query::filter::entity_matches_with_covered(
                 self.world,
                 entity,
                 &self.plan,
                 self.since,
                 self.captured_now,
+                &[self.plan.primary_index, self.second_index],
             ),
             CandidateFilter::Temporal => crate::world::query::filter::entity_matches_temporal(
                 self.world,
@@ -501,24 +573,60 @@ impl<'w, 'c, A: 'static, B: 'static> Iterator for Query2<'w, 'c, A, B> {
                 }
                 Query2State::Table {
                     archetypes,
-                    archetype_index,
-                    row,
-                } => {
-                    let mut entity = None;
-                    while *archetype_index < archetypes.len() && entity.is_none() {
-                        let slots = self
-                            .world
-                            .archetype_entity_slots(archetypes[*archetype_index]);
-                        if let Some(slot) = slots.get(*row).copied() {
-                            *row += 1;
-                            entity = Some(self.world.entity_from_slot(slot));
-                        } else {
-                            *archetype_index += 1;
-                            *row = 0;
+                    rows,
+                    first,
+                    second,
+                    row_type,
+                } => loop {
+                    if *row_type != core::any::TypeId::of::<(A, B)>() {
+                        *rows = [].iter().enumerate();
+                        *row_type = core::any::TypeId::of::<(A, B)>();
+                    }
+                    for (row, &slot) in rows.by_ref() {
+                        let entity = self.world.entity_from_slot(slot);
+                        if self.world.query1_accept_source_covered(
+                            entity,
+                            &self.plan,
+                            self.since,
+                            self.captured_now,
+                            self.second_index,
+                        ) {
+                            if let (Some(a), Some(b)) =
+                                (first.get(row, entity), second.get(row, entity))
+                            {
+                                return Some((entity, a, b));
+                            }
                         }
                     }
-                    entity.map(|entity| (entity, CandidateFilter::Full))
-                }
+                    let Some((&archetype, rest)) = archetypes.split_first() else {
+                        break None;
+                    };
+                    *archetypes = rest;
+                    let slots = self.world.archetype_entity_slots(archetype);
+                    if slots.is_empty() {
+                        *archetypes = self.world.skip_empty_table_prefix(rest);
+                        continue;
+                    }
+                    let Some(a) = RunColumn::bind(
+                        self.world,
+                        archetype,
+                        self.plan.primary_index,
+                        self.plan.primary_is_table,
+                    ) else {
+                        continue;
+                    };
+                    let Some(b) = RunColumn::bind(
+                        self.world,
+                        archetype,
+                        self.second_index,
+                        self.second_is_table,
+                    ) else {
+                        continue;
+                    };
+                    *first = a;
+                    *second = b;
+                    *rows = slots.iter().enumerate();
+                },
                 Query2State::Exact { ids, index } => {
                     let entity = ids.get(*index).copied();
                     *index += usize::from(entity.is_some());

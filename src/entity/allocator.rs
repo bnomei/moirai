@@ -109,6 +109,17 @@ impl EntityAllocator {
         self.recycle_slot(slot)
     }
 
+    pub(crate) fn live_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.states
+            .iter()
+            .enumerate()
+            .filter(|&(_, state)| *state == SlotState::Live)
+            .take(self.live_count as usize)
+            .map(|(slot, _)| {
+                EntityId::from_owned_parts(self.owner, slot as u32, self.generations[slot])
+            })
+    }
+
     pub fn is_alive(&self, id: EntityId) -> bool {
         if id.owner() != self.owner {
             return false;

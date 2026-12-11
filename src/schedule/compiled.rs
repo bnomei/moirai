@@ -3,6 +3,7 @@
 //! Holds deterministic per-stage system order, runtime enable flags, set gates,
 //! and the execution lease token mirrored weakly on the world.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,17 +19,17 @@ use crate::time::{FixedAccumulator, FixedConfig};
 pub(crate) struct CompiledStage {
     pub descriptor: StageDescriptor,
     pub system_order: Vec<usize>,
+    /// Bounds the sets of all member systems, including currently disabled ones.
+    pub set_range: core::ops::Range<usize>,
 }
 
 /// Runnable system body with conditions, flush policy, and compiled event access.
 pub(crate) struct CompiledSystem {
     pub name: String,
-    #[allow(dead_code)]
-    pub stage_index: usize,
     pub body: SystemBody,
     pub enabled: bool,
     pub flush_mode: FlushMode,
-    pub conditions: Vec<Condition>,
+    pub conditions: Box<[Condition]>,
     pub in_set_index: Option<usize>,
     pub id: SystemId,
     pub event_access: Rc<crate::world::guard::EventAccess>,
@@ -48,6 +49,8 @@ pub(crate) struct CompiledSchedule {
     pub startup_complete: bool,
     pub system_enabled: Vec<bool>,
     pub set_conditions: Vec<Condition>,
+    /// Bounds set conditions with temporal cursors; empty when none need advancing.
+    pub cursor_range: core::ops::Range<usize>,
 }
 
 impl CompiledSchedule {
@@ -112,6 +115,7 @@ mod tests {
                     flush_mode: FlushMode::Final,
                 },
                 system_order: Vec::new(),
+                set_range: 0..0,
             }],
             systems: Vec::new(),
             update_stage_order: vec![0],
@@ -121,6 +125,7 @@ mod tests {
             startup_complete: false,
             system_enabled: Vec::new(),
             set_conditions: Vec::new(),
+            cursor_range: 0..0,
         }
     }
 
@@ -129,12 +134,11 @@ mod tests {
         let mut schedule = compiled_with_update_stage();
         schedule.systems.push(CompiledSystem {
             name: String::from("work"),
-            stage_index: 0,
             body: Box::new(|_world, _dt| Ok(())),
             enabled: true,
             flush_mode: FlushMode::Final,
             in_set_index: None,
-            conditions: Vec::new(),
+            conditions: Box::default(),
             id: SystemId::new(schedule.owner.clone(), 0, schedule.generation),
             event_access: Rc::new(crate::world::guard::EventAccess::default()),
         });

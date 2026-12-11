@@ -34,6 +34,36 @@ fn events_send_and_read_in_order() {
 }
 
 #[test]
+fn widened_reader_drops_the_clone_as_its_original_event_type() {
+    use std::{any::TypeId, marker::PhantomData};
+    #[derive(Clone)]
+    struct Probe<T: 'static>(Rc<Cell<Option<TypeId>>>, PhantomData<T>);
+    impl<T: 'static> Drop for Probe<T> {
+        fn drop(&mut self) {
+            self.0.set(Some(TypeId::of::<T>()));
+        }
+    }
+    type All = for<'a> fn(&'a ());
+    type Static = fn(&'static ());
+    let mut builder = WorldBuilder::new();
+    builder
+        .add_event::<Probe<All>>(EventOptions::manual())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let dropped = Rc::new(Cell::new(None));
+    world
+        .send(Probe::<All>(dropped.clone(), PhantomData))
+        .unwrap();
+    let mut reader = world
+        .event_reader::<Probe<All>>(EventReaderStart::OldestRetained)
+        .unwrap();
+    assert!(world.read_event(&mut reader).unwrap().is_some());
+    let widened: moirai::event::EventReader<Probe<Static>> = reader;
+    drop(widened);
+    assert_eq!(dropped.get(), Some(TypeId::of::<All>()));
+}
+
+#[test]
 fn bounded_retention_reports_lag() {
     let mut builder = WorldBuilder::new();
     builder
@@ -319,6 +349,41 @@ fn update_and_render_boundaries_clear_only_their_owned_frame_channels() {
             .cloned(),
         Some(RenderEvent(2))
     );
+}
+
+#[test]
+fn unwound_frame_send_still_advances_the_reader_lag_at_cleanup() {
+    #[derive(Clone)]
+    struct Event(bool);
+
+    impl Drop for Event {
+        fn drop(&mut self) {
+            assert!(!self.0, "recycled payload");
+        }
+    }
+
+    let mut builder = moirai::AppBuilder::new();
+    builder
+        .world_builder()
+        .add_event::<Event>(EventOptions::frame(moirai::StageOperation::Update))
+        .unwrap();
+    let mut app = builder.build().unwrap();
+    app.world_mut().send(Event(true)).unwrap();
+    app.update(0.0).unwrap();
+    let mut reader = app
+        .world_mut()
+        .event_reader::<Event>(EventReaderStart::FromNow)
+        .unwrap();
+    let send = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.world_mut().send(Event(false)).unwrap();
+    }));
+    assert!(send.is_err());
+    app.update(0.0).unwrap();
+    assert!(matches!(
+        app.world_mut().read_event(&mut reader),
+        Err(EventReadError::Lagged { dropped: 1 })
+    ));
+    assert!(app.world_mut().read_event(&mut reader).unwrap().is_none());
 }
 
 #[test]

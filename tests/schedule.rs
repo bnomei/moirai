@@ -58,6 +58,38 @@ fn runtime_rejects_undeclared_system_send_without_mutating_channel() {
 }
 
 #[test]
+fn emit_permission_does_not_transfer_to_the_same_channel_in_another_world() {
+    let mut builder = AppBuilder::new();
+    builder
+        .world_builder()
+        .add_event::<RoleEvent>(EventOptions::manual())
+        .unwrap();
+    builder
+        .add_system(
+            System::new("sender", stage::UPDATE, |world, _| {
+                assert!(world.send(RoleEvent(5)).is_err());
+                assert!(world
+                    .event_reader::<RoleEvent>(EventReaderStart::FromNow)
+                    .is_err());
+            })
+            .emits::<RoleEvent>(),
+        )
+        .unwrap();
+    let mut app = builder.build().unwrap();
+    let mut other = WorldBuilder::new();
+    other
+        .add_event::<RoleEvent>(EventOptions::manual())
+        .unwrap();
+    *app.world_mut() = other.build().unwrap();
+    app.update(0.0).unwrap();
+    let mut reader = app
+        .world_mut()
+        .event_reader::<RoleEvent>(EventReaderStart::OldestRetained)
+        .unwrap();
+    assert!(app.world_mut().read_event(&mut reader).unwrap().is_none());
+}
+
+#[test]
 fn runtime_rejects_undeclared_reader_creation() {
     let rejected = Rc::new(Cell::new(false));
     let saw_rejection = Rc::clone(&rejected);
@@ -922,6 +954,45 @@ fn state_changed_runs_after_explicit_apply() {
 }
 
 #[test]
+fn exit_hook_consumes_the_replacement_worlds_pending_request() {
+    fn request(world: &mut moirai::World, next: u8) {
+        world
+            .resource_mut::<State<u8>>()
+            .unwrap()
+            .unwrap()
+            .request(next)
+            .unwrap();
+    }
+
+    let mut other = AppBuilder::new();
+    other.insert_resource(false).insert_state(0u8);
+    other
+        .add_system(apply::<u8>("apply", stage::UPDATE))
+        .unwrap();
+    let mut other = other.build().unwrap();
+    request(other.world_mut(), 1);
+    other.update(0.0).unwrap();
+    request(other.world_mut(), 2);
+
+    let visits = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&visits);
+    let mut builder = AppBuilder::new();
+    builder.insert_state(0u8);
+    builder
+        .add_system(on_exit::<u8>("swap", stage::UPDATE, move |world, _| {
+            let state = world.resource::<State<u8>>().unwrap().unwrap();
+            seen.borrow_mut().push(*state.pending().unwrap());
+            std::mem::swap(world, other.world_mut());
+        }))
+        .unwrap();
+    let mut app = builder.build().unwrap();
+    request(app.world_mut(), 3);
+    app.update(0.0).unwrap();
+    app.update(0.0).unwrap();
+    assert_eq!(*visits.borrow(), [3]);
+}
+
+#[test]
 fn on_exit_runs_once_for_a_pending_request_across_fixed_substeps() {
     static EXITS: AtomicU32 = AtomicU32::new(0);
     EXITS.store(0, Ordering::SeqCst);
@@ -1537,6 +1608,47 @@ fn resource_changed_condition_consumes_observation_across_updates() {
 }
 
 #[test]
+fn resource_condition_tracks_its_type_after_the_body_replaces_the_world() {
+    let mut replacement = WorldBuilder::new();
+    replacement.insert_resource(false).insert_resource(1u32);
+    let mut replacement = Some(replacement.build().unwrap());
+    let runs = Rc::new(Cell::new(0));
+    let observed = Rc::clone(&runs);
+    let bool_runs = Rc::new(Cell::new(0));
+    let observed_bool = Rc::clone(&bool_runs);
+    let mut builder = AppBuilder::new();
+    builder.insert_resource(0u32);
+    builder
+        .add_system(
+            System::new("bool", stage::UPDATE, move |_, _| {
+                observed_bool.set(observed_bool.get() + 1);
+            })
+            .before("watch")
+            .run_if(Condition::resource_exists::<bool>()),
+        )
+        .unwrap();
+    builder
+        .add_system(
+            System::new("watch", stage::UPDATE, move |world, _| {
+                observed.set(observed.get() + 1);
+                if let Some(new_world) = replacement.take() {
+                    *world = new_world;
+                }
+            })
+            .run_if(Condition::resource_changed::<u32>()),
+        )
+        .unwrap();
+    let mut app = builder.build().unwrap();
+    app.update(0.0).unwrap();
+    assert_eq!(bool_runs.get(), 0);
+    app.update(0.0).unwrap();
+    assert_eq!((runs.get(), bool_runs.get()), (1, 1));
+    app.world_mut().insert_resource(2u32).unwrap();
+    app.update(0.0).unwrap();
+    assert_eq!(runs.get(), 2);
+}
+
+#[test]
 fn failed_build_does_not_lock_required_resources() {
     #[derive(Clone)]
     struct Needed(#[allow(dead_code)] u8);
@@ -1728,10 +1840,59 @@ fn set_resource_added_gates_members() {
     app.update(1.0 / 60.0).expect("without resource");
     assert_eq!(A.load(Ordering::SeqCst), 0);
     assert_eq!(B.load(Ordering::SeqCst), 0);
+
+    let members = ["a", "b"].map(|name| app.schedule().system_id(name).expect("member"));
+    for member in &members {
+        app.set_system_enabled(member, false).expect("disable");
+    }
     app.world_mut().insert_resource(Flag).expect("insert");
-    app.update(1.0 / 60.0).expect("after insert");
+    app.update(1.0 / 60.0).expect("no enabled members");
+    assert_eq!(A.load(Ordering::SeqCst), 0);
+    assert_eq!(B.load(Ordering::SeqCst), 0);
+
+    // Skipping all members must not consume the insertion for their shared gate.
+    for member in &members {
+        app.set_system_enabled(member, true).expect("enable");
+    }
+    app.update(1.0 / 60.0).expect("first observation");
     assert_eq!(A.load(Ordering::SeqCst), 1);
     assert_eq!(B.load(Ordering::SeqCst), 1);
+    app.update(1.0 / 60.0).expect("unchanged");
+    assert_eq!(A.load(Ordering::SeqCst), 1);
+    assert_eq!(B.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn temporal_sets_on_either_side_of_a_predicate_consume_changes_independently() {
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let mut builder = AppBuilder::new();
+    builder.insert_resource(1u8);
+    for (label, gate) in [
+        ("a", Condition::resource_changed::<u8>()),
+        ("b", Condition::resource_exists::<u8>()),
+        ("c", Condition::resource_changed::<u8>()),
+    ] {
+        let set = SystemSet::new(label);
+        builder.register_set(set.clone()).unwrap();
+        builder.set_run_if(&set, gate).unwrap();
+        let calls = Rc::clone(&trace);
+        builder
+            .add_system(
+                System::new(label, stage::UPDATE, move |_, _| {
+                    calls.borrow_mut().push(label)
+                })
+                .in_set(&set),
+            )
+            .unwrap();
+    }
+    let mut app = builder.build().unwrap();
+    let a = app.schedule().system_id("a").unwrap();
+    app.set_system_enabled(&a, false).unwrap();
+    app.update(0.0).unwrap();
+    app.set_system_enabled(&a, true).unwrap();
+    app.update(0.0).unwrap();
+    app.update(0.0).unwrap();
+    assert_eq!(*trace.borrow(), ["b", "c", "a", "b", "b"]);
 }
 
 #[test]

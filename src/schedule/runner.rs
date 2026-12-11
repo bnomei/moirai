@@ -86,7 +86,8 @@ fn run_stage_inner(
         return Ok(());
     }
 
-    context.clear_set_cache();
+    let set_range = schedule.stages[stage_index].set_range.clone();
+    context.clear_set_cache(set_range.clone());
     emit(observer, DiagnosticEvent::StageStart { name: stage_label });
 
     let system_order = &schedule.stages[stage_index].system_order;
@@ -138,7 +139,7 @@ fn run_stage_inner(
             });
         }
 
-        for condition in &schedule.systems[system_index].conditions {
+        for condition in schedule.systems[system_index].conditions.iter() {
             condition.advance_cursors(world, system_index, context);
         }
 
@@ -168,11 +169,14 @@ fn run_stage_inner(
     }
 
     // Advance set cursors only for sets that were evaluated this stage pass.
+    let cursor_range = set_range.start.max(schedule.cursor_range.start)
+        ..set_range.end.min(schedule.cursor_range.end);
     for (set_index, condition) in schedule
         .set_conditions
         .iter()
-        .take(context.set_gate_cache.len())
         .enumerate()
+        .skip(cursor_range.start)
+        .take(cursor_range.len())
     {
         if context.set_gate_cached(set_index).is_some() {
             condition.advance_set_cursors(world, set_index, context);
@@ -241,7 +245,7 @@ fn evaluate_system_conditions(
     if conditions.is_empty() {
         return true;
     }
-    for condition in conditions {
+    for condition in conditions.iter() {
         if !condition.evaluate(world, system_index, context) {
             return false;
         }
@@ -288,15 +292,15 @@ mod tests {
                     flush_mode: FlushMode::Final,
                 },
                 system_order: vec![0],
+                set_range: 0..0,
             }],
             systems: vec![CompiledSystem {
                 name: String::from(name),
-                stage_index: 0,
                 body,
                 enabled: true,
                 flush_mode: FlushMode::Final,
                 in_set_index: None,
-                conditions: Vec::new(),
+                conditions: Box::default(),
                 id: SystemId::new(owner, 0, 1),
                 event_access: alloc::rc::Rc::new(crate::world::guard::EventAccess::default()),
             }],
@@ -307,6 +311,7 @@ mod tests {
             startup_complete: false,
             system_enabled: vec![true],
             set_conditions: Vec::new(),
+            cursor_range: 0..0,
         }
     }
 
@@ -329,6 +334,25 @@ mod tests {
         assert_eq!(outcome.fault_stage.as_deref(), Some(stage::UPDATE));
         assert_eq!(outcome.fault_system.as_deref(), Some("noop"));
         assert!(outcome.fault_detail.is_some());
+    }
+
+    #[test]
+    fn next_stage_pass_reevaluates_set_after_fault() {
+        let mut world = WorldBuilder::new().build().expect("world");
+        world.set_run_guard_running_for_test(StageOperation::Update);
+        let mut schedule = schedule_with_system("noop", Box::new(|_, _| Ok(())));
+        let first = core::cell::Cell::new(true);
+        schedule
+            .set_conditions
+            .push(crate::schedule::Condition::from_world(move |_| {
+                first.replace(false)
+            }));
+        schedule.systems[0].in_set_index = Some(0);
+        schedule.stages[0].set_range = 0..1;
+        let mut context = RunContext::with_set_capacity(1);
+        let mut pass = || run_stage(&mut schedule, &mut world, 0, &mut context, 0.0, &mut None);
+        assert!(pass().is_err()); // The first gate passes and begin_system_run faults.
+        assert!(pass().is_ok()); // The reevaluated gate rejects the member.
     }
 
     #[test]

@@ -3,13 +3,17 @@
 //! Typed and untyped tag registration share conflict detection for names, layouts, and storage
 //! policy before dense [`ComponentId`] handles are issued.
 
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::any::{type_name, TypeId};
+use core::hash::{Hash, Hasher};
 use core::mem::{align_of, needs_drop, size_of};
 
 use crate::component::{ComponentOptions, StorageKind};
+use crate::hash::FnvHasher;
 use crate::world::WorldOwner;
 
 /// Dense registry-local component handle scoped to one world owner.
@@ -64,8 +68,35 @@ pub enum RegistrationError {
     },
 }
 
+enum RequestedName<'a> {
+    Default(&'static str),
+    Caller(&'a str),
+}
+
+impl<'a> From<&'a str> for RequestedName<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Caller(name)
+    }
+}
+
+impl RequestedName<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Default(s) => s,
+            Self::Caller(s) => s,
+        }
+    }
+
+    fn into_stored(self) -> Cow<'static, str> {
+        match self {
+            Self::Default(s) => Cow::Borrowed(s),
+            Self::Caller(s) => Cow::Owned(s.to_string()),
+        }
+    }
+}
+
 struct ComponentEntry {
-    name: String,
+    name: Cow<'static, str>,
     type_id: Option<TypeId>,
     is_tag: bool,
     storage: StorageKind,
@@ -73,9 +104,21 @@ struct ComponentEntry {
     align: usize,
 }
 
+const MIN_INDEXED_ENTRIES: usize = 16;
+const EMPTY: u32 = u32::MAX;
+
+#[inline]
+fn type_bucket(type_id: TypeId, mask: usize) -> usize {
+    let mut hash = FnvHasher::new();
+    type_id.hash(&mut hash);
+    hash.finish() as usize & mask
+}
+
 /// Checked component registration table.
 pub(crate) struct ComponentRegistry {
     entries: Vec<ComponentEntry>,
+    // Derived only when sealing a wide registry. Empty means use the dense scan.
+    type_slots: Box<[u32]>,
 }
 
 impl ComponentId {
@@ -104,7 +147,34 @@ impl ComponentRegistry {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            type_slots: Box::default(),
         }
+    }
+
+    pub(crate) fn seal(mut self) -> Self {
+        if self.len() < MIN_INDEXED_ENTRIES || self.len() > u32::MAX as usize {
+            return self;
+        }
+        let typed = self.entries.iter().filter(|e| e.type_id.is_some()).count();
+        // The entry allocation already holds many words per component, so this
+        // count fits in usize. Leave at least one empty bucket to terminate misses.
+        let count = (typed + typed.div_ceil(2)).next_power_of_two();
+        let mut slots = Vec::new();
+        if typed != 0 && slots.try_reserve_exact(count).is_ok() {
+            slots.resize(count, EMPTY);
+            let mask = count - 1;
+            for (ordinal, entry) in self.entries.iter().enumerate() {
+                if let Some(type_id) = entry.type_id {
+                    let mut bucket = type_bucket(type_id, mask);
+                    while slots[bucket] != EMPTY {
+                        bucket = (bucket + 1) & mask;
+                    }
+                    slots[bucket] = ordinal as u32;
+                }
+            }
+        }
+        self.type_slots = slots.into_boxed_slice();
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -117,13 +187,16 @@ impl ComponentRegistry {
         name: Option<&str>,
         options: ComponentOptions,
     ) -> Result<ComponentId, RegistrationError> {
-        let name = name.unwrap_or(type_name::<T>()).to_string();
+        let name = match name {
+            Some(name) => RequestedName::Caller(name),
+            None => RequestedName::Default(type_name::<T>()),
+        };
         if options.is_tag() {
-            Self::validate_typed_tag::<T>(&name)?;
+            Self::validate_typed_tag::<T>(name.as_str())?;
         }
         if options.storage() == StorageKind::Table && options.is_tag() {
             return Err(RegistrationError::UnsupportedStorage {
-                name,
+                name: name.as_str().to_string(),
                 detail: String::from("tag components cannot use table storage"),
             });
         }
@@ -155,7 +228,7 @@ impl ComponentRegistry {
                 detail: String::from("untyped tags cannot use table storage"),
             });
         }
-        self.register_inner(owner, name.to_string(), None, options, 0, 1)
+        self.register_inner(owner, name, None, options, 0, 1)
     }
 
     pub fn storage_kind(&self, id: &ComponentId) -> Option<StorageKind> {
@@ -180,7 +253,7 @@ impl ComponentRegistry {
     pub(crate) fn component_name(&self, id: &ComponentId) -> String {
         self.entries
             .get(id.index())
-            .map(|entry| entry.name.clone())
+            .map(|entry| entry.name.as_ref().to_string())
             .unwrap_or_else(|| String::from("<unknown component>"))
     }
 
@@ -188,48 +261,71 @@ impl ComponentRegistry {
         self.entries.get(index).and_then(|entry| entry.type_id)
     }
 
+    #[inline]
     pub(crate) fn index_of_type(&self, type_id: TypeId) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| entry.type_id == Some(type_id))
+        if self.type_slots.is_empty() {
+            return self
+                .entries
+                .iter()
+                .position(|entry| entry.type_id == Some(type_id));
+        }
+        let mask = self.type_slots.len() - 1;
+        let mut bucket = type_bucket(type_id, mask);
+        loop {
+            let candidate = self.type_slots[bucket];
+            if candidate == EMPTY {
+                return None;
+            }
+            let index = candidate as usize;
+            if self.entries[index].type_id == Some(type_id) {
+                return Some(index);
+            }
+            bucket = (bucket + 1) & mask;
+        }
     }
 
     pub(crate) fn id_of<T: 'static>(&self, owner: &WorldOwner) -> Option<ComponentId> {
-        let type_id = TypeId::of::<T>();
-        self.entries
-            .iter()
-            .position(|entry| entry.type_id == Some(type_id))
+        self.index_of_type(TypeId::of::<T>())
             .map(|index| ComponentId::new(owner.clone(), index as u32))
     }
 
-    fn register_inner(
+    fn register_inner<'a>(
         &mut self,
         owner: &WorldOwner,
-        name: String,
+        requested: impl Into<RequestedName<'a>>,
         type_id: Option<TypeId>,
         options: ComponentOptions,
         size: usize,
         align: usize,
     ) -> Result<ComponentId, RegistrationError> {
-        if let Some(existing) = self.find_exact(type_id, &name, options, size, align) {
-            return Ok(ComponentId::new(owner.clone(), existing as u32));
-        }
-
-        if let Some((index, reason)) = self.find_conflict(type_id, &name, options, size, align) {
-            let entry = &self.entries[index];
-            return Err(match reason {
-                ConflictKind::Type => RegistrationError::TypeConflict {
-                    name: name.clone(),
-                    existing: entry.name.clone(),
-                    requested: name,
-                },
-                ConflictKind::Name => RegistrationError::NameConflict {
-                    name: name.clone(),
-                    existing: entry.name.clone(),
-                    requested: name,
-                },
-                ConflictKind::Layout => RegistrationError::LayoutConflict {
-                    name: name.clone(),
+        let requested = requested.into();
+        let name = requested.as_str();
+        // Names and typed IDs are unique, so an exact repeat cannot follow a conflict.
+        for (index, entry) in self.entries.iter().enumerate() {
+            let same_name = entry.name == name;
+            let same_type = entry.type_id == type_id;
+            let same_typed_id = type_id.is_some() && same_type;
+            if !same_name && !same_typed_id {
+                continue;
+            }
+            let same_layout = entry.size == size && entry.align == align;
+            if same_name
+                && same_type
+                && same_layout
+                && entry.is_tag == options.is_tag()
+                && entry.storage == options.storage()
+            {
+                return Ok(ComponentId::new(owner.clone(), index as u32));
+            }
+            return Err(if !same_typed_id {
+                RegistrationError::NameConflict {
+                    name: name.to_string(),
+                    existing: entry.name.as_ref().to_string(),
+                    requested: name.to_string(),
+                }
+            } else if !same_layout {
+                RegistrationError::LayoutConflict {
+                    name: name.to_string(),
                     detail: format!(
                         "existing={}:{}x{} {:?} {:?}; requested={}:{}x{} {:?} {:?}",
                         entry.name,
@@ -243,13 +339,21 @@ impl ComponentRegistry {
                         type_id,
                         options.storage()
                     ),
-                },
+                }
+            } else {
+                RegistrationError::TypeConflict {
+                    name: name.to_string(),
+                    existing: entry.name.as_ref().to_string(),
+                    requested: name.to_string(),
+                }
             });
         }
 
         let index = self.entries.len() as u32;
+        // Normally only the builder registers. Never leave a stale directory on append.
+        self.type_slots = Box::default();
         self.entries.push(ComponentEntry {
-            name,
+            name: requested.into_stored(),
             type_id,
             is_tag: options.is_tag(),
             storage: options.storage(),
@@ -257,68 +361,6 @@ impl ComponentRegistry {
             align,
         });
         Ok(ComponentId::new(owner.clone(), index))
-    }
-
-    fn find_exact(
-        &self,
-        type_id: Option<TypeId>,
-        name: &str,
-        options: ComponentOptions,
-        size: usize,
-        align: usize,
-    ) -> Option<usize> {
-        self.entries.iter().position(|entry| {
-            entry.name == name
-                && entry.type_id == type_id
-                && entry.is_tag == options.is_tag()
-                && entry.storage == options.storage()
-                && entry.size == size
-                && entry.align == align
-        })
-    }
-
-    fn find_conflict(
-        &self,
-        type_id: Option<TypeId>,
-        name: &str,
-        options: ComponentOptions,
-        size: usize,
-        align: usize,
-    ) -> Option<(usize, ConflictKind)> {
-        for (index, entry) in self.entries.iter().enumerate() {
-            if entry.type_id == type_id && type_id.is_some() {
-                if entry.size != size || entry.align != align {
-                    return Some((index, ConflictKind::Layout));
-                } else if entry.name != name
-                    || entry.is_tag != options.is_tag()
-                    || entry.storage != options.storage()
-                {
-                    return Some((index, ConflictKind::Type));
-                }
-            } else if entry.name == name
-                && (entry.type_id != type_id
-                    || entry.is_tag != options.is_tag()
-                    || entry.storage != options.storage()
-                    || entry.size != size
-                    || entry.align != align)
-            {
-                return Some((index, ConflictKind::Name));
-            }
-        }
-        None
-    }
-
-    #[cfg(test)]
-    pub(crate) fn find_conflict_for_test(
-        &self,
-        type_id: Option<TypeId>,
-        name: &str,
-        options: ComponentOptions,
-        size: usize,
-        align: usize,
-    ) -> bool {
-        self.find_conflict(type_id, name, options, size, align)
-            .is_some()
     }
 
     fn validate_typed_tag<T: 'static>(name: &str) -> Result<(), RegistrationError> {
@@ -330,12 +372,6 @@ impl ComponentRegistry {
         }
         Ok(())
     }
-}
-
-enum ConflictKind {
-    Type,
-    Name,
-    Layout,
 }
 
 impl Default for ComponentRegistry {

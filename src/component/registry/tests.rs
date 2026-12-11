@@ -13,6 +13,76 @@ struct Position {
 }
 struct DroppingTag(#[allow(dead_code)] String);
 
+#[test]
+fn sealed_directory_distinguishes_colliding_hits_and_misses() {
+    // With two typed entries the directory has four buckets. Any nine distinct
+    // ZST types supply three sharing a home bucket, on any toolchain.
+    use core::marker::PhantomData as Z;
+    let ids = [
+        TypeId::of::<Z<u8>>(),
+        TypeId::of::<Z<u16>>(),
+        TypeId::of::<Z<u32>>(),
+        TypeId::of::<Z<u64>>(),
+        TypeId::of::<Z<i8>>(),
+        TypeId::of::<Z<i16>>(),
+        TypeId::of::<Z<i32>>(),
+        TypeId::of::<Z<i64>>(),
+        TypeId::of::<Z<bool>>(),
+    ];
+    let group = (0..4)
+        .map(|bucket| {
+            ids.iter()
+                .copied()
+                .filter(|&id| type_bucket(id, 3) == bucket)
+                .collect::<Vec<_>>()
+        })
+        .find(|group| group.len() >= 3)
+        .unwrap();
+    let owner = WorldOwner::new();
+    let mut registry = ComponentRegistry::new();
+    registry
+        .register_inner(
+            &owner,
+            "a",
+            Some(group[0]),
+            ComponentOptions::sparse(),
+            0,
+            1,
+        )
+        .unwrap();
+    for i in 1..MIN_INDEXED_ENTRIES - 1 {
+        registry
+            .register_untyped(&owner, &format!("tag{i}"), ComponentOptions::tag())
+            .unwrap();
+    }
+    let mut registry = registry.seal();
+    assert!(registry.type_slots.is_empty());
+    registry
+        .register_inner(
+            &owner,
+            "b",
+            Some(group[1]),
+            ComponentOptions::sparse(),
+            0,
+            1,
+        )
+        .unwrap();
+    let mut registry = registry.seal();
+    assert_eq!(registry.type_slots.len(), 4);
+    assert_eq!(registry.index_of_type(group[0]), Some(0));
+    assert_eq!(
+        registry.index_of_type(group[1]),
+        Some(MIN_INDEXED_ENTRIES - 1)
+    );
+    assert_eq!(registry.index_of_type(group[2]), None);
+    let marker = registry
+        .register_typed::<Marker>(&owner, None, ComponentOptions::tag())
+        .unwrap();
+    assert!(registry.type_slots.is_empty());
+    assert_eq!(marker.index(), MIN_INDEXED_ENTRIES);
+    assert_eq!(registry.seal().id_of::<Marker>(&owner), Some(marker));
+}
+
 #[rstest]
 fn first_registration_succeeds() {
     let owner = WorldOwner::new();
@@ -24,19 +94,21 @@ fn first_registration_succeeds() {
 }
 
 #[rstest]
-fn find_conflict_exact_repeat_returns_none() {
+fn untyped_repeat_reuses_its_id_among_distinct_tags() {
     let owner = WorldOwner::new();
     let mut registry = ComponentRegistry::new();
-    registry
-        .register_typed::<Position>(&owner, Some("pos"), ComponentOptions::sparse())
+    let first = registry
+        .register_untyped(&owner, "first", ComponentOptions::tag())
         .expect("first");
-    assert!(!registry.find_conflict_for_test(
-        Some(TypeId::of::<Position>()),
-        "pos",
-        ComponentOptions::sparse(),
-        size_of::<Position>(),
-        align_of::<Position>(),
-    ));
+    let second = registry
+        .register_untyped(&owner, "second", ComponentOptions::tag())
+        .expect("second");
+    assert_ne!(first, second);
+    assert_eq!(
+        registry.register_untyped(&owner, "second", ComponentOptions::tag()),
+        Ok(second)
+    );
+    assert_eq!(registry.len(), 2);
 }
 
 #[rstest]
@@ -51,6 +123,35 @@ fn exact_repeat_is_idempotent() {
         .expect("repeat");
     assert_eq!(first, second);
     assert_eq!(registry.len(), 1);
+}
+
+#[rstest]
+fn first_conflicting_entry_determines_error() {
+    let owner = WorldOwner::new();
+    let mut registry = ComponentRegistry::new();
+    registry
+        .register_typed::<Position>(&owner, Some("pos"), ComponentOptions::sparse())
+        .unwrap();
+    registry
+        .register_typed::<Marker>(&owner, Some("marker"), ComponentOptions::tag())
+        .unwrap();
+    assert_eq!(
+        registry.register_typed::<Marker>(&owner, Some("pos"), ComponentOptions::tag()),
+        Err(RegistrationError::NameConflict {
+            name: "pos".into(),
+            existing: "pos".into(),
+            requested: "pos".into(),
+        })
+    );
+    assert_eq!(
+        registry.register_typed::<Position>(&owner, Some("marker"), ComponentOptions::sparse()),
+        Err(RegistrationError::TypeConflict {
+            name: "marker".into(),
+            existing: "pos".into(),
+            requested: "marker".into(),
+        })
+    );
+    assert_eq!(registry.len(), 2);
 }
 
 #[rstest]
@@ -194,14 +295,28 @@ fn layout_conflict_reports_existing_and_requested_layout() {
     let err = registry
         .register_inner(
             &owner,
-            "pos-alias".into(),
+            "pos-alias",
             Some(TypeId::of::<Position>()),
             ComponentOptions::sparse(),
             size_of::<Position>() + 1,
             align_of::<Position>(),
         )
         .expect_err("layout");
-    assert!(matches!(err, RegistrationError::LayoutConflict { .. }));
+    let size = size_of::<Position>();
+    let align = align_of::<Position>();
+    let type_id = Some(TypeId::of::<Position>());
+    let detail = format!(
+        "existing=pos:{size}x{align} {type_id:?} Sparse; \
+         requested=pos-alias:{}x{align} {type_id:?} Sparse",
+        size + 1
+    );
+    assert_eq!(
+        err,
+        RegistrationError::LayoutConflict {
+            name: "pos-alias".into(),
+            detail,
+        }
+    );
 }
 
 #[rstest]
@@ -253,7 +368,7 @@ fn name_conflict_detects_matching_name_with_different_tag_kind() {
     let err = registry
         .register_inner(
             &owner,
-            "shared".into(),
+            "shared",
             Some(TypeId::of::<Marker>()),
             ComponentOptions::tag(),
             0,
@@ -273,7 +388,7 @@ fn type_conflict_same_type_different_storage_kind() {
     let err = registry
         .register_inner(
             &owner,
-            "velocity".into(),
+            "velocity",
             Some(TypeId::of::<Position>()),
             ComponentOptions::table(),
             size_of::<Position>(),
@@ -288,10 +403,10 @@ fn name_conflict_untyped_same_tag_kind_different_size() {
     let owner = WorldOwner::new();
     let mut registry = ComponentRegistry::new();
     registry
-        .register_inner(&owner, "shared".into(), None, ComponentOptions::tag(), 0, 1)
+        .register_inner(&owner, "shared", None, ComponentOptions::tag(), 0, 1)
         .expect("tag");
     let err = registry
-        .register_inner(&owner, "shared".into(), None, ComponentOptions::tag(), 8, 8)
+        .register_inner(&owner, "shared", None, ComponentOptions::tag(), 8, 8)
         .expect_err("size");
     assert!(matches!(err, RegistrationError::NameConflict { .. }));
 }
@@ -301,10 +416,10 @@ fn name_conflict_untyped_same_tag_kind_different_align() {
     let owner = WorldOwner::new();
     let mut registry = ComponentRegistry::new();
     registry
-        .register_inner(&owner, "shared".into(), None, ComponentOptions::tag(), 0, 1)
+        .register_inner(&owner, "shared", None, ComponentOptions::tag(), 0, 1)
         .expect("tag");
     let err = registry
-        .register_inner(&owner, "shared".into(), None, ComponentOptions::tag(), 0, 4)
+        .register_inner(&owner, "shared", None, ComponentOptions::tag(), 0, 4)
         .expect_err("align");
     assert!(matches!(err, RegistrationError::NameConflict { .. }));
 }
@@ -314,17 +429,10 @@ fn name_conflict_untyped_sparse_and_tag_share_name() {
     let owner = WorldOwner::new();
     let mut registry = ComponentRegistry::new();
     registry
-        .register_inner(&owner, "shared".into(), None, ComponentOptions::tag(), 0, 1)
+        .register_inner(&owner, "shared", None, ComponentOptions::tag(), 0, 1)
         .expect("tag");
     let err = registry
-        .register_inner(
-            &owner,
-            "shared".into(),
-            None,
-            ComponentOptions::sparse(),
-            0,
-            1,
-        )
+        .register_inner(&owner, "shared", None, ComponentOptions::sparse(), 0, 1)
         .expect_err("sparse");
     assert!(matches!(err, RegistrationError::NameConflict { .. }));
 }
@@ -339,7 +447,7 @@ fn name_conflict_same_name_different_storage_on_name_branch() {
     let err = registry
         .register_inner(
             &owner,
-            "shared".into(),
+            "shared",
             Some(TypeId::of::<Marker>()),
             ComponentOptions::table(),
             size_of::<Marker>(),
@@ -359,7 +467,7 @@ fn name_conflict_detects_matching_name_with_different_layout() {
     let err = registry
         .register_inner(
             &owner,
-            "shared".into(),
+            "shared",
             Some(TypeId::of::<Marker>()),
             ComponentOptions::sparse(),
             size_of::<Marker>(),

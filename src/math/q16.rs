@@ -66,8 +66,9 @@ impl Q16 {
         if !value.is_finite() {
             return Err(Q16Error::NotFinite);
         }
-        let scaled = value * (Self::ONE.0 as f32);
-        Ok(Self(round_half_away_to_i32(scaled)?))
+        i32::try_from(biased_f32_bits(value) as i64)
+            .map(Self)
+            .map_err(|_| Q16Error::OutOfRange)
     }
 
     /// Converts `f32` to fixed-point, saturating infinities and rejecting NaN.
@@ -75,16 +76,7 @@ impl Q16 {
         if value.is_nan() {
             return Err(Q16Error::NotFinite);
         }
-        if value.is_infinite() {
-            return Ok(if value.is_sign_positive() {
-                Self::MAX
-            } else {
-                Self::MIN
-            });
-        }
-        let scaled = value * (Self::ONE.0 as f32);
-        let rounded = round_half_away_to_i64(scaled).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        Ok(Self(rounded))
+        Ok(Self(biased_f32_bits(value) as i32))
     }
 
     /// Converts this value to `f32` for host-side display or interop.
@@ -120,18 +112,21 @@ impl Q16 {
 
     /// Checked fixed-point multiplication with rounding.
     pub fn checked_mul(self, rhs: Self) -> Result<Self, Q16Error> {
-        let product = (self.0 as i64) * (rhs.0 as i64);
-        round_div_fixed(product, Self::FRAC_BITS)
+        checked_bits(self.rounded_product(rhs))
     }
 
     /// Saturating fixed-point multiplication with rounding.
     pub fn saturating_mul(self, rhs: Self) -> Self {
-        self.checked_mul(rhs)
-            .unwrap_or(if (self.0 > 0) == (rhs.0 > 0) {
-                Self::MAX
-            } else {
-                Self::MIN
-            })
+        Self(
+            self.rounded_product(rhs)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        )
+    }
+
+    fn rounded_product(self, rhs: Self) -> i64 {
+        let product = i64::from(self.0) * i64::from(rhs.0);
+        // The shift rounds down. One less unit of bias rounds negative ties away from zero.
+        (product + (1 << (Self::FRAC_BITS - 1)) - i64::from(product < 0)) >> Self::FRAC_BITS
     }
 
     /// Checked fixed-point division with rounding.
@@ -140,7 +135,7 @@ impl Q16 {
             return Err(Q16Error::DivisionByZero);
         }
         let numerator = (self.0 as i64) << Self::FRAC_BITS;
-        round_div_i64(numerator, rhs.0 as i64)
+        checked_bits(round_half_away_i64(numerator, rhs.0 as i64))
     }
 
     /// Saturating fixed-point division with rounding.
@@ -190,16 +185,10 @@ impl fmt::Display for Q16Error {
 #[cfg(feature = "std")]
 impl std::error::Error for Q16Error {}
 
-fn round_half_away_to_i32(value: f32) -> Result<i32, Q16Error> {
-    i32::try_from(round_half_away_to_i64(value)).map_err(|_| Q16Error::OutOfRange)
-}
-
-fn round_half_away_to_i64(value: f32) -> i64 {
-    if value >= 0.0 {
-        (value as f64 + 0.5) as i64
-    } else {
-        (value as f64 - 0.5) as i64
-    }
+fn biased_f32_bits(value: f32) -> f64 {
+    // Widen before adding the bias: an f32 addition can round a tie's neighbor up.
+    let scaled = f64::from(value * (Q16::ONE.0 as f32));
+    scaled + if scaled < 0.0 { -0.5 } else { 0.5 }
 }
 
 #[cfg(test)]
@@ -211,28 +200,13 @@ fn round_half_away_i64(numerator: i64, denominator: i64) -> i64 {
     if denominator == 0 {
         return 0;
     }
-    let adj = if (numerator >= 0) == (denominator >= 0) {
-        denominator / 2
-    } else {
-        -denominator / 2
-    };
+    // The divisor is a widened i32; truncation needs bias with the numerator's sign.
+    let half = denominator.abs() >> 1;
+    let adj = if numerator < 0 { -half } else { half };
     (numerator + adj) / denominator
 }
 
-fn round_div_fixed(numerator: i64, shift: u32) -> Result<Q16, Q16Error> {
-    let divisor = 1i64 << shift;
-    let value = round_half_away_i64(numerator, divisor);
-    i32::try_from(value).map(Q16).map_err(|_| {
-        if value > i32::MAX as i64 {
-            Q16Error::Overflow
-        } else {
-            Q16Error::Underflow
-        }
-    })
-}
-
-fn round_div_i64(numerator: i64, divisor: i64) -> Result<Q16, Q16Error> {
-    let value = round_half_away_i64(numerator, divisor);
+fn checked_bits(value: i64) -> Result<Q16, Q16Error> {
     i32::try_from(value).map(Q16).map_err(|_| {
         if value > i32::MAX as i64 {
             Q16Error::Overflow

@@ -190,16 +190,7 @@ impl App {
         );
 
         let frame_delta = duration_from_seconds(delta_seconds)?;
-        let fixed_stage_selected = plan.map_or(true, |plan| {
-            self.schedule
-                .update_stage_indices()
-                .iter()
-                .copied()
-                .any(|index| {
-                    self.schedule.stage_label_at(index) == stage::FIXED_UPDATE
-                        && self.schedule.plan_contains_stage(plan, index)
-                })
-        });
+        let fixed_stage_selected = plan.map_or(true, |plan| plan.fixed_stage.is_some());
         let fixed_config = self.schedule.fixed_config().copied();
         let mut next_tick = self.world.world_tick();
         next_tick
@@ -235,7 +226,7 @@ impl App {
                         DiagnosticEvent::FixedDebtCoalesced { steps: debt.steps },
                     );
                 }
-                Some(fixed_plan)
+                Some((config, fixed_plan.work))
             } else {
                 None
             }
@@ -246,51 +237,23 @@ impl App {
         self.world.commit_world_tick(next_tick);
 
         self.run_context.fixed_step = None;
-        let update_stage_count = self.schedule.update_stage_indices().len();
-        for stage_order_index in 0..update_stage_count {
-            let stage_index = self.schedule.update_stage_indices()[stage_order_index];
-            let stage_label = self.schedule.stage_label_at(stage_index);
-            let selected = plan.map_or(true, |plan| {
-                self.schedule.plan_contains_stage(plan, stage_index)
-            });
-            let startup_pending = stage_label == stage::STARTUP;
-            if !selected && !startup_pending {
-                continue;
-            }
-            if stage_label == stage::FIXED_UPDATE {
-                if let (Some(config), Some(fixed_plan)) = (fixed_config, fixed_plan) {
-                    match fixed_plan.work {
-                        FixedWork::Steps(substeps) => {
-                            for _ in 0..substeps {
-                                let step = self.schedule.fixed_accumulator_mut().next_step(&config);
-                                self.world.set_fixed_step(Some(step));
-                                self.run_context.fixed_step = Some(step);
-                                let result =
-                                    self.run_stage(stage_index, seconds_from_duration(step.delta));
-                                self.world.set_fixed_step(None);
-                                self.run_context.fixed_step = None;
-                                result?;
-                            }
-                        }
-                        FixedWork::Coalesced { steps, delta } => {
-                            let steps = u64::try_from(steps)
-                                .expect("fixed-step preflight accepts coalesced step count");
-                            let step = self
-                                .schedule
-                                .fixed_accumulator_mut()
-                                .next_coalesced(steps, delta);
-                            self.world.set_fixed_step(Some(step));
-                            self.run_context.fixed_step = Some(step);
-                            let result = self.run_stage(stage_index, seconds_from_duration(delta));
-                            self.world.set_fixed_step(None);
-                            self.run_context.fixed_step = None;
-                            result?;
-                        }
-                    }
+        if let Some(plan) = plan {
+            for &index in plan.execution_order.iter() {
+                if plan.fixed_stage == Some(index) {
+                    self.run_fixed_stage(index, fixed_plan.as_ref())?;
+                } else {
+                    self.run_stage(index, delta_seconds)?;
                 }
-                continue;
             }
-            self.run_stage(stage_index, delta_seconds)?;
+        } else {
+            for position in 0..self.schedule.update_stage_indices().len() {
+                let index = self.schedule.update_stage_indices()[position];
+                if self.schedule.stage_label_at(index) == stage::FIXED_UPDATE {
+                    self.run_fixed_stage(index, fixed_plan.as_ref())?;
+                } else {
+                    self.run_stage(index, delta_seconds)?;
+                }
+            }
         }
 
         self.run_final_flush()?;
@@ -299,6 +262,44 @@ impl App {
             .clear_frame_events(&mut self.world, StageOperation::Update);
         emit(&mut self.observer, DiagnosticEvent::UpdateFinish);
         Ok(observed)
+    }
+
+    fn run_fixed_stage(
+        &mut self,
+        stage_index: usize,
+        plan: Option<&(FixedConfig, FixedWork)>,
+    ) -> Result<(), AppError> {
+        let Some((config, work)) = plan else {
+            return Ok(());
+        };
+        match *work {
+            FixedWork::Steps(substeps) => {
+                for _ in 0..substeps {
+                    let step = self.schedule.fixed_accumulator_mut().next_step(config);
+                    self.world.set_fixed_step(Some(step));
+                    self.run_context.fixed_step = Some(step);
+                    let result = self.run_stage(stage_index, seconds_from_duration(step.delta));
+                    self.world.set_fixed_step(None);
+                    self.run_context.fixed_step = None;
+                    result?;
+                }
+            }
+            FixedWork::Coalesced { steps, delta } => {
+                let steps = u64::try_from(steps)
+                    .expect("fixed-step preflight accepts coalesced step count");
+                let step = self
+                    .schedule
+                    .fixed_accumulator_mut()
+                    .next_coalesced(steps, delta);
+                self.world.set_fixed_step(Some(step));
+                self.run_context.fixed_step = Some(step);
+                let result = self.run_stage(stage_index, seconds_from_duration(delta));
+                self.world.set_fixed_step(None);
+                self.run_context.fixed_step = None;
+                result?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs the Render pass for `delta_seconds`.

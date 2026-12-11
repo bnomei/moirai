@@ -7,7 +7,7 @@ use crate::query::{QueryError, QuerySpec};
 use crate::world::World;
 
 use super::plan::ResolvedPlan;
-use super::spec::{resolve_entities, resolve_query1, resolve_query2};
+use super::spec::{prepare_query1, prepare_query2, resolve_entities};
 
 /// Reusable buffers for query spec index resolution.
 #[derive(Default)]
@@ -42,38 +42,30 @@ impl World {
         &mut self,
         spec: &QuerySpec,
     ) -> Result<Rc<ResolvedPlan>, QueryError> {
-        let fingerprint = {
-            let mut scratch = self.query_resolve_scratch.borrow_mut();
-            super::spec::peek_query1_fingerprint::<T>(self, spec, &mut scratch)?
-        };
-        if let Some(plan) = self.resolved_plan_cache.get(&fingerprint) {
-            return Ok(plan.clone());
-        }
-        let plan = {
-            let mut scratch = self.query_resolve_scratch.borrow_mut();
-            Rc::new(resolve_query1::<T>(self, spec, &mut scratch)?)
-        };
-        self.resolved_plan_cache.insert(fingerprint, plan.clone());
-        Ok(plan)
+        let mut scratch = self.query_resolve_scratch.borrow_mut();
+        let prepared = prepare_query1::<T>(self, spec, &mut scratch)?;
+        Ok(Rc::clone(
+            self.resolved_plan_cache
+                .entry(prepared.fingerprint)
+                .or_insert_with(|| Rc::new(prepared.into_plan(None))),
+        ))
     }
 
     pub(crate) fn resolve_query2_plan<A: 'static, B: 'static>(
         &mut self,
         spec: &QuerySpec,
     ) -> Result<(Rc<ResolvedPlan>, usize, bool), QueryError> {
-        let (fingerprint, second_index, second_is_table) = {
-            let mut scratch = self.query_resolve_scratch.borrow_mut();
-            super::spec::peek_query2_fingerprint::<A, B>(self, spec, &mut scratch)?
-        };
+        let mut scratch = self.query_resolve_scratch.borrow_mut();
+        let (prepared, second_index, second_is_table) =
+            prepare_query2::<A, B>(self, spec, &mut scratch)?;
+        let fingerprint = prepared.fingerprint;
         if let Some(plan) = self.resolved_plan_cache.get(&fingerprint) {
-            return Ok((plan.clone(), second_index, second_is_table));
+            return Ok((Rc::clone(plan), second_index, second_is_table));
         }
-        let (plan, second_index, second_is_table) = {
-            let mut scratch = self.query_resolve_scratch.borrow_mut();
-            resolve_query2::<A, B>(self, spec, &mut scratch)?
-        };
-        let plan = Rc::new(plan);
-        self.resolved_plan_cache.insert(fingerprint, plan.clone());
+        // Population reads borrow the world, so do not hold a mutable map entry here.
+        let plan = Rc::new(prepared.into_plan(Some((self, second_index, second_is_table))));
+        self.resolved_plan_cache
+            .insert(fingerprint, Rc::clone(&plan));
         Ok((plan, second_index, second_is_table))
     }
 }

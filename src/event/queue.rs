@@ -5,11 +5,10 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::Cell;
 use core::marker::PhantomData;
+#[cfg(test)]
 use core::mem;
 
 use crate::event::registry::{EventId, EventRetention};
@@ -19,6 +18,7 @@ use crate::world::{EventReadError, WorldError, WorldOwner};
 #[allow(dead_code)]
 pub(crate) struct EventStorage {
     channels: Vec<EventChannel>,
+    dirty_frame_channels: [Vec<usize>; 2],
 }
 
 struct EventChannel {
@@ -27,9 +27,8 @@ struct EventChannel {
     next_sequence: u64,
     oldest_retained: u64,
     retention: EventRetention,
-    cursors: Vec<Weak<Cell<u64>>>,
-    reader_ops_since_prune: u8,
     closed: bool,
+    queued_for_frame_clear: bool,
 }
 
 struct EventEntry {
@@ -42,7 +41,6 @@ enum EventEntries {
     Ring(VecDeque<EventEntry>),
 }
 
-const READER_PRUNE_INTERVAL: u8 = 128;
 const LINEAR_BOUNDED_CAPACITY_MAX: usize = 16;
 
 /// Explicit reader cursor policy when creating an [`EventReader`].
@@ -60,24 +58,51 @@ pub enum EventReaderStart {
 pub struct EventReader<E> {
     owner: WorldOwner,
     pub(crate) event_id: EventId,
-    cursor: Rc<Cell<u64>>,
+    cursor: u64,
+    // A reader can be widened after a read. The box must drop the concrete clone.
     last_payload: Option<Box<dyn Any>>,
     _marker: PhantomData<E>,
 }
 
 impl EventStorage {
-    pub fn new(capacity: usize) -> Self {
+    pub fn from_retentions(retentions: impl Iterator<Item = EventRetention>) -> Self {
         Self {
-            channels: Vec::with_capacity(capacity),
+            channels: retentions.map(EventChannel::new).collect(),
+            dirty_frame_channels: Default::default(),
         }
     }
 
+    #[cfg(test)]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            channels: Vec::with_capacity(capacity),
+            dirty_frame_channels: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
     pub fn ensure_channel(&mut self, index: usize, retention: EventRetention) {
         while self.channels.len() <= index {
             self.channels
                 .push(EventChannel::new(EventRetention::Manual));
         }
-        self.channels[index].set_retention(retention);
+        let channel = &mut self.channels[index];
+        if channel.retention == retention {
+            return;
+        }
+        if let EventRetention::Frame(previous) = channel.retention {
+            if channel.queued_for_frame_clear {
+                self.dirty_frame_channels[previous as usize].retain(|&i| i != index);
+                channel.queued_for_frame_clear = false;
+            }
+        }
+        channel.set_retention(retention);
+        if let EventRetention::Frame(operation) = retention {
+            if channel.active_len != 0 || channel.oldest_retained != channel.next_sequence {
+                self.dirty_frame_channels[operation as usize].push(index);
+                channel.queued_for_frame_clear = true;
+            }
+        }
     }
 
     pub fn send<E: Clone + 'static>(
@@ -85,15 +110,16 @@ impl EventStorage {
         event_id: &EventId,
         event: E,
     ) -> Result<(), WorldError> {
-        let channel = self.channels.get_mut(event_id.index()).ok_or_else(|| {
-            WorldError::UnregisteredEvent {
-                name: alloc::format!("event {}", event_id.index()),
-            }
-        })?;
+        let index = event_id.index();
+        let channel =
+            self.channels
+                .get_mut(index)
+                .ok_or_else(|| WorldError::UnregisteredEvent {
+                    name: alloc::format!("event {index}"),
+                })?;
         if channel.closed {
             return Err(WorldError::EventChannelClosed);
         }
-        channel.maybe_prune_readers();
         let sequence = match channel.next_sequence.checked_add(1) {
             Some(sequence) => sequence,
             None => {
@@ -101,6 +127,14 @@ impl EventStorage {
                 return Err(WorldError::EventChannelClosed);
             }
         };
+        if let EventRetention::Frame(operation) = channel.retention {
+            if !channel.queued_for_frame_clear {
+                // Replacing a recycled payload can panic in Drop. Cleanup must still
+                // advance the lag floor for this sequence, even if no entry was added.
+                self.dirty_frame_channels[operation as usize].push(index);
+                channel.queued_for_frame_clear = true;
+            }
+        }
         channel.next_sequence = sequence;
         channel.push_event(sequence, event);
         channel.enforce_retention();
@@ -108,27 +142,25 @@ impl EventStorage {
     }
 
     pub fn read_next<'a, E: Clone + 'static>(
-        &mut self,
+        &self,
         owner: &WorldOwner,
         reader: &'a mut EventReader<E>,
     ) -> Result<Option<&'a E>, EventReadError> {
         reader.validate_owner(owner)?;
-        reader
-            .event_id
-            .validate_owner(owner)
-            .map_err(|_| EventReadError::OwnerMismatch {
+        if !reader.event_id.has_owner(owner) {
+            return Err(EventReadError::OwnerMismatch {
                 name: alloc::format!("event {}", reader.event_id.index()),
-            })?;
-        let channel = self
-            .channels
-            .get_mut(reader.event_id.index())
-            .ok_or_else(|| EventReadError::UnregisteredEvent {
+            });
+        }
+        let channel = self.channels.get(reader.event_id.index()).ok_or_else(|| {
+            EventReadError::UnregisteredEvent {
                 name: alloc::format!("event {}", reader.event_id.index()),
-            })?;
-        let cursor = reader.cursor.get();
+            }
+        })?;
+        let cursor = reader.cursor;
         if cursor < channel.oldest_retained {
             let dropped = channel.oldest_retained - cursor;
-            reader.cursor.set(channel.oldest_retained);
+            reader.cursor = channel.oldest_retained;
             return Err(EventReadError::Lagged { dropped });
         }
         let position = channel.position_after(cursor);
@@ -150,6 +182,7 @@ impl EventStorage {
                 name: alloc::format!("event {}", reader.event_id.index()),
             })?
             .clone();
+        // Take the box first so a panic dropping the previous clone leaves the cache empty.
         reader.last_payload = Some(match reader.last_payload.take() {
             Some(mut payload) => match payload.downcast_mut::<E>() {
                 Some(slot) => {
@@ -160,16 +193,15 @@ impl EventStorage {
             },
             None => Box::new(event),
         });
-        reader.cursor.set(sequence);
-        channel.maybe_prune_readers();
+        reader.cursor = sequence;
         Ok(reader
             .last_payload
-            .as_ref()
-            .and_then(|payload| payload.downcast_ref::<E>()))
+            .as_deref()
+            .and_then(|p| p.downcast_ref()))
     }
 
     pub fn create_reader<E: Clone + 'static>(
-        &mut self,
+        &self,
         owner: WorldOwner,
         event_id: EventId,
         start: EventReaderStart,
@@ -177,21 +209,19 @@ impl EventStorage {
         event_id
             .validate_owner(&owner)
             .map_err(map_registration_owner_error)?;
-        let channel = self.channels.get_mut(event_id.index()).ok_or_else(|| {
-            WorldError::UnregisteredEvent {
-                name: alloc::format!("event {}", event_id.index()),
-            }
-        })?;
-        let cursor_value = match start {
+        let channel =
+            self.channels
+                .get(event_id.index())
+                .ok_or_else(|| WorldError::UnregisteredEvent {
+                    name: alloc::format!("event {}", event_id.index()),
+                })?;
+        let cursor = match start {
             EventReaderStart::OldestRetained => channel
                 .first_active()
                 .map(|entry| entry.sequence.saturating_sub(1))
                 .unwrap_or(channel.oldest_retained),
             EventReaderStart::FromNow => channel.next_sequence,
         };
-        let cursor = Rc::new(Cell::new(cursor_value));
-        channel.cursors.push(Rc::downgrade(&cursor));
-        channel.maybe_prune_readers();
         Ok(EventReader {
             owner,
             event_id,
@@ -202,7 +232,7 @@ impl EventStorage {
     }
 
     pub fn fork_reader<E: Clone + 'static>(
-        &mut self,
+        &self,
         owner: &WorldOwner,
         reader: &EventReader<E>,
     ) -> Result<EventReader<E>, WorldError> {
@@ -213,19 +243,15 @@ impl EventStorage {
             .event_id
             .validate_owner(owner)
             .map_err(map_registration_owner_error)?;
-        let channel = self
-            .channels
-            .get_mut(reader.event_id.index())
-            .ok_or_else(|| WorldError::UnregisteredEvent {
+        if reader.event_id.index() >= self.channels.len() {
+            return Err(WorldError::UnregisteredEvent {
                 name: alloc::format!("event {}", reader.event_id.index()),
-            })?;
-        let cursor = Rc::new(Cell::new(reader.cursor.get()));
-        channel.cursors.push(Rc::downgrade(&cursor));
-        channel.maybe_prune_readers();
+            });
+        }
         Ok(EventReader {
             owner: reader.owner.clone(),
             event_id: reader.event_id.clone(),
-            cursor,
+            cursor: reader.cursor,
             last_payload: None,
             _marker: PhantomData,
         })
@@ -233,6 +259,9 @@ impl EventStorage {
 
     #[cfg(test)]
     pub(crate) fn clear_channels_for_test(&mut self) {
+        for list in &mut self.dirty_frame_channels {
+            list.clear();
+        }
         self.channels.clear();
     }
 
@@ -246,9 +275,6 @@ impl EventStorage {
         if let Some(channel) = self.channels.get_mut(index) {
             if channel.active_len == 0 {
                 channel.oldest_retained = next_sequence;
-                for cursor in channel.cursors.iter().filter_map(Weak::upgrade) {
-                    cursor.set(next_sequence);
-                }
             }
             channel.next_sequence = next_sequence;
             channel.closed = closed;
@@ -256,12 +282,11 @@ impl EventStorage {
     }
 
     pub fn clear_frame(&mut self, operation: StageOperation) {
-        for channel in &mut self.channels {
-            if matches!(channel.retention, EventRetention::Frame(owner) if owner == operation) {
-                channel.recycle_payloads();
-                channel.oldest_retained = channel.next_sequence;
-                channel.prune_readers();
-            }
+        for index in self.dirty_frame_channels[operation as usize].drain(..) {
+            let channel = &mut self.channels[index];
+            channel.recycle_payloads();
+            channel.oldest_retained = channel.next_sequence;
+            channel.queued_for_frame_clear = false;
         }
     }
 }
@@ -274,9 +299,8 @@ impl EventChannel {
             next_sequence: 0,
             oldest_retained: 0,
             retention,
-            cursors: Vec::new(),
-            reader_ops_since_prune: 0,
             closed: false,
+            queued_for_frame_clear: false,
         }
     }
 
@@ -328,25 +352,6 @@ impl EventChannel {
         self.active_len = 0;
     }
 
-    fn maybe_prune_readers(&mut self) {
-        self.reader_ops_since_prune = self.reader_ops_since_prune.saturating_add(1);
-        if self.reader_ops_since_prune >= READER_PRUNE_INTERVAL {
-            self.prune_readers();
-        }
-    }
-
-    fn prune_readers(&mut self) {
-        let mut index = 0;
-        while index < self.cursors.len() {
-            if self.cursors[index].strong_count() == 0 {
-                self.cursors.swap_remove(index);
-            } else {
-                index += 1;
-            }
-        }
-        self.reader_ops_since_prune = 0;
-    }
-
     fn refresh_oldest_retained(&mut self) {
         self.oldest_retained = self
             .first_active()
@@ -366,6 +371,7 @@ impl EventChannel {
         (position < self.active_len).then_some(position)
     }
 
+    #[cfg(test)]
     fn set_retention(&mut self, retention: EventRetention) {
         self.entries.reconfigure(retention);
         self.retention = retention;
@@ -375,9 +381,9 @@ impl EventChannel {
 impl EventEntries {
     fn new(retention: EventRetention) -> Self {
         if Self::uses_ring(retention) {
-            Self::Ring(VecDeque::with_capacity(16))
+            Self::Ring(VecDeque::new())
         } else {
-            Self::Linear(Vec::with_capacity(16))
+            Self::Linear(Vec::new())
         }
     }
 
@@ -388,6 +394,7 @@ impl EventEntries {
         )
     }
 
+    #[cfg(test)]
     fn reconfigure(&mut self, retention: EventRetention) {
         let wants_ring = Self::uses_ring(retention);
         if matches!(self, Self::Ring(_)) == wants_ring {
@@ -647,7 +654,7 @@ mod tests {
     #[test]
     fn create_reader_and_read_next_reject_unregistered_channel() {
         let owner = WorldOwner::new();
-        let mut storage = EventStorage::new(0);
+        let storage = EventStorage::new(0);
         let bogus = EventId::new(owner.clone(), 0);
         assert!(matches!(
             storage.create_reader::<Damage>(
@@ -660,7 +667,7 @@ mod tests {
         let mut reader = EventReader::<Damage> {
             owner: owner.clone(),
             event_id: bogus,
-            cursor: Rc::new(Cell::new(0)),
+            cursor: 0,
             last_payload: None,
             _marker: PhantomData,
         };
@@ -735,18 +742,15 @@ mod tests {
             )
             .expect("reader");
         reader.last_payload = Some(Box::new(Damage(9)));
-        assert_eq!(
-            storage
-                .read_next(&owner, &mut reader)
-                .expect("read")
-                .map(|event| event.0),
-            Some(2)
-        );
+        let read = storage
+            .read_next(&owner, &mut reader)
+            .expect("read")
+            .expect("retained event");
+        assert_eq!(read.0, 2);
 
         storage.clear_frame(StageOperation::Update);
         storage.set_channel_state_for_test(event_id.index(), 7, false);
         assert_eq!(storage.channels[0].oldest_retained, 7);
-        assert_eq!(reader.cursor.get(), 7);
         storage.set_channel_state_for_test(99, 8, false);
 
         let mut channel = EventChannel::new(EventRetention::Bounded(2));
@@ -817,14 +821,19 @@ mod tests {
         storage.send(&event_id, Damage(1)).expect("one");
         storage.send(&event_id, Damage(2)).expect("two");
         storage.send(&event_id, Damage(3)).expect("three");
-        let reader = storage
+        let mut reader = storage
             .create_reader::<Damage>(
                 owner.clone(),
                 event_id.clone(),
                 EventReaderStart::OldestRetained,
             )
             .expect("reader");
-        reader.cursor.set(3);
+        for _ in 0..3 {
+            assert!(storage
+                .read_next(&owner, &mut reader)
+                .expect("read")
+                .is_some());
+        }
         storage.send(&event_id, Damage(4)).expect("four");
         let mut reader = storage
             .create_reader::<Damage>(owner.clone(), event_id, EventReaderStart::OldestRetained)
@@ -1226,36 +1235,6 @@ mod tests {
                 .and_then(|entry| entry.payload.downcast_ref::<Damage>()),
             Some(&Damage(2))
         );
-    }
-
-    #[test]
-    fn dropped_reader_slots_are_pruned_within_the_operation_budget() {
-        let mut builder = WorldBuilder::new();
-        let event_id = builder
-            .add_event::<Damage>(EventOptions::manual())
-            .expect("register");
-        let owner = builder.owner_for_test();
-        let mut storage = EventStorage::new(1);
-        storage.ensure_channel(event_id.index(), EventRetention::Manual);
-
-        for _ in 0..usize::from(READER_PRUNE_INTERVAL) {
-            let reader = storage
-                .create_reader::<Damage>(owner.clone(), event_id.clone(), EventReaderStart::FromNow)
-                .expect("reader");
-            drop(reader);
-        }
-        assert!(storage.channels[event_id.index()].cursors.len() <= 1);
-
-        for _ in 1..usize::from(READER_PRUNE_INTERVAL) {
-            let reader = storage
-                .create_reader::<Damage>(owner.clone(), event_id.clone(), EventReaderStart::FromNow)
-                .expect("reader");
-            drop(reader);
-        }
-        storage
-            .send(&event_id, Damage(1))
-            .expect("prune checkpoint");
-        assert!(storage.channels[event_id.index()].cursors.is_empty());
     }
 
     #[test]

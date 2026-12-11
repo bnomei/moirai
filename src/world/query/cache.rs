@@ -84,6 +84,16 @@ impl QueryTopologySnapshot {
         self.global_revision = revision;
     }
 
+    /// Only for the same prepared typed handle. Both possible Q2 drivers are
+    /// required components, so reselection cannot change the dependency set.
+    pub(crate) fn refresh_typed_revisions(&mut self, world: &World) {
+        debug_assert!(self.entity_revision.is_none());
+        for (index, revision) in &mut self.component_revisions {
+            *revision = world.query_component_revisions[*index];
+        }
+        self.global_revision = world.query_topology_revision;
+    }
+
     pub(crate) fn dependencies_are_current(&self, world: &World) -> bool {
         self.entity_revision
             .map_or(true, |revision| revision == world.query_entity_revision)

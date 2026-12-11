@@ -4,7 +4,7 @@
 //! [`QueryEffects`] also exposes declared event emission when the active stage permits it.
 
 use alloc::string::String;
-use core::any::type_name;
+use core::any::{type_name, TypeId};
 
 use crate::command::{CommandOp, CommandQueue};
 use crate::entity::{EntityAllocator, EntityId};
@@ -57,8 +57,8 @@ impl<'w> QueryCommands<'w> {
         bundle: B,
     ) -> Result<(), QueryError> {
         self.ensure_target(entity)?;
-        let queue_len = self.queue.len();
-        match bundle.write(&mut BundleWriter::query(self.allocator, self.queue, entity)) {
+        let queue_len = self.queue.checkpoint();
+        match bundle.write(&mut BundleWriter::for_validated_target(self.queue, entity)) {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.queue.truncate(queue_len);
@@ -81,7 +81,7 @@ impl<'w> QueryCommands<'w> {
 /// Borrow-checked side-effect surface for prepared and eager query callbacks.
 pub struct QueryEffects<'w> {
     owner: WorldOwner,
-    run_guard: RunGuard,
+    run_guard: &'w RunGuard,
     command_queue: &'w mut CommandQueue,
     allocator: &'w mut EntityAllocator,
     events: &'w mut WorldEvents,
@@ -92,7 +92,7 @@ impl<'w> QueryEffects<'w> {
         command_queue: &'w mut CommandQueue,
         allocator: &'w mut EntityAllocator,
         events: &'w mut WorldEvents,
-        run_guard: RunGuard,
+        run_guard: &'w RunGuard,
         owner: WorldOwner,
     ) -> Self {
         Self {
@@ -129,21 +129,27 @@ impl<'w> QueryEffects<'w> {
 
     /// Emits a declared event when the active run guard permits that event id.
     pub fn send<E: Clone + 'static>(&mut self, event: E) -> Result<(), QueryError> {
-        let event_id = self
-            .events
-            .registry
-            .id_of::<E>(&self.owner)
-            .ok_or_else(|| QueryError::WrongQuery {
-                detail: alloc::format!("unregistered event {}", type_name::<E>()),
-            })?;
-        if !self.run_guard.permits_emit(&event_id) {
-            return Err(QueryError::WrongQuery {
-                detail: alloc::format!("undeclared event {}", event_id.index()),
-            });
-        }
+        let resolved;
+        let id = if let Some(id) = self.run_guard.single_emit(TypeId::of::<E>(), &self.owner) {
+            id
+        } else {
+            resolved = self
+                .events
+                .registry
+                .id_of::<E>(&self.owner)
+                .ok_or_else(|| QueryError::WrongQuery {
+                    detail: alloc::format!("unregistered event {}", type_name::<E>()),
+                })?;
+            if !self.run_guard.permits_emit(&resolved) {
+                return Err(QueryError::WrongQuery {
+                    detail: alloc::format!("undeclared event {}", resolved.index()),
+                });
+            }
+            &resolved
+        };
         self.events
             .storage
-            .send(&event_id, event)
+            .send(id, event)
             .map_err(|error| QueryError::WrongQuery {
                 detail: alloc::format!("{error:?}"),
             })

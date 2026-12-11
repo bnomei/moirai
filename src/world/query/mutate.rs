@@ -85,7 +85,7 @@ impl World {
         &mut self,
         spec: &QuerySpec,
         params: QueryParams<'_>,
-        mut f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError>
     where
         T: 'static,
@@ -98,24 +98,7 @@ impl World {
         let since = params.since_tick(plan.fingerprint, self)?;
         let entities = self.resolve_cached_entities(&params, &plan, since, captured_now)?;
 
-        self.preflight_change_ticks(entities.len())?;
-
-        let primary_index = plan.primary_index;
-        let primary_is_table = plan.primary_is_table;
-
-        for entity in entities {
-            let tick = self.issue_change_tick_query()?;
-            let visit = if primary_is_table {
-                self.visit_table_mut(primary_index as u32, entity, tick, |value, effects| {
-                    f(entity, value, effects)
-                })
-            } else {
-                self.visit_sparse_mut::<T>(primary_index, entity, tick, |value, effects| {
-                    f(entity, value, effects)
-                })
-            };
-            visit?;
-        }
+        self.visit_mut_batch(plan.primary_index, plan.primary_is_table, &entities, f)?;
 
         params.commit_cursor(plan.fingerprint, self, captured_now)?;
         Ok(())
@@ -125,7 +108,7 @@ impl World {
         &mut self,
         spec: &QuerySpec,
         params: QueryParams<'_>,
-        mut f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError>
     where
         A: 'static,
@@ -164,21 +147,14 @@ impl World {
             )
         };
 
-        self.preflight_change_ticks(entities.len())?;
-
-        for entity in entities {
-            let tick = self.issue_change_tick_query()?;
-            let visit = self.visit_two_mut::<A, B>(
-                plan.primary_index,
-                plan.primary_is_table,
-                second_index,
-                second_is_table,
-                entity,
-                tick,
-                |a, b, effects| f(entity, a, b, effects),
-            );
-            visit?;
-        }
+        self.visit_two_mut_batch(
+            plan.primary_index,
+            plan.primary_is_table,
+            second_index,
+            second_is_table,
+            &entities,
+            f,
+        )?;
 
         params.commit_cursor(plan.fingerprint, self, captured_now)?;
         Ok(())
@@ -191,23 +167,15 @@ impl World {
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
-        mut f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
-        self.preflight_change_ticks(candidates.as_slice().len())?;
-        for &entity in candidates.as_slice() {
-            let tick = self.issue_change_tick_query()?;
-            if plan.primary_is_table {
-                self.visit_table_mut(plan.primary_index as u32, entity, tick, |value, effects| {
-                    f(entity, value, effects)
-                })?;
-            } else {
-                self.visit_sparse_mut::<T>(plan.primary_index, entity, tick, |value, effects| {
-                    f(entity, value, effects)
-                })?;
-            }
-        }
-        Ok(())
+        self.visit_mut_batch(
+            plan.primary_index,
+            plan.primary_is_table,
+            candidates.as_slice(),
+            f,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -220,7 +188,7 @@ impl World {
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
-        mut f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         if plan.primary_index == second_index {
             return Err(QueryError::DuplicateMutableComponent {
@@ -228,20 +196,14 @@ impl World {
             });
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
-        self.preflight_change_ticks(candidates.as_slice().len())?;
-        for &entity in candidates.as_slice() {
-            let tick = self.issue_change_tick_query()?;
-            self.visit_two_mut::<A, B>(
-                plan.primary_index,
-                plan.primary_is_table,
-                second_index,
-                second_is_table,
-                entity,
-                tick,
-                |a, b, effects| f(entity, a, b, effects),
-            )?;
-        }
-        Ok(())
+        self.visit_two_mut_batch(
+            plan.primary_index,
+            plan.primary_is_table,
+            second_index,
+            second_is_table,
+            candidates.as_slice(),
+            f,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,7 +216,7 @@ impl World {
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
-        mut f: impl FnMut(EntityId, &mut A, &B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        f: impl FnMut(EntityId, &mut A, &B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         if plan.primary_index == second_index {
             return Err(QueryError::DuplicateMutableComponent {
@@ -262,31 +224,45 @@ impl World {
             });
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
-        self.preflight_change_ticks(candidates.as_slice().len())?;
-        for &entity in candidates.as_slice() {
-            let tick = self.issue_change_tick_query()?;
-            self.visit_mut_read::<A, B>(
-                plan.primary_index,
-                plan.primary_is_table,
-                second_index,
-                second_is_table,
-                entity,
-                tick,
-                |a, b, effects| f(entity, a, b, effects),
-            )?;
+        let entities = candidates.as_slice();
+        self.preflight_change_ticks(entities.len())?;
+        if entities.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Store setup can fail on the first row, after that row consumes its tick.
+        let first_tick = self.issue_change_tick_query()?;
+        self.visit_mut_read_batch(
+            plan.primary_index,
+            plan.primary_is_table,
+            second_index,
+            second_is_table,
+            entities,
+            first_tick,
+            f,
+        )
     }
 
     fn prepared_candidates<'a>(
         &self,
-        plan: &super::plan::ResolvedPlan,
+        plan: &'a super::plan::ResolvedPlan,
         materialized: Option<(&'a [EntityId], bool)>,
         since: ChangeTick,
         captured_now: ChangeTick,
         scratch: &'a mut Vec<EntityId>,
     ) -> PreparedCandidates<'a> {
+        if plan.empty_temporal_window(since, captured_now) {
+            return PreparedCandidates::Borrowed(&[]);
+        }
         let Some((ids, apply_temporal)) = materialized else {
+            if let super::plan::TraversalSource::Exact { ids } = &plan.traversal {
+                if plan.exact_id_policy == Some(crate::query::ExactIdPolicy::ErrorOnUnavailable)
+                    && plan.added_indices.is_empty()
+                    && plan.changed_indices.is_empty()
+                {
+                    // Strict availability was checked before this batch acquired its rows.
+                    return PreparedCandidates::Borrowed(ids.ordered());
+                }
+            }
             collect_query1_entities_into(self, plan, since, captured_now, scratch);
             return PreparedCandidates::Scratch(scratch);
         };
@@ -367,89 +343,86 @@ impl World {
             })
     }
 
-    fn visit_sparse_mut<T>(
+    fn visit_mut_batch<T: 'static>(
         &mut self,
         index: usize,
-        entity: EntityId,
-        tick: ChangeTick,
-        mut f: impl FnMut(&mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
-    ) -> Result<(), QueryError>
-    where
-        T: 'static,
-    {
-        let run_guard = self.run_guard_state();
+        is_table: bool,
+        entities: &[EntityId],
+        mut f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        self.preflight_change_ticks(entities.len())?;
+        let Some((&first, rest)) = entities.split_first() else {
+            return Ok(());
+        };
+        // The first attempted row consumes a tick even if store setup fails.
+        let first_tick = self.issue_change_tick_query()?;
         let owner = self.owner_token();
-        let command_queue = &mut self.command_queue;
-        let allocator = &mut self.allocator;
-        let events = &mut self.events;
+        let mut effects = QueryEffects::from_parts(
+            &mut self.command_queue,
+            &mut self.allocator,
+            &mut self.events,
+            &self.run_guard,
+            owner,
+        );
+        let mut rows = core::iter::once((first, first_tick)).chain(rest.iter().map(|&entity| {
+            let tick = self
+                .change_tick
+                .issue()
+                .expect("preflight covered every row");
+            (entity, tick)
+        }));
+        if is_table {
+            return rows.try_for_each(|(entity, tick)| {
+                let value = self
+                    .archetypes
+                    .get_table_mut(entity, index as u32, tick)
+                    .ok_or_else(|| missing::<T>(entity))?;
+                f(entity, value, &mut effects)
+            });
+        }
         let store = self
             .sparse_stores
             .get_mut(index)
             .and_then(|store| store.typed_mut::<T>())
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index}"),
-            })?;
-        let mut effects =
-            QueryEffects::from_parts(command_queue, allocator, events, run_guard, owner);
-        let value =
-            store
+            .ok_or_else(|| wrong_storage(index))?;
+        rows.try_for_each(|(entity, tick)| {
+            let value = store
                 .get_mut_with_tick(entity, tick)
-                .ok_or_else(|| QueryError::TraversalAborted {
-                    entity,
-                    detail: alloc::format!("entity missing {}", type_name::<T>()),
-                })?;
-        f(value, &mut effects)
+                .ok_or_else(|| missing::<T>(entity))?;
+            f(entity, value, &mut effects)
+        })
     }
 
-    fn visit_table_mut<T>(
-        &mut self,
-        index: u32,
-        entity: EntityId,
-        tick: ChangeTick,
-        mut f: impl FnMut(&mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
-    ) -> Result<(), QueryError>
-    where
-        T: 'static,
-    {
-        let run_guard = self.run_guard_state();
-        let owner = self.owner_token();
-        let command_queue = &mut self.command_queue;
-        let allocator = &mut self.allocator;
-        let events = &mut self.events;
-        let value = self
-            .archetypes
-            .get_table_mut(entity, index, tick)
-            .ok_or_else(|| QueryError::TraversalAborted {
-                entity,
-                detail: alloc::format!("entity missing {}", type_name::<T>()),
-            })?;
-        let mut effects =
-            QueryEffects::from_parts(command_queue, allocator, events, run_guard, owner);
-        f(value, &mut effects)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit_two_mut<A, B>(
+    fn visit_two_mut_batch<A: 'static, B: 'static>(
         &mut self,
         primary_index: usize,
         primary_is_table: bool,
         second_index: usize,
         second_is_table: bool,
-        entity: EntityId,
-        tick: ChangeTick,
-        mut f: impl FnMut(&mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
-    ) -> Result<(), QueryError>
-    where
-        A: 'static,
-        B: 'static,
-    {
-        let run_guard = self.run_guard_state();
+        entities: &[EntityId],
+        mut f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        self.preflight_change_ticks(entities.len())?;
+        let Some((&first, rest)) = entities.split_first() else {
+            return Ok(());
+        };
+        // The first attempted row consumes a tick even if store setup fails.
+        let first_tick = self.issue_change_tick_query()?;
         let owner = self.owner_token();
-        let command_queue = &mut self.command_queue;
-        let allocator = &mut self.allocator;
-        let events = &mut self.events;
-        let mut effects =
-            QueryEffects::from_parts(command_queue, allocator, events, run_guard, owner);
+        let mut effects = QueryEffects::from_parts(
+            &mut self.command_queue,
+            &mut self.allocator,
+            &mut self.events,
+            &self.run_guard,
+            owner,
+        );
+        let mut rows = core::iter::once((first, first_tick)).chain(rest.iter().map(|&entity| {
+            let tick = self
+                .change_tick
+                .issue()
+                .expect("preflight covered every row");
+            (entity, tick)
+        }));
 
         match (primary_is_table, second_is_table) {
             (false, false) => {
@@ -458,21 +431,17 @@ impl World {
                     primary_index,
                     second_index,
                 )?;
-                let a = store_a.get_mut_with_tick(entity, tick).ok_or_else(|| {
-                    QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<A>()),
-                    }
-                })?;
-                let b = store_b.get_mut_with_tick(entity, tick).ok_or_else(|| {
-                    QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<B>()),
-                    }
-                })?;
-                f(a, b, &mut effects)
+                rows.try_for_each(|(entity, tick)| {
+                    let a = store_a
+                        .get_mut_with_tick(entity, tick)
+                        .ok_or_else(|| missing::<A>(entity))?;
+                    let b = store_b
+                        .get_mut_with_tick(entity, tick)
+                        .ok_or_else(|| missing::<B>(entity))?;
+                    f(entity, a, b, &mut effects)
+                })
             }
-            (true, true) => {
+            (true, true) => rows.try_for_each(|(entity, tick)| {
                 let (a, b) = self
                     .archetypes
                     .get_two_table_mut::<A, B>(
@@ -481,61 +450,47 @@ impl World {
                         second_index as u32,
                         tick,
                     )
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: String::from("entity missing query2 table components"),
-                    })?;
-                f(a, b, &mut effects)
-            }
+                    .ok_or_else(|| missing_table_pair(entity))?;
+                f(entity, a, b, &mut effects)
+            }),
             (false, true) => {
                 let store = self
                     .sparse_stores
                     .get_mut(primary_index)
                     .and_then(|store| store.typed_mut::<A>())
-                    .ok_or_else(|| QueryError::WrongStorageKind {
-                        name: alloc::format!("component {primary_index}"),
-                    })?;
-                let archetypes = &mut self.archetypes;
-                let a = store.get_mut_with_tick(entity, tick).ok_or_else(|| {
-                    QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<A>()),
-                    }
-                })?;
-                let b = archetypes
-                    .get_table_mut::<B>(entity, second_index as u32, tick)
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<B>()),
-                    })?;
-                f(a, b, &mut effects)
+                    .ok_or_else(|| wrong_storage(primary_index))?;
+                rows.try_for_each(|(entity, tick)| {
+                    let a = store
+                        .get_mut_with_tick(entity, tick)
+                        .ok_or_else(|| missing::<A>(entity))?;
+                    let b = self
+                        .archetypes
+                        .get_table_mut::<B>(entity, second_index as u32, tick)
+                        .ok_or_else(|| missing::<B>(entity))?;
+                    f(entity, a, b, &mut effects)
+                })
             }
             (true, false) => {
                 let store = self
                     .sparse_stores
                     .get_mut(second_index)
                     .and_then(|store| store.typed_mut::<B>())
-                    .ok_or_else(|| QueryError::WrongStorageKind {
-                        name: alloc::format!("component {second_index}"),
-                    })?;
-                let archetypes = &mut self.archetypes;
-                let a = archetypes
-                    .get_table_mut::<A>(entity, primary_index as u32, tick)
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<A>()),
-                    })?;
-                let b = store.get_mut_with_tick(entity, tick).ok_or_else(|| {
-                    QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<B>()),
-                    }
-                })?;
-                f(a, b, &mut effects)
+                    .ok_or_else(|| wrong_storage(second_index))?;
+                rows.try_for_each(|(entity, tick)| {
+                    let a = self
+                        .archetypes
+                        .get_table_mut::<A>(entity, primary_index as u32, tick)
+                        .ok_or_else(|| missing::<A>(entity))?;
+                    let b = store
+                        .get_mut_with_tick(entity, tick)
+                        .ok_or_else(|| missing::<B>(entity))?;
+                    f(entity, a, b, &mut effects)
+                })
             }
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn visit_mut_read<A, B>(
         &mut self,
@@ -551,13 +506,45 @@ impl World {
         A: 'static,
         B: 'static,
     {
-        let run_guard = self.run_guard_state();
+        self.visit_mut_read_batch(
+            primary_index,
+            primary_is_table,
+            second_index,
+            second_is_table,
+            &[entity],
+            tick,
+            |_, a, b, effects| f(a, b, effects),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_mut_read_batch<A: 'static, B: 'static>(
+        &mut self,
+        primary_index: usize,
+        primary_is_table: bool,
+        second_index: usize,
+        second_is_table: bool,
+        entities: &[EntityId],
+        first_tick: ChangeTick,
+        mut f: impl FnMut(EntityId, &mut A, &B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let run_guard = &self.run_guard;
         let owner = self.owner_token();
         let command_queue = &mut self.command_queue;
         let allocator = &mut self.allocator;
         let events = &mut self.events;
         let mut effects =
             QueryEffects::from_parts(command_queue, allocator, events, run_guard, owner);
+        let mut visit = |entity, a: &mut A, b: &B| f(entity, a, b, &mut effects);
+        let mut first_tick = Some(first_tick);
+        let mut rows = entities.iter().map(|&entity| {
+            let tick = first_tick.take().unwrap_or_else(|| {
+                self.change_tick
+                    .issue()
+                    .expect("preflight covered every row")
+            });
+            (entity, tick)
+        });
 
         match (primary_is_table, second_is_table) {
             (false, false) => {
@@ -566,78 +553,84 @@ impl World {
                     primary_index,
                     second_index,
                 )?;
-                let a = store_a.get_mut_with_tick(entity, tick).ok_or_else(|| {
-                    QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<A>()),
-                    }
-                })?;
-                let b = store_b
-                    .get(entity)
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<B>()),
-                    })?;
-                f(a, b, &mut effects)
+                rows.try_for_each(|(entity, tick)| {
+                    let a = store_a
+                        .get_mut_with_tick(entity, tick)
+                        .ok_or_else(|| missing::<A>(entity))?;
+                    let b = store_b.get(entity).ok_or_else(|| missing::<B>(entity))?;
+                    visit(entity, a, b)
+                })
             }
-            (true, true) => {
-                let (a, b) = self
-                    .archetypes
-                    .get_mut_read_table::<A, B>(
-                        entity,
-                        primary_index as u32,
-                        second_index as u32,
-                        tick,
-                    )
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: String::from("entity missing query2 table components"),
-                    })?;
-                f(a, b, &mut effects)
-            }
+            (true, true) => self.archetypes.visit_mut_read_rows(
+                primary_index as u32,
+                second_index as u32,
+                rows,
+                missing_table_pair,
+                visit,
+            ),
             (false, true) => {
                 let store = self
                     .sparse_stores
                     .get_mut(primary_index)
                     .and_then(|store| store.typed_mut::<A>())
-                    .ok_or_else(|| QueryError::WrongStorageKind {
-                        name: alloc::format!("component {primary_index}"),
-                    })?;
-                let a = store.get_mut_with_tick(entity, tick).ok_or_else(|| {
-                    QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<A>()),
-                    }
-                })?;
-                let b = self
-                    .archetypes
-                    .get_table::<B>(entity, second_index as u32)
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<B>()),
-                    })?;
-                f(a, b, &mut effects)
+                    .ok_or_else(|| wrong_storage(primary_index))?;
+                rows.try_for_each(|(entity, tick)| {
+                    let a = store
+                        .get_mut_with_tick(entity, tick)
+                        .ok_or_else(|| missing::<A>(entity))?;
+                    let b = self
+                        .archetypes
+                        .get_table::<B>(entity, second_index as u32)
+                        .ok_or_else(|| missing::<B>(entity))?;
+                    visit(entity, a, b)
+                })
             }
             (true, false) => {
-                let b = self
+                let store = self
                     .sparse_stores
                     .get(second_index)
                     .and_then(|store| store.typed::<B>())
-                    .and_then(|store| store.get(entity))
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<B>()),
-                    })?;
-                let a = self
-                    .archetypes
-                    .get_table_mut::<A>(entity, primary_index as u32, tick)
-                    .ok_or_else(|| QueryError::TraversalAborted {
-                        entity,
-                        detail: alloc::format!("entity missing {}", type_name::<A>()),
-                    })?;
-                f(a, b, &mut effects)
+                    .ok_or_else(|| missing::<B>(entities[0]))?;
+                rows.try_for_each(|(entity, tick)| {
+                    let b = store.get(entity).ok_or_else(|| missing::<B>(entity))?;
+                    let a = self
+                        .archetypes
+                        .get_table_mut::<A>(entity, primary_index as u32, tick)
+                        .ok_or_else(|| missing::<A>(entity))?;
+                    visit(entity, a, b)
+                })
             }
         }
+    }
+}
+
+fn missing<T>(entity: EntityId) -> QueryError {
+    missing_component(entity, type_name::<T>())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_component(entity: EntityId, name: &'static str) -> QueryError {
+    QueryError::TraversalAborted {
+        entity,
+        detail: alloc::format!("entity missing {name}"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_table_pair(entity: EntityId) -> QueryError {
+    QueryError::TraversalAborted {
+        entity,
+        detail: String::from("entity missing query2 table components"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_storage(index: usize) -> QueryError {
+    QueryError::WrongStorageKind {
+        name: alloc::format!("component {index}"),
     }
 }
 
@@ -656,27 +649,19 @@ fn split_sparse_stores_mut<'a, A: 'static, B: 'static>(
         let (left, right) = stores.split_at_mut(index_b);
         let a = left[index_a]
             .typed_mut::<A>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_a}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_a))?;
         let b = right[0]
             .typed_mut::<B>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_b}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_b))?;
         Ok((a, b))
     } else {
         let (left, right) = stores.split_at_mut(index_a);
         let b = left[index_b]
             .typed_mut::<B>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_b}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_b))?;
         let a = right[0]
             .typed_mut::<A>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_a}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_a))?;
         Ok((a, b))
     }
 }
@@ -696,27 +681,19 @@ fn split_sparse_stores_mut_read<'a, A: 'static, B: 'static>(
         let (left, right) = stores.split_at_mut(index_b);
         let a = left[index_a]
             .typed_mut::<A>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_a}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_a))?;
         let b = right[0]
             .typed::<B>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_b}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_b))?;
         Ok((a, b))
     } else {
         let (left, right) = stores.split_at_mut(index_a);
         let b = left[index_b]
             .typed::<B>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_b}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_b))?;
         let a = right[0]
             .typed_mut::<A>()
-            .ok_or_else(|| QueryError::WrongStorageKind {
-                name: alloc::format!("component {index_a}"),
-            })?;
+            .ok_or_else(|| wrong_storage(index_a))?;
         Ok((a, b))
     }
 }
@@ -730,6 +707,7 @@ mod tests {
     use crate::world::{WorldBuilder, WorldError};
 
     fn noop_visit_two<A, B>(
+        _: EntityId,
         _: &mut A,
         _: &mut B,
         _: &mut QueryEffects<'_>,
@@ -909,21 +887,33 @@ mod tests {
         let mut world = sparse_world();
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Pos(1)).expect("pos");
-        let tick = world.issue_change_tick_query().expect("tick");
+        let complete = world.spawn().expect("spawn");
+        world.insert(complete, Pos(2)).expect("pos");
+        world.insert(complete, Vel(3)).expect("vel");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let vel_idx = world.component_index::<Vel>().expect("vel");
+        let tick = world.change_tick().raw();
+        let mut visited = Vec::new();
         assert!(matches!(
-            world.visit_two_mut::<Pos, Vel>(
+            world.visit_two_mut_batch::<Pos, Vel>(
                 pos_idx,
                 false,
                 vel_idx,
                 false,
-                entity,
-                tick,
-                noop_visit_two
+                &[complete, entity, complete],
+                |id, _, _, _| { visited.push(id); Ok(()) }
             ),
-            Err(QueryError::TraversalAborted { .. })
+            Err(QueryError::TraversalAborted { entity: id, .. }) if id == entity
         ));
+        assert_eq!(visited.as_slice(), &[complete]);
+        assert_eq!(world.change_tick().raw(), tick + 2);
+        let first_tick = Some(ChangeTick::from_raw(tick + 1));
+        assert_eq!(world.component_changed_tick(complete, pos_idx), first_tick);
+        assert_eq!(world.component_changed_tick(complete, vel_idx), first_tick);
+        assert_eq!(
+            world.component_changed_tick(entity, pos_idx),
+            Some(world.change_tick())
+        );
     }
 
     #[test]
@@ -932,19 +922,17 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Pos(1)).expect("sparse");
         world.insert(entity, TableComp(4)).expect("table");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let table_idx = world.component_index::<TableComp>().expect("table");
 
         world
-            .visit_two_mut::<Pos, TableComp>(
+            .visit_two_mut_batch::<Pos, TableComp>(
                 pos_idx,
                 false,
                 table_idx,
                 true,
-                entity,
-                tick,
-                |pos, table, _| {
+                &[entity],
+                |_, pos, table, _| {
                     pos.0 += table.0;
                     Ok(())
                 },
@@ -955,16 +943,14 @@ mod tests {
             5
         );
 
-        let tick = world.issue_change_tick_query().expect("tick2");
         world
-            .visit_two_mut::<TableComp, Pos>(
+            .visit_two_mut_batch::<TableComp, Pos>(
                 table_idx,
                 true,
                 pos_idx,
                 false,
-                entity,
-                tick,
-                |table, pos, _| {
+                &[entity],
+                |_, table, pos, _| {
                     table.0 = pos.0;
                     Ok(())
                 },
@@ -996,19 +982,28 @@ mod tests {
         let (mut world, tag) = tag_world();
         let entity = world.spawn().expect("spawn");
         world.add_tag(entity, &tag).expect("tag");
-        let tick = world.issue_change_tick_query().expect("tick");
         let tag_idx = tag.index();
+        let tick = world.change_tick();
+        world
+            .visit_mut_batch::<Pos>(tag_idx, false, &[], |_, _, _| unreachable!())
+            .expect("empty traversal does not resolve the store");
+        assert_eq!(world.change_tick(), tick);
         assert!(matches!(
-            world.visit_sparse_mut::<Pos>(tag_idx, entity, tick, |_, _| Ok(())),
+            world.visit_mut_batch::<Pos>(
+                tag_idx,
+                false,
+                &[entity, entity],
+                |_, _, _| unreachable!()
+            ),
             Err(QueryError::WrongStorageKind { .. })
         ));
+        assert_eq!(world.change_tick().raw(), tick.raw() + 1);
 
         let mut world = sparse_world();
         let entity = world.spawn().expect("spawn");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         assert!(matches!(
-            world.visit_sparse_mut::<Pos>(pos_idx, entity, tick, |_, _| Ok(())),
+            world.visit_mut_batch::<Pos>(pos_idx, false, &[entity], |_, _, _| Ok(())),
             Err(QueryError::TraversalAborted { .. })
         ));
     }
@@ -1017,10 +1012,9 @@ mod tests {
     fn visit_table_mut_missing_component_aborts() {
         let mut world = mixed_world();
         let entity = world.spawn().expect("spawn");
-        let tick = world.issue_change_tick_query().expect("tick");
-        let table_idx = world.component_index::<TableComp>().expect("table") as u32;
+        let table_idx = world.component_index::<TableComp>().expect("table");
         assert!(matches!(
-            world.visit_table_mut::<TableComp>(table_idx, entity, tick, |_, _| Ok(())),
+            world.visit_mut_batch::<TableComp>(table_idx, true, &[entity], |_, _, _| Ok(())),
             Err(QueryError::TraversalAborted { .. })
         ));
     }
@@ -1030,17 +1024,15 @@ mod tests {
         let mut world = sparse_world();
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Vel(1)).expect("vel only");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let vel_idx = world.component_index::<Vel>().expect("vel");
         assert!(matches!(
-            world.visit_two_mut::<Pos, Vel>(
+            world.visit_two_mut_batch::<Pos, Vel>(
                 pos_idx,
                 false,
                 vel_idx,
                 false,
-                entity,
-                tick,
+                &[entity],
                 noop_visit_two
             ),
             Err(QueryError::TraversalAborted { .. })
@@ -1059,17 +1051,15 @@ mod tests {
         let mut world = builder.build().expect("build");
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Pos(1)).expect("pos only");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let vel_idx = world.component_index::<Vel>().expect("vel");
         assert!(matches!(
-            world.visit_two_mut::<Pos, Vel>(
+            world.visit_two_mut_batch::<Pos, Vel>(
                 pos_idx,
                 true,
                 vel_idx,
                 true,
-                entity,
-                tick,
+                &[entity],
                 noop_visit_two
             ),
             Err(QueryError::TraversalAborted { .. })
@@ -1081,17 +1071,15 @@ mod tests {
         let mut world = mixed_world();
         let sparse_only = world.spawn().expect("sparse");
         world.insert(sparse_only, Pos(1)).expect("pos");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let table_idx = world.component_index::<TableComp>().expect("table");
         assert!(matches!(
-            world.visit_two_mut::<Pos, TableComp>(
+            world.visit_two_mut_batch::<Pos, TableComp>(
                 pos_idx,
                 false,
                 table_idx,
                 true,
-                sparse_only,
-                tick,
+                &[sparse_only],
                 noop_visit_two
             ),
             Err(QueryError::TraversalAborted { .. })
@@ -1100,15 +1088,13 @@ mod tests {
         let mut world = mixed_world();
         let table_only = world.spawn().expect("table");
         world.insert(table_only, TableComp(2)).expect("table");
-        let tick = world.issue_change_tick_query().expect("tick");
         assert!(matches!(
-            world.visit_two_mut::<TableComp, Pos>(
+            world.visit_two_mut_batch::<TableComp, Pos>(
                 table_idx,
                 true,
                 pos_idx,
                 false,
-                table_only,
-                tick,
+                &[table_only],
                 noop_visit_two
             ),
             Err(QueryError::TraversalAborted { .. })
@@ -1120,19 +1106,10 @@ mod tests {
         let mut world = mixed_world();
         let entity = world.spawn().expect("spawn");
         world.insert(entity, TableComp(9)).expect("table only");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let table_idx = world.component_index::<TableComp>().expect("table");
         assert!(matches!(
-            world.visit_two_mut::<Pos, TableComp>(
-                pos_idx,
-                false,
-                table_idx,
-                true,
-                entity,
-                tick,
-                noop_visit_two
-            ),
+            world.visit_two_mut_batch::<Pos, TableComp>(pos_idx, false, table_idx, true, &[entity], noop_visit_two),
             Err(QueryError::TraversalAborted { detail, .. }) if detail.contains("Pos")
         ));
     }
@@ -1156,15 +1133,13 @@ mod tests {
         let (mut world, tag_idx, pos_idx) = pos_and_tag_world();
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Pos(1)).expect("pos");
-        let tick = world.issue_change_tick_query().expect("tick");
         assert!(matches!(
-            world.visit_two_mut::<Pos, Tag>(
+            world.visit_two_mut_batch::<Pos, Tag>(
                 pos_idx,
                 false,
                 tag_idx,
                 false,
-                entity,
-                tick,
+                &[entity],
                 noop_visit_two
             ),
             Err(QueryError::WrongStorageKind { .. })
@@ -1173,17 +1148,15 @@ mod tests {
         let mut world = mixed_world();
         let entity = world.spawn().expect("spawn");
         world.insert(entity, TableComp(1)).expect("table");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let table_idx = world.component_index::<TableComp>().expect("table");
         assert!(matches!(
-            world.visit_two_mut::<TableComp, Pos>(
+            world.visit_two_mut_batch::<TableComp, Pos>(
                 table_idx,
                 true,
                 pos_idx,
                 false,
-                entity,
-                tick,
+                &[entity],
                 noop_visit_two
             ),
             Err(QueryError::TraversalAborted { .. })
@@ -1219,10 +1192,9 @@ mod tests {
         world
             .begin_run(crate::operation::StageOperation::Update)
             .expect("run");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         assert!(matches!(
-            world.visit_sparse_mut::<Pos>(pos_idx, entity, tick, |_pos, effects| {
+            world.visit_mut_batch::<Pos>(pos_idx, false, &[entity], |_, _pos, effects| {
                 effects.send(Damage(1))
             }),
             Err(QueryError::WrongQuery { .. })
@@ -1250,11 +1222,17 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Pos(1)).expect("pos");
         world.insert(entity, Vel(2)).expect("vel");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let vel_idx = world.component_index::<Vel>().expect("vel");
         world
-            .visit_two_mut::<Pos, Vel>(pos_idx, false, vel_idx, false, entity, tick, noop_visit_two)
+            .visit_two_mut_batch::<Pos, Vel>(
+                pos_idx,
+                false,
+                vel_idx,
+                false,
+                &[entity],
+                noop_visit_two,
+            )
             .expect("noop callback");
     }
 
@@ -1274,6 +1252,8 @@ mod tests {
 
     #[test]
     fn visit_two_mut_mixed_rejects_tag_sparse_storage_on_both_paths() {
+        use crate::query::{ExactIdPolicy, QueryPolicy, QueryWindow};
+
         let mut builder = WorldBuilder::new();
         let tag = builder
             .register_component::<Tag>(ComponentOptions::tag())
@@ -1288,51 +1268,57 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         world.insert(entity, TableComp(1)).expect("table");
         world.insert(entity, Pos(2)).expect("pos");
-        let tick = world.issue_change_tick_query().expect("tick");
         let tag_idx = tag.index();
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let table_idx = world.component_index::<TableComp>().expect("table");
 
         assert!(matches!(
-            world.visit_two_mut::<Tag, TableComp>(
+            world.visit_two_mut_batch::<Tag, TableComp>(
                 tag_idx,
                 false,
                 table_idx,
                 true,
-                entity,
-                tick,
+                &[entity],
                 noop_visit_two
             ),
             Err(QueryError::WrongStorageKind { .. })
         ));
 
-        let tick = world.issue_change_tick_query().expect("tick2");
+        let later = world.spawn().expect("second table row");
+        world.insert(later, TableComp(4)).expect("table");
+        let spec = QuerySpec::new().exact_ids(vec![later, entity], ExactIdPolicy::SkipUnavailable);
+        let mut ordered = world
+            .prepare_query2::<TableComp, Tag>(spec, QueryPolicy::Prepared)
+            .expect("ordered table/tag");
+        let before = world.change_tick();
+        ordered
+            .for_each_mut_mut(&mut world, QueryWindow::All, |_, _, _| panic!("empty join"))
+            .expect("empty mut/mut");
+        ordered
+            .for_each_mut_read(&mut world, QueryWindow::All, |_, _, _| panic!("empty join"))
+            .expect("empty mut/read");
+        assert_eq!(world.change_tick(), before);
+
+        world.add_tag(entity, &tag).expect("tag first row");
+        world.add_tag(later, &tag).expect("tag second row");
         assert!(matches!(
-            world.visit_two_mut::<TableComp, Tag>(
-                table_idx,
-                true,
-                tag_idx,
-                false,
-                entity,
-                tick,
-                noop_visit_two
-            ),
+            ordered.for_each_mut_mut(&mut world, QueryWindow::All, |_, _, _| panic!(
+                "tag has no payload"
+            )),
             Err(QueryError::WrongStorageKind { .. })
         ));
+        let before = world.change_tick();
+        assert!(matches!(
+            ordered.for_each_mut_read(&mut world, QueryWindow::All, |_, _, _| panic!("tag has no payload")),
+            Err(QueryError::TraversalAborted { entity, detail })
+                if entity == later && detail.contains(type_name::<Tag>())
+        ));
+        assert_eq!(world.change_tick().raw(), before.raw() + 1);
 
         let sparse_only = world.spawn().expect("sparse only");
         world.insert(sparse_only, Pos(3)).expect("pos");
-        let tick = world.issue_change_tick_query().expect("tick3");
         assert!(matches!(
-            world.visit_two_mut::<TableComp, Pos>(
-                table_idx,
-                true,
-                pos_idx,
-                false,
-                sparse_only,
-                tick,
-                noop_visit_two
-            ),
+            world.visit_two_mut_batch::<TableComp, Pos>(table_idx, true, pos_idx, false, &[sparse_only], noop_visit_two),
             Err(QueryError::TraversalAborted { detail, .. }) if detail.contains("TableComp")
         ));
     }
@@ -1526,14 +1512,20 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Pos(1)).expect("pos");
         world.insert(entity, Vel(2)).expect("vel");
-        let tick = world.issue_change_tick_query().expect("tick");
         let pos_idx = world.component_index::<Pos>().expect("pos");
         let vel_idx = world.component_index::<Vel>().expect("vel");
         world
-            .visit_two_mut::<Pos, Vel>(pos_idx, true, vel_idx, true, entity, tick, |pos, vel, _| {
-                pos.0 += vel.0;
-                Ok(())
-            })
+            .visit_two_mut_batch::<Pos, Vel>(
+                pos_idx,
+                true,
+                vel_idx,
+                true,
+                &[entity],
+                |_, pos, vel, _| {
+                    pos.0 += vel.0;
+                    Ok(())
+                },
+            )
             .expect("table pair");
         assert_eq!(
             world.get::<Pos>(entity).expect("get").expect("present").0,
