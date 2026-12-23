@@ -47,7 +47,7 @@ impl World {
         Ok(Rc::clone(
             self.resolved_plan_cache
                 .entry(prepared.fingerprint)
-                .or_insert_with(|| Rc::new(prepared.into_plan(None))),
+                .or_insert_with(|| Rc::new(prepared.into_plan(&self.registry, None))),
         ))
     }
 
@@ -63,7 +63,9 @@ impl World {
             return Ok((Rc::clone(plan), second_index, second_is_table));
         }
         // Population reads borrow the world, so do not hold a mutable map entry here.
-        let plan = Rc::new(prepared.into_plan(Some((self, second_index, second_is_table))));
+        let plan = Rc::new(
+            prepared.into_plan(&self.registry, Some((self, second_index, second_is_table))),
+        );
         self.resolved_plan_cache
             .insert(fingerprint, Rc::clone(&plan));
         Ok((plan, second_index, second_is_table))

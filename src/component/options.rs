@@ -1,17 +1,18 @@
 /// Where registered component data is stored in the world.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StorageKind {
-    /// Per-entity sparse set; default for tags and ordinary data components today.
+    /// Per-entity sparse set; the default for tags and data components.
     Sparse,
-    /// Archetype column storage for table-backed components (Phase 3).
+    /// Column storage shared by entities in the same archetype.
     Table,
 }
 
-/// Registration-time storage layout and tag policy for one component type.
+/// Registration-time storage, tag, and lifecycle event policy for one component.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ComponentOptions {
     storage: StorageKind,
     is_tag: bool,
+    pub(crate) lifecycle_events: Option<bool>,
 }
 
 impl ComponentOptions {
@@ -20,14 +21,16 @@ impl ComponentOptions {
         Self {
             storage: StorageKind::Sparse,
             is_tag: false,
+            lifecycle_events: None,
         }
     }
 
-    /// Archetype column storage for data components (Phase 3 table backend).
+    /// Archetype column storage for data components.
     pub const fn table() -> Self {
         Self {
             storage: StorageKind::Table,
             is_tag: false,
+            lifecycle_events: None,
         }
     }
 
@@ -36,7 +39,16 @@ impl ComponentOptions {
         Self {
             storage: StorageKind::Sparse,
             is_tag: true,
+            lifecycle_events: None,
         }
+    }
+
+    /// Overrides the [world default](crate::WorldBuilder::component_lifecycle_events)
+    /// for both addition and removal notifications. This does not affect change
+    /// ticks, query membership, or ordinary events.
+    pub const fn with_lifecycle_events(mut self, enabled: bool) -> Self {
+        self.lifecycle_events = Some(enabled);
+        self
     }
 
     #[cfg(test)]
@@ -44,6 +56,7 @@ impl ComponentOptions {
         Self {
             storage: StorageKind::Table,
             is_tag: true,
+            lifecycle_events: None,
         }
     }
 

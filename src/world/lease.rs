@@ -1,7 +1,7 @@
 //! Schedule execution lease attachment and world runtime introspection.
 //!
-//! An active [`ExecutionLease`](crate::schedule::ExecutionLease) locks declared resources
-//! and exposes idle-guard and mutation-poison probes to compiled systems.
+//! An active [`ExecutionLease`](crate::schedule::ExecutionLease) locks declared resources.
+//! Runtime probes expose guard, mutation-poison, fixed-step, and condition state.
 
 use alloc::rc::Weak;
 use alloc::vec::Vec;
@@ -83,10 +83,8 @@ impl super::World {
         self.fixed_step
     }
 
-    pub(crate) fn probe_state<S: Eq + 'static>(&self) -> Option<&State<S>> {
-        self.resources.get_optional::<State<S>>()
-    }
-
+    /// Reads condition state at a slot resolved for `State<S>` in this world's registry.
+    /// Vacant or temporarily scoped-out entries are treated as absent.
     pub(crate) fn probe_state_at<S: Eq + 'static>(&self, slot: usize) -> Option<&State<S>> {
         self.resources.get_optional_at::<State<S>>(slot)
     }

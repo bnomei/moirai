@@ -1,7 +1,8 @@
 //! Run conditions gating systems and system sets against read-only world state.
 //!
-//! Tick-based predicates advance cursors in [`crate::schedule::RunContext`] after a
-//! system runs; set gates cache one evaluation per stage pass.
+//! Each temporal predicate owns its cursor. System conditions advance after a
+//! successful body; evaluated set conditions advance after a successful stage
+//! pass, with one cached gate result shared by that set's members in the pass.
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -47,6 +48,7 @@ impl ResourceSlotHint {
 struct ResourceProbe {
     type_id: TypeId,
     hint: ResourceSlotHint,
+    cursor: ChangeTick,
 }
 
 impl ResourceProbe {
@@ -54,6 +56,7 @@ impl ResourceProbe {
         Self {
             type_id: TypeId::of::<R>(),
             hint: ResourceSlotHint::default(),
+            cursor: ChangeTick::ZERO,
         }
     }
 
@@ -80,6 +83,7 @@ struct StateTickProbe {
     type_id: fn() -> TypeId,
     read: fn(&World, usize) -> Option<ChangeTick>,
     hint: ResourceSlotHint,
+    cursor: ChangeTick,
 }
 
 impl StateTickProbe {
@@ -88,6 +92,7 @@ impl StateTickProbe {
             type_id: TypeId::of::<State<S>>,
             read,
             hint: ResourceSlotHint::default(),
+            cursor: ChangeTick::ZERO,
         }
     }
 
@@ -101,7 +106,43 @@ impl StateTickProbe {
     }
 }
 
-/// Run condition evaluated against read-only world state before a system body runs.
+trait StateMatch {
+    fn state_type(&self) -> TypeId;
+    fn matches(&self, world: &World, slot: usize) -> bool;
+}
+
+struct InState<S>(S);
+
+impl<S: Eq + 'static> StateMatch for InState<S> {
+    fn state_type(&self) -> TypeId {
+        TypeId::of::<State<S>>()
+    }
+
+    fn matches(&self, world: &World, slot: usize) -> bool {
+        world
+            .probe_state_at::<S>(slot)
+            .is_some_and(|state| *state.current() == self.0)
+    }
+}
+
+#[derive(Clone)]
+struct StateValueProbe {
+    wanted: Rc<dyn StateMatch>,
+    hint: ResourceSlotHint,
+}
+
+impl StateValueProbe {
+    fn matches(&self, world: &World) -> bool {
+        self.hint
+            .resolve(world, || self.wanted.state_type())
+            .is_some_and(|slot| self.wanted.matches(world, slot))
+    }
+}
+
+/// Gate evaluated against read-only world state before a system body runs.
+///
+/// Temporal cursors persist across passes. Cloning copies their current positions;
+/// subsequent cursor advancement is independent for each clone.
 #[derive(Clone)]
 pub struct Condition {
     kind: ConditionKind,
@@ -130,6 +171,7 @@ enum ConditionKind {
     StateChanged(StateTickProbe),
     StatePending(StateTickProbe),
     StatePendingOnce(StateTickProbe),
+    InState(StateValueProbe),
     FixedStepMod { mask: u64, phase: u64 },
     And(Box<[ConditionKind; 2]>),
     Or(Box<[ConditionKind; 2]>),
@@ -151,6 +193,10 @@ impl Condition {
                 | ConditionKind::StatePendingOnce(p) => p
                     .hint
                     .bind(world.owner().token(), world.resource_slot((p.type_id)())),
+                ConditionKind::InState(p) => p.hint.bind(
+                    world.owner().token(),
+                    world.resource_slot(p.wanted.state_type()),
+                ),
                 ConditionKind::And(pair) | ConditionKind::Or(pair) => {
                     for child in pair.iter_mut() {
                         bind(child, world);
@@ -195,17 +241,17 @@ impl Condition {
         Self::without_cursors(ConditionKind::ResourceExists(ResourceProbe::new::<R>()))
     }
 
-    /// Passes once per resource insertion until the system cursor advances.
+    /// Passes when the resource's insertion tick is newer than this condition's cursor.
     pub fn resource_added<R: 'static>() -> Self {
         Self::with_cursors(ConditionKind::ResourceAdded(ResourceProbe::new::<R>()))
     }
 
-    /// Passes once per resource mutation until the system cursor advances.
+    /// Passes when the resource's change tick is newer than this condition's cursor.
     pub fn resource_changed<R: 'static>() -> Self {
         Self::with_cursors(ConditionKind::ResourceChanged(ResourceProbe::new::<R>()))
     }
 
-    /// Passes once per applied state transition until the cursor advances.
+    /// Passes when the state's applied transition tick is newer than this condition's cursor.
     pub fn state_changed<S: Eq + 'static>() -> Self {
         Self::with_cursors(ConditionKind::StateChanged(StateTickProbe::new::<S>(
             |world, slot| world.probe_state_at::<S>(slot)?.transition_tick(),
@@ -217,7 +263,7 @@ impl Condition {
         Self::without_cursors(ConditionKind::StatePending(StateTickProbe::pending::<S>()))
     }
 
-    /// Passes once per distinct pending state request until the system cursor advances.
+    /// Gates exit hooks on a pending request newer than this condition's cursor.
     pub(crate) fn state_pending_once<S: Eq + 'static>() -> Self {
         Self::with_cursors(ConditionKind::StatePendingOnce(
             StateTickProbe::pending::<S>(),
@@ -255,11 +301,10 @@ impl Condition {
 
     /// Passes while [`crate::state::State`] holds the given value.
     pub fn in_state<S: Eq + 'static>(value: S) -> Self {
-        Self::from_world(move |world| {
-            world
-                .probe_state::<S>()
-                .is_some_and(|state| *state.current() == value)
-        })
+        Self::without_cursors(ConditionKind::InState(StateValueProbe {
+            wanted: Rc::new(InState(value)),
+            hint: ResourceSlotHint::default(),
+        }))
     }
 
     /// Conjunction; both sides must pass.
@@ -282,122 +327,41 @@ impl Condition {
         Self::without_cursors(ConditionKind::Predicate(predicate))
     }
 
-    pub(crate) fn evaluate(
-        &self,
-        world: &World,
-        system_index: usize,
-        context: &RunContext,
-    ) -> bool {
-        evaluate_kind(&self.kind, world, system_index, context)
+    pub(crate) fn evaluate(&self, world: &World, context: &RunContext) -> bool {
+        evaluate_kind(&self.kind, world, context)
     }
 
-    pub(crate) fn evaluate_for_set(
-        &self,
-        world: &World,
-        set_index: usize,
-        context: &RunContext,
-    ) -> bool {
-        evaluate_kind_for_set(&self.kind, world, set_index, context)
-    }
-
-    pub(crate) fn advance_cursors(
-        &self,
-        world: &World,
-        system_index: usize,
-        context: &mut RunContext,
-    ) {
+    /// Records current temporal ticks, including predicates skipped by short-circuit evaluation.
+    /// Absent values leave their cursors unchanged.
+    pub(crate) fn advance_cursors(&mut self, world: &World) {
         if self.has_cursors {
-            advance_kind_cursors(&self.kind, world, system_index, context);
-        }
-    }
-
-    pub(crate) fn advance_set_cursors(
-        &self,
-        world: &World,
-        set_index: usize,
-        context: &mut RunContext,
-    ) {
-        if self.has_cursors {
-            advance_kind_set_cursors(&self.kind, world, set_index, context);
+            advance_kind_cursors(&mut self.kind, world);
         }
     }
 }
 
-fn evaluate_kind(
-    kind: &ConditionKind,
-    world: &World,
-    system_index: usize,
-    context: &RunContext,
-) -> bool {
+fn evaluate_kind(kind: &ConditionKind, world: &World, context: &RunContext) -> bool {
     match kind {
         ConditionKind::Always => true,
         ConditionKind::Never => false,
         ConditionKind::ResourceExists(p) => p.exists(world),
-        ConditionKind::ResourceAdded(p) => resource_tick_advanced(p.added(world), || {
-            context.resource_added_cursor(system_index, p.type_id)
-        }),
-        ConditionKind::ResourceChanged(p) => resource_tick_advanced(p.changed(world), || {
-            context.resource_changed_cursor(system_index, p.type_id)
-        }),
-        ConditionKind::StateChanged(probe) => state_tick_advanced(probe.tick(world), || {
-            context.state_transition_cursor(system_index, (probe.type_id)())
-        }),
-        ConditionKind::StatePending(probe) => probe.tick(world).is_some(),
-        ConditionKind::StatePendingOnce(probe) => state_tick_advanced(probe.tick(world), || {
-            context.state_pending_cursor(system_index, (probe.type_id)())
-        }),
+        ConditionKind::ResourceAdded(p) => p.added(world).is_some_and(|tick| tick > p.cursor),
+        ConditionKind::ResourceChanged(p) => p.changed(world).is_some_and(|tick| tick > p.cursor),
+        ConditionKind::StateChanged(p) | ConditionKind::StatePendingOnce(p) => {
+            p.tick(world).is_some_and(|tick| tick > p.cursor)
+        }
+        ConditionKind::StatePending(p) => p.tick(world).is_some(),
+        ConditionKind::InState(p) => p.matches(world),
         ConditionKind::FixedStepMod { mask, phase } => context
             .fixed_step
             .is_some_and(|step| fixed_step_mod_matches(step, *mask, *phase)),
         ConditionKind::And(children) => {
             let [left, right] = children.as_ref();
-            evaluate_kind(left, world, system_index, context)
-                && evaluate_kind(right, world, system_index, context)
+            evaluate_kind(left, world, context) && evaluate_kind(right, world, context)
         }
         ConditionKind::Or(children) => {
             let [left, right] = children.as_ref();
-            evaluate_kind(left, world, system_index, context)
-                || evaluate_kind(right, world, system_index, context)
-        }
-        ConditionKind::Predicate(predicate) => predicate(world),
-    }
-}
-
-fn evaluate_kind_for_set(
-    kind: &ConditionKind,
-    world: &World,
-    set_index: usize,
-    context: &RunContext,
-) -> bool {
-    match kind {
-        ConditionKind::Always => true,
-        ConditionKind::Never => false,
-        ConditionKind::ResourceExists(p) => p.exists(world),
-        ConditionKind::ResourceAdded(p) => resource_tick_advanced(p.added(world), || {
-            context.resource_added_cursor_for_set(set_index, p.type_id)
-        }),
-        ConditionKind::ResourceChanged(p) => resource_tick_advanced(p.changed(world), || {
-            context.resource_changed_cursor_for_set(set_index, p.type_id)
-        }),
-        ConditionKind::StateChanged(probe) => state_tick_advanced(probe.tick(world), || {
-            context.state_transition_cursor_for_set(set_index, (probe.type_id)())
-        }),
-        ConditionKind::StatePending(probe) => probe.tick(world).is_some(),
-        ConditionKind::StatePendingOnce(probe) => state_tick_advanced(probe.tick(world), || {
-            context.state_pending_cursor_for_set(set_index, (probe.type_id)())
-        }),
-        ConditionKind::FixedStepMod { mask, phase } => context
-            .fixed_step
-            .is_some_and(|step| fixed_step_mod_matches(step, *mask, *phase)),
-        ConditionKind::And(children) => {
-            let [left, right] = children.as_ref();
-            evaluate_kind_for_set(left, world, set_index, context)
-                && evaluate_kind_for_set(right, world, set_index, context)
-        }
-        ConditionKind::Or(children) => {
-            let [left, right] = children.as_ref();
-            evaluate_kind_for_set(left, world, set_index, context)
-                || evaluate_kind_for_set(right, world, set_index, context)
+            evaluate_kind(left, world, context) || evaluate_kind(right, world, context)
         }
         ConditionKind::Predicate(predicate) => predicate(world),
     }
@@ -408,75 +372,30 @@ fn fixed_step_mod_matches(step: crate::time::FixedStep, mask: u64, phase: u64) -
     offset_to_phase < step.steps
 }
 
-fn advance_kind_cursors(
-    kind: &ConditionKind,
-    world: &World,
-    system_index: usize,
-    context: &mut RunContext,
-) {
-    match kind {
+fn advance_kind_cursors(kind: &mut ConditionKind, world: &World) {
+    let (cursor, seen) = match kind {
         ConditionKind::ResourceAdded(p) => {
-            if let Some(tick) = p.added(world) {
-                context.set_resource_added_cursor(system_index, p.type_id, tick);
-            }
+            let seen = p.added(world);
+            (&mut p.cursor, seen)
         }
         ConditionKind::ResourceChanged(p) => {
-            if let Some(tick) = p.changed(world) {
-                context.set_resource_changed_cursor(system_index, p.type_id, tick);
-            }
+            let seen = p.changed(world);
+            (&mut p.cursor, seen)
         }
-        ConditionKind::StateChanged(probe) => {
-            if let Some(tick) = probe.tick(world) {
-                context.set_state_transition_cursor(system_index, (probe.type_id)(), tick);
-            }
-        }
-        ConditionKind::StatePendingOnce(probe) => {
-            if let Some(tick) = probe.tick(world) {
-                context.set_state_pending_cursor(system_index, (probe.type_id)(), tick);
-            }
+        ConditionKind::StateChanged(p) | ConditionKind::StatePendingOnce(p) => {
+            let seen = p.tick(world);
+            (&mut p.cursor, seen)
         }
         ConditionKind::And(children) | ConditionKind::Or(children) => {
-            let [left, right] = children.as_ref();
-            advance_kind_cursors(left, world, system_index, context);
-            advance_kind_cursors(right, world, system_index, context);
-        }
-        _ => {}
-    }
-}
-
-fn advance_kind_set_cursors(
-    kind: &ConditionKind,
-    world: &World,
-    set_index: usize,
-    context: &mut RunContext,
-) {
-    match kind {
-        ConditionKind::ResourceAdded(p) => {
-            if let Some(tick) = p.added(world) {
-                context.set_resource_added_cursor_for_set(set_index, p.type_id, tick);
+            for child in children.iter_mut() {
+                advance_kind_cursors(child, world);
             }
+            return;
         }
-        ConditionKind::ResourceChanged(p) => {
-            if let Some(tick) = p.changed(world) {
-                context.set_resource_changed_cursor_for_set(set_index, p.type_id, tick);
-            }
-        }
-        ConditionKind::StateChanged(probe) => {
-            if let Some(tick) = probe.tick(world) {
-                context.set_state_transition_cursor_for_set(set_index, (probe.type_id)(), tick);
-            }
-        }
-        ConditionKind::StatePendingOnce(probe) => {
-            if let Some(tick) = probe.tick(world) {
-                context.set_state_pending_cursor_for_set(set_index, (probe.type_id)(), tick);
-            }
-        }
-        ConditionKind::And(children) | ConditionKind::Or(children) => {
-            let [left, right] = children.as_ref();
-            advance_kind_set_cursors(left, world, set_index, context);
-            advance_kind_set_cursors(right, world, set_index, context);
-        }
-        _ => {}
+        _ => return,
+    };
+    if let Some(tick) = seen {
+        *cursor = tick;
     }
 }
 
@@ -507,22 +426,10 @@ impl core::fmt::Display for ConditionError {
 #[cfg(feature = "std")]
 impl std::error::Error for ConditionError {}
 
-fn resource_tick_advanced(
-    current: Option<ChangeTick>,
-    cursor: impl FnOnce() -> ChangeTick,
-) -> bool {
-    current.is_some_and(|tick| tick > cursor())
-}
-
-fn state_tick_advanced(current: Option<ChangeTick>, cursor: impl FnOnce() -> ChangeTick) -> bool {
-    current.is_some_and(|tick| tick > cursor())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::schedule::RunContext;
-    use crate::time::ChangeTick;
     use crate::world::WorldBuilder;
     use alloc::string::ToString;
 
@@ -581,7 +488,7 @@ mod tests {
         let world = WorldBuilder::new().build().expect("world");
         let condition = Condition::fixed_step_mod(4, 0).expect("condition");
         let mut context = RunContext::new();
-        assert!(!condition.evaluate(&world, 0, &context));
+        assert!(!condition.evaluate(&world, &context));
 
         for index in 0..8 {
             context.fixed_step = Some(crate::time::FixedStep {
@@ -589,11 +496,7 @@ mod tests {
                 delta: core::time::Duration::from_millis(16),
                 steps: 1,
             });
-            assert_eq!(condition.evaluate(&world, 0, &context), index % 4 == 0);
-            assert_eq!(
-                condition.evaluate_for_set(&world, 0, &context),
-                index % 4 == 0
-            );
+            assert_eq!(condition.evaluate(&world, &context), index % 4 == 0);
         }
     }
 
@@ -602,32 +505,20 @@ mod tests {
         let mut builder = WorldBuilder::new();
         builder.register_resource::<Score>();
         let mut world = builder.build().expect("build");
-        let mut context = RunContext::new();
+        let context = RunContext::new();
+        let mut added = Condition::resource_added::<Score>();
+        let mut changed = Condition::resource_changed::<Score>();
 
-        assert!(!Condition::resource_added::<Score>().evaluate(&world, 0, &context));
+        assert!(!added.evaluate(&world, &context));
         world.insert_resource(Score(1)).expect("insert");
-        assert!(Condition::resource_added::<Score>().evaluate(&world, 0, &context));
-        Condition::resource_added::<Score>().advance_cursors(&world, 0, &mut context);
-        assert!(!Condition::resource_added::<Score>().evaluate(&world, 0, &context));
+        assert!(added.evaluate(&world, &context));
+        added.advance_cursors(&world);
+        assert!(!added.evaluate(&world, &context));
 
         world.insert_resource(Score(2)).expect("replace");
-        assert!(Condition::resource_changed::<Score>().evaluate(&world, 1, &context));
-        Condition::resource_changed::<Score>().advance_cursors(&world, 1, &mut context);
-        assert!(!Condition::resource_changed::<Score>().evaluate(&world, 1, &context));
-    }
-
-    #[test]
-    fn resource_added_evaluate_for_set_advances_set_cursors() {
-        let mut builder = WorldBuilder::new();
-        builder.register_resource::<Score>();
-        let mut world = builder.build().expect("build");
-        let mut context = RunContext::with_set_capacity(1);
-
-        world.insert_resource(Score(1)).expect("insert");
-        let condition = Condition::resource_added::<Score>();
-        assert!(condition.evaluate_for_set(&world, 0, &context));
-        condition.advance_set_cursors(&world, 0, &mut context);
-        assert!(!condition.evaluate_for_set(&world, 0, &context));
+        assert!(changed.evaluate(&world, &context));
+        changed.advance_cursors(&world);
+        assert!(!changed.evaluate(&world, &context));
     }
 
     #[test]
@@ -635,26 +526,17 @@ mod tests {
         let mut builder = WorldBuilder::new();
         builder.register_resource::<Score>();
         let mut world = builder.build().expect("build");
-        let mut context = RunContext::new();
-        world.insert_resource(Score(1)).expect("insert");
-
-        let condition =
+        let context = RunContext::new();
+        let mut both =
             Condition::resource_added::<Score>().and(Condition::resource_changed::<Score>());
-        assert!(condition.evaluate(&world, 0, &context));
-        condition.advance_cursors(&world, 0, &mut context);
+        let mut either = Condition::never().or(Condition::resource_changed::<Score>());
 
-        world.insert_resource(Score(2)).expect("change");
-        let or_condition = Condition::never().or(Condition::resource_changed::<Score>());
-        assert!(or_condition.evaluate(&world, 1, &context));
-        or_condition.advance_set_cursors(&world, 1, &mut context);
-        let tick = world
-            .resource_changed_tick::<Score>()
-            .expect("resource")
-            .expect("tick");
-        assert_eq!(
-            context.resource_changed_cursor_for_set(1, core::any::TypeId::of::<Score>()),
-            tick
-        );
+        world.insert_resource(Score(1)).expect("insert");
+        for condition in [&mut both, &mut either] {
+            assert!(condition.evaluate(&world, &context));
+            condition.advance_cursors(&world);
+            assert!(!condition.evaluate(&world, &context));
+        }
     }
 
     #[test]
@@ -662,21 +544,20 @@ mod tests {
         let mut builder = WorldBuilder::new();
         builder.register_resource::<Score>();
         let mut world = builder.build().expect("world");
-        let mut context = RunContext::with_set_capacity(1);
+        let context = RunContext::new();
 
-        let inert = Condition::always().or(Condition::never());
-        let changed = Condition::resource_changed::<Score>();
-        let gate = inert.clone().or(changed.clone()).and(inert);
-        assert!(gate.evaluate(&world, 0, &context));
-        assert!(gate.evaluate_for_set(&world, 0, &context));
-
-        world.insert_resource(Score(1)).expect("insert after gates");
-        assert!(changed.evaluate(&world, 0, &context));
-        assert!(changed.evaluate_for_set(&world, 0, &context));
-        gate.advance_cursors(&world, 0, &mut context);
-        gate.advance_set_cursors(&world, 0, &mut context);
-        assert!(!changed.evaluate(&world, 0, &context));
-        assert!(!changed.evaluate_for_set(&world, 0, &context));
+        let mut gate = Condition::always().or(Condition::resource_changed::<Score>());
+        assert!(gate.evaluate(&world, &context));
+        world.insert_resource(Score(1)).expect("insert after gate");
+        let skipped = |gate: &Condition, world: &World| {
+            let ConditionKind::Or(children) = &gate.kind else {
+                unreachable!()
+            };
+            evaluate_kind(&children[1], world, &context)
+        };
+        assert!(skipped(&gate, &world));
+        gate.advance_cursors(&world);
+        assert!(!skipped(&gate, &world));
     }
 
     #[test]
@@ -686,7 +567,7 @@ mod tests {
         let mut builder = WorldBuilder::new();
         builder.register_state::<u8>();
         let mut world = builder.build().expect("build");
-        let mut context = RunContext::new();
+        let context = RunContext::new();
 
         world.insert_resource(State::new(1u8)).expect("state");
         world
@@ -702,10 +583,10 @@ mod tests {
             .expect("present")
             .apply_pending(tick);
 
-        let condition = Condition::state_changed::<u8>();
-        assert!(condition.evaluate(&world, 0, &context));
-        condition.advance_cursors(&world, 0, &mut context);
-        assert!(!condition.evaluate(&world, 0, &context));
+        let mut condition = Condition::state_changed::<u8>();
+        assert!(condition.evaluate(&world, &context));
+        condition.advance_cursors(&world);
+        assert!(!condition.evaluate(&world, &context));
     }
 
     #[test]
@@ -722,7 +603,7 @@ mod tests {
             .insert_state(1u8)
             .fixed(FixedConfig::new(Duration::from_millis(1)).expect("fixed"));
         // The exit-hook condition is internal; exercise its set-level execution
-        // through the real runner rather than seeding cursor maps by hand.
+        // through the real runner rather than advancing cursors by hand.
         for label in ["first", "second"] {
             let set = SystemSet::new(label);
             builder.register_set(set.clone()).expect("set");
@@ -785,114 +666,62 @@ mod tests {
     }
 
     #[test]
-    fn resource_tick_advanced_helper() {
-        let tick = ChangeTick::from_raw(5);
-        assert!(!resource_tick_advanced(
-            Some(ChangeTick::from_raw(4)),
-            || tick
-        ));
-        assert!(resource_tick_advanced(
-            Some(ChangeTick::from_raw(6)),
-            || tick
-        ));
-        assert!(!resource_tick_advanced(None, || unreachable!()));
-        assert!(!state_tick_advanced(Some(ChangeTick::from_raw(4)), || tick));
-        assert!(state_tick_advanced(Some(ChangeTick::from_raw(6)), || tick));
-        assert!(!state_tick_advanced(None, || unreachable!()));
+    fn stateless_conditions_and_combinators_read_the_world() {
+        let mut builder = WorldBuilder::new();
+        builder.register_resource::<Score>();
+        builder.insert_state(2u8);
+        let mut world = builder.build().expect("build");
+        let context = RunContext::new();
+        let passes = |condition: Condition, world: &World| condition.evaluate(world, &context);
+
+        assert!(!passes(Condition::resource_exists::<Score>(), &world));
+        assert!(!passes(Condition::never(), &world));
+        assert!(passes(Condition::always(), &world));
+        assert!(passes(Condition::in_state(2u8), &world));
+        assert!(!passes(Condition::in_state(1u8), &world));
+
+        world.insert_resource(Score(1)).expect("insert");
+        let exists = Condition::resource_exists::<Score>;
+        assert!(passes(exists(), &world));
+        assert!(passes(Condition::always().and(exists()), &world));
+        assert!(!passes(Condition::never().and(exists()), &world));
+        assert!(passes(Condition::never().or(exists()), &world));
     }
 
     #[test]
-    fn evaluate_for_set_covers_exists_changed_state_and_combinators() {
-        use crate::state::State;
-
+    fn advancing_absent_temporal_values_leaves_cursors_at_zero() {
         let mut builder = WorldBuilder::new();
         builder.register_resource::<Score>();
         builder.register_state::<u8>();
         let mut world = builder.build().expect("build");
-        let mut context = RunContext::with_set_capacity(2);
-
-        assert!(!Condition::resource_exists::<Score>().evaluate_for_set(&world, 0, &context));
-        assert!(!Condition::never().evaluate_for_set(&world, 0, &context));
-        assert!(Condition::always().evaluate_for_set(&world, 0, &context));
+        let context = RunContext::new();
+        let mut conditions = [
+            Condition::resource_added::<Score>(),
+            Condition::resource_changed::<Score>(),
+            Condition::state_pending_once::<u8>(),
+            Condition::state_changed::<u8>(),
+        ];
+        for condition in &mut conditions {
+            condition.advance_cursors(&world);
+            assert!(!condition.evaluate(&world, &context));
+        }
 
         world.insert_resource(Score(1)).expect("insert");
-        assert!(Condition::resource_exists::<Score>().evaluate_for_set(&world, 0, &context));
+        let mut state = State::new(1u8);
+        state.request(2).expect("request");
+        world.insert_resource(state).expect("state");
+        let [added, changed, pending, transitioned] = &conditions;
+        assert!(added.evaluate(&world, &context));
+        assert!(changed.evaluate(&world, &context));
+        assert!(pending.evaluate(&world, &context));
+        assert!(!transitioned.evaluate(&world, &context));
 
-        world.insert_resource(Score(2)).expect("change");
-        let changed = Condition::resource_changed::<Score>();
-        assert!(changed.evaluate_for_set(&world, 0, &context));
-        changed.advance_set_cursors(&world, 0, &mut context);
-        assert!(!changed.evaluate_for_set(&world, 0, &context));
-
-        world.insert_resource(State::new(1u8)).expect("state");
-        world
-            .resource_mut::<State<u8>>()
-            .expect("mut")
-            .expect("present")
-            .request(2)
-            .expect("request");
         let tick = world.issue_change_tick_for_state().expect("tick");
         world
             .resource_mut::<State<u8>>()
             .expect("mut")
             .expect("present")
             .apply_pending(tick);
-        let state_changed = Condition::state_changed::<u8>();
-        assert!(state_changed.evaluate_for_set(&world, 1, &context));
-        state_changed.advance_set_cursors(&world, 1, &mut context);
-        assert!(!state_changed.evaluate_for_set(&world, 1, &context));
-
-        let and = Condition::always().and(Condition::resource_exists::<Score>());
-        assert!(and.evaluate_for_set(&world, 0, &context));
-        let or = Condition::never().or(Condition::resource_exists::<Score>());
-        assert!(or.evaluate_for_set(&world, 0, &context));
-
-        let predicate = Condition::in_state(2u8);
-        assert!(predicate.evaluate_for_set(&world, 0, &context));
-
-        let and = Condition::resource_added::<Score>().and(Condition::resource_changed::<Score>());
-        and.advance_cursors(&world, 0, &mut RunContext::new());
-        and.advance_set_cursors(&world, 0, &mut context);
-    }
-
-    #[test]
-    fn advancing_absent_temporal_values_leaves_cursors_at_zero() {
-        use crate::state::State;
-        use core::any::TypeId;
-
-        let mut builder = WorldBuilder::new();
-        builder.register_resource::<Score>();
-        builder.register_state::<u8>();
-        let world = builder.build().expect("build");
-        let mut context = RunContext::with_set_capacity(1);
-
-        let score = TypeId::of::<Score>();
-        let state = TypeId::of::<State<u8>>();
-        for condition in [
-            Condition::resource_added::<Score>(),
-            Condition::resource_changed::<Score>(),
-            Condition::state_changed::<u8>(),
-            Condition::state_pending_once::<u8>(),
-        ] {
-            condition.advance_cursors(&world, 0, &mut context);
-            condition.advance_set_cursors(&world, 0, &mut context);
-        }
-
-        assert_eq!(context.resource_added_cursor(0, score), ChangeTick::ZERO);
-        assert_eq!(context.resource_changed_cursor(0, score), ChangeTick::ZERO);
-        assert_eq!(context.state_transition_cursor(0, state), ChangeTick::ZERO);
-        assert_eq!(context.state_pending_cursor(0, state), ChangeTick::ZERO);
-        assert_eq!(
-            context.resource_added_cursor_for_set(0, score),
-            ChangeTick::ZERO
-        );
-        assert_eq!(
-            context.resource_changed_cursor_for_set(0, score),
-            ChangeTick::ZERO
-        );
-        assert_eq!(
-            context.state_transition_cursor_for_set(0, state),
-            ChangeTick::ZERO
-        );
+        assert!(transitioned.evaluate(&world, &context));
     }
 }

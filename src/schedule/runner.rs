@@ -5,7 +5,8 @@ use alloc::string::{String, ToString};
 
 use crate::diagnostics::{DiagnosticEvent, Observer};
 use crate::operation::StageOperation;
-use crate::schedule::compiled::CompiledSchedule;
+use crate::schedule::compiled::{CompiledSchedule, CompiledSystem};
+use crate::schedule::condition::Condition;
 use crate::schedule::stage;
 use crate::schedule::system::FlushMode;
 use crate::schedule::RunContext;
@@ -88,43 +89,39 @@ fn run_stage_inner(
 
     let set_range = schedule.stages[stage_index].set_range.clone();
     context.clear_set_cache(set_range.clone());
-    emit(observer, DiagnosticEvent::StageStart { name: stage_label });
+    emit(observer, || DiagnosticEvent::StageStart {
+        name: stage_label,
+    });
 
     let system_order = &schedule.stages[stage_index].system_order;
     for &system_index in system_order {
-        if !schedule.system_enabled[system_index] {
-            continue;
-        }
-        if !evaluate_system_conditions(schedule, system_index, world, context) {
+        let system = &mut schedule.systems[system_index];
+        if !system.enabled
+            || !evaluate_system_conditions(system, &schedule.set_conditions, world, context)
+        {
             continue;
         }
 
-        emit(
-            observer,
-            DiagnosticEvent::SystemStart {
-                name: &schedule.systems[system_index].name,
-            },
-        );
+        emit(observer, || DiagnosticEvent::SystemStart {
+            name: &system.name,
+        });
 
         world
-            .begin_system_run(
-                operation,
-                alloc::rc::Rc::clone(&schedule.systems[system_index].event_access),
-            )
+            .begin_system_run(operation, alloc::rc::Rc::clone(&system.event_access))
             .map_err(|error| RunOutcome {
                 fault_stage: Some(stage_label.to_string()),
-                fault_system: Some(schedule.systems[system_index].name.clone()),
+                fault_system: Some(system.name.clone()),
                 fault_detail: Some(alloc::format!("{error:?}")),
                 fault_cause: None,
             })?;
 
-        let result = (schedule.systems[system_index].body)(world, dt);
+        let result = (system.body)(world, dt);
         world.end_run();
 
         if world.is_mutation_poisoned() {
             return Err(RunOutcome {
                 fault_stage: Some(stage_label.to_string()),
-                fault_system: Some(schedule.systems[system_index].name.clone()),
+                fault_system: Some(system.name.clone()),
                 fault_detail: Some(String::from("world mutation is poisoned")),
                 fault_cause: None,
             });
@@ -133,32 +130,22 @@ fn run_stage_inner(
         if let Err(failure) = result {
             return Err(RunOutcome {
                 fault_stage: Some(stage_label.to_string()),
-                fault_system: Some(schedule.systems[system_index].name.clone()),
+                fault_system: Some(system.name.clone()),
                 fault_detail: Some(failure.detail),
                 fault_cause: failure.cause,
             });
         }
 
-        for condition in schedule.systems[system_index].conditions.iter() {
-            condition.advance_cursors(world, system_index, context);
+        for condition in system.conditions.iter_mut() {
+            condition.advance_cursors(world);
         }
 
-        emit(
-            observer,
-            DiagnosticEvent::SystemFinish {
-                name: &schedule.systems[system_index].name,
-            },
-        );
+        emit(observer, || DiagnosticEvent::SystemFinish {
+            name: &system.name,
+        });
 
-        if schedule.systems[system_index].flush_mode == FlushMode::AfterSystem
-            && operation == StageOperation::Update
-        {
-            flush_or_fault(
-                world,
-                stage_label,
-                schedule.systems[system_index].name.as_str(),
-                observer,
-            )?;
+        if system.flush_mode == FlushMode::AfterSystem && operation == StageOperation::Update {
+            flush_or_fault(world, stage_label, system.name.as_str(), observer)?;
         }
     }
 
@@ -168,18 +155,19 @@ fn run_stage_inner(
         flush_or_fault(world, stage_label, "<stage>", observer)?;
     }
 
-    // Advance set cursors only for sets that were evaluated this stage pass.
+    // Consume evaluated set gates, even false ones, only after the stage succeeds.
+    // Sets skipped by all enabled systems retain their temporal cursors.
     let cursor_range = set_range.start.max(schedule.cursor_range.start)
         ..set_range.end.min(schedule.cursor_range.end);
     for (set_index, condition) in schedule
         .set_conditions
-        .iter()
+        .iter_mut()
         .enumerate()
         .skip(cursor_range.start)
         .take(cursor_range.len())
     {
         if context.set_gate_cached(set_index).is_some() {
-            condition.advance_set_cursors(world, set_index, context);
+            condition.advance_cursors(world);
         }
     }
 
@@ -187,7 +175,9 @@ fn run_stage_inner(
         schedule.startup_complete = true;
     }
 
-    emit(observer, DiagnosticEvent::StageFinish { name: stage_label });
+    emit(observer, || DiagnosticEvent::StageFinish {
+        name: stage_label,
+    });
     Ok(())
 }
 
@@ -213,24 +203,23 @@ fn flush_or_fault(
             fault_cause: None,
         });
     }
-    emit(observer, DiagnosticEvent::FlushComplete);
+    emit(observer, || DiagnosticEvent::FlushComplete);
     Ok(())
 }
 
 fn evaluate_system_conditions(
-    schedule: &CompiledSchedule,
-    system_index: usize,
+    system: &CompiledSystem,
+    set_conditions: &[Condition],
     world: &World,
     context: &mut RunContext,
 ) -> bool {
-    if let Some(set_index) = schedule.systems[system_index].in_set_index {
+    if let Some(set_index) = system.in_set_index {
         let allowed = match context.set_gate_cached(set_index) {
             Some(value) => value,
             None => {
-                let value = schedule
-                    .set_conditions
+                let value = set_conditions
                     .get(set_index)
-                    .map(|condition| condition.evaluate_for_set(world, set_index, context))
+                    .map(|condition| condition.evaluate(world, context))
                     .unwrap_or(true);
                 context.set_gate(set_index, value);
                 value
@@ -241,21 +230,16 @@ fn evaluate_system_conditions(
         }
     }
 
-    let conditions = &schedule.systems[system_index].conditions;
-    if conditions.is_empty() {
-        return true;
-    }
-    for condition in conditions.iter() {
-        if !condition.evaluate(world, system_index, context) {
-            return false;
-        }
-    }
-    true
+    system
+        .conditions
+        .iter()
+        .all(|condition| condition.evaluate(world, context))
 }
 
-fn emit(observer: &mut Option<Box<dyn Observer>>, event: DiagnosticEvent<'_>) {
+// Keep event construction lazy when no observer is installed.
+fn emit<'a>(observer: &mut Option<Box<dyn Observer>>, event: impl FnOnce() -> DiagnosticEvent<'a>) {
     if let Some(observer) = observer.as_mut() {
-        observer.observe(event);
+        observer.observe(event());
     }
 }
 
@@ -309,7 +293,6 @@ mod tests {
             fixed_config: None,
             fixed_accumulator: FixedAccumulator::new(),
             startup_complete: false,
-            system_enabled: vec![true],
             set_conditions: Vec::new(),
             cursor_range: 0..0,
         }

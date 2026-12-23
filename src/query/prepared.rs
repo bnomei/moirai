@@ -1,9 +1,9 @@
 //! Reusable prepared queries with optional membership or result materialization.
 //!
-//! **Semantic map**
-//! - [`QueryPolicy`]: plan-only, membership, delta membership, or full result materialization.
-//! - [`QueryWindow`]: per-execution added/changed window (`All`, `Since`, [`QueryCursor`]).
-//! - [`PreparedQuery1`] / [`PreparedQuery2`]: owner-scoped plans with refresh and mutation entry points.
+//! Owner-scoped handles refresh materialized entity ids before each execution and apply the
+//! chosen [`QueryWindow`] without caching component values. Exact-id queries support only
+//! [`QueryPolicy::Prepared`], preserving caller order; other row order depends on the driver or
+//! materialized membership, and delta removals may reorder it.
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
 use crate::entity::EntityId;
-use crate::query::{Query1, Query2, QueryCursor, QueryEffects, QueryError, QuerySpec};
+use crate::query::{Query1, Query2, QueryCursor, QueryEffects, QueryError, QuerySpec, Reading};
 use crate::time::ChangeTick;
 use crate::world::query::cache::QueryTopologySnapshot;
 use crate::world::query::collect::{collect_query1_entities, collect_query1_structural_members};
@@ -19,7 +19,7 @@ use crate::world::query::filter::{validate_exact_availability, validate_exact_id
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::{World, WorldOwner};
 
-/// How a prepared query caches structural membership or full results between executions.
+/// How a prepared query reuses its plan or materializes matching entity ids between executions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum QueryPolicy {
@@ -28,13 +28,19 @@ pub enum QueryPolicy {
     Prepared,
     /// Keep structural membership and apply added/changed windows during traversal.
     Membership,
-    /// Maintain membership incrementally from the world's query delta log.
+    /// Maintain structural membership from the world's query delta log; apply windows per execution.
+    /// Removals use swap removal, so membership order is not stable.
     DeltaMembership,
-    /// Materialize the full result set once; added/changed windows are rejected.
+    /// Keep matching entity ids, rebuilding when structural dependencies change.
+    /// Specs with added/changed filters are rejected; component values are never cached.
     Result,
 }
 
 /// Added/changed window for one prepared-query execution.
+///
+/// Only added/changed filters use this window. Read cursors advance to the captured upper tick
+/// on exhaustion; mutation cursors advance to the pre-traversal tick only after success, leaving
+/// changes made by callbacks observable in the next window. Errors do not roll back mutations.
 pub enum QueryWindow<'a> {
     /// Traverse from the start of change history.
     All,
@@ -144,9 +150,7 @@ impl Materialization {
                 ),
             });
         }
-        if matches!(policy, QueryPolicy::Result)
-            && (!plan.added_indices.is_empty() || !plan.changed_indices.is_empty())
-        {
+        if matches!(policy, QueryPolicy::Result) && plan.windowed() {
             return Err(QueryError::MovingChangeWindow);
         }
 
@@ -214,29 +218,22 @@ impl Materialization {
         }
     }
 
-    fn ids_and_temporal_filter(&self, plan: &ResolvedPlan) -> Option<(&[EntityId], bool)> {
-        let apply_temporal = !plan.added_indices.is_empty() || !plan.changed_indices.is_empty();
+    fn ids(&self) -> Option<&[EntityId]> {
         match self {
             Self::Prepared => None,
-            Self::Membership(set) => Some((&set.ids, apply_temporal)),
-            Self::DeltaMembership(set) => Some((&set.ids, apply_temporal)),
-            Self::Result(set) => Some((&set.ids, false)),
+            Self::Membership(set) | Self::Result(set) => Some(&set.ids),
+            Self::DeltaMembership(set) => Some(&set.ids),
         }
     }
 
-    fn validated_read_ids<'a>(&'a self, plan: &'a ResolvedPlan) -> Option<(&'a [EntityId], bool)> {
+    fn validated_read_ids<'a>(&'a self, plan: &'a ResolvedPlan) -> Option<&'a [EntityId]> {
         if let TraversalSource::Exact { ids } = &plan.traversal {
             // Strict preflight checked every structural predicate, in caller order.
             // The iterator borrows the world until it releases this slice.
             return (plan.exact_id_policy == Some(crate::query::ExactIdPolicy::ErrorOnUnavailable))
-                .then(|| {
-                    (
-                        ids.ordered().as_ref(),
-                        !plan.added_indices.is_empty() || !plan.changed_indices.is_empty(),
-                    )
-                });
+                .then(|| ids.ordered().as_ref());
         }
-        self.ids_and_temporal_filter(plan)
+        self.ids()
     }
 }
 
@@ -299,6 +296,11 @@ fn remove_delta_index(set: &mut DeltaSet, index: usize) {
 }
 
 impl World {
+    /// Bind a reusable query for `T` to this world.
+    ///
+    /// Exact IDs require [`QueryPolicy::Prepared`] and preserve caller order.
+    /// [`QueryPolicy::Result`] rejects `added` and `changed` filters because their
+    /// matches depend on the [`QueryWindow`] supplied at execution.
     pub fn prepare_query1<T: 'static>(
         &mut self,
         spec: QuerySpec,
@@ -316,6 +318,10 @@ impl World {
         })
     }
 
+    /// Bind a reusable query for entities with both `A` and `B` to this world.
+    ///
+    /// The same policy restrictions apply as for [`Self::prepare_query1`]. Without
+    /// exact IDs, traversal order can change as component populations change.
     pub fn prepare_query2<A: 'static, B: 'static>(
         &mut self,
         spec: QuerySpec,
@@ -368,15 +374,15 @@ impl<T: 'static> PreparedQuery1<T> {
                 .table_archetypes(index)
                 .expect("table archetypes prepared")
         });
-        Query1::new_prepared(
+        Query1::new(Reading {
             world,
-            self.plan.clone(),
+            plan: &self.plan,
             since,
             captured_now,
             cursor,
             materialized,
             table_archetypes,
-        )
+        })
     }
 
     /// Mutable traversal with callback-scoped borrows over the chosen window.
@@ -421,7 +427,7 @@ impl<T: 'static> PreparedQuery1<T> {
         self.materialization.refresh(world, &self.plan);
         world.for_each_mut_resolved(
             &self.plan,
-            self.materialization.ids_and_temporal_filter(&self.plan),
+            self.materialization.ids(),
             &mut self.mutation_scratch,
             since,
             captured_now,
@@ -471,14 +477,16 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
                 .table_archetypes(index)
                 .expect("table archetypes prepared")
         });
-        Query2::new_prepared(
-            world,
-            self.plan.clone(),
-            since,
-            captured_now,
-            cursor,
-            materialized,
-            table_archetypes,
+        Query2::new(
+            Reading {
+                world,
+                plan: &self.plan,
+                since,
+                captured_now,
+                cursor,
+                materialized,
+                table_archetypes,
+            },
             self.second_index,
             self.second_is_table,
         )
@@ -540,7 +548,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
             &self.plan,
             self.second_index,
             self.second_is_table,
-            self.materialization.ids_and_temporal_filter(&self.plan),
+            self.materialization.ids(),
             &mut self.mutation_scratch,
             since,
             captured_now,
@@ -568,7 +576,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
             &self.plan,
             self.second_index,
             self.second_is_table,
-            self.materialization.ids_and_temporal_filter(&self.plan),
+            self.materialization.ids(),
             &mut self.mutation_scratch,
             since,
             captured_now,

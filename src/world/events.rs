@@ -1,7 +1,7 @@
 //! World event send, read, and component lifecycle emission.
 //!
-//! Manual and frame events honor schedule-declared emit/consume access. Component
-//! added/removed channels are registered automatically during world construction.
+//! Manual and frame events honor schedule-declared emit/consume access. Structural
+//! changes update query membership even when the component has no lifecycle channels.
 
 use core::any::{type_name, TypeId};
 
@@ -62,6 +62,7 @@ impl World {
     }
 
     /// Reader for component-added lifecycle events of `T`.
+    /// Returns [`WorldError::ComponentLifecycleEventsDisabled`] when `T` opted out.
     pub fn on_add_reader<T: 'static>(
         &mut self,
         start: EventReaderStart,
@@ -71,7 +72,7 @@ impl World {
             .events
             .lifecycle
             .added_event_id(&self.owner, component_index)
-            .ok_or_else(|| WorldError::UnregisteredComponent {
+            .ok_or_else(|| WorldError::ComponentLifecycleEventsDisabled {
                 name: alloc::string::String::from(type_name::<T>()),
             })?;
         self.ensure_event_consume_allowed(&event_id)?;
@@ -81,6 +82,7 @@ impl World {
     }
 
     /// Reader for component-removed lifecycle events of `T`.
+    /// Returns [`WorldError::ComponentLifecycleEventsDisabled`] when `T` opted out.
     pub fn on_remove_reader<T: 'static>(
         &mut self,
         start: EventReaderStart,
@@ -90,7 +92,7 @@ impl World {
             .events
             .lifecycle
             .removed_event_id(&self.owner, component_index)
-            .ok_or_else(|| WorldError::UnregisteredComponent {
+            .ok_or_else(|| WorldError::ComponentLifecycleEventsDisabled {
                 name: alloc::string::String::from(type_name::<T>()),
             })?;
         self.ensure_event_consume_allowed(&event_id)?;
@@ -403,18 +405,12 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_readers_reject_missing_lifecycle_channels() {
-        let mut builder = WorldBuilder::new();
-        builder
-            .register_component::<Health>(ComponentOptions::sparse())
-            .expect("register");
-        let mut world = builder.build().expect("world");
-        world.events.lifecycle.clear_added_event_for_test(0);
+    fn lifecycle_readers_reject_unregistered_components() {
+        let mut world = WorldBuilder::new().build().expect("world");
         assert!(matches!(
             world.on_add_reader::<Health>(EventReaderStart::OldestRetained),
             Err(WorldError::UnregisteredComponent { .. })
         ));
-        world.events.lifecycle.clear_removed_event_for_test(0);
         assert!(matches!(
             world.on_remove_reader::<Health>(EventReaderStart::OldestRetained),
             Err(WorldError::UnregisteredComponent { .. })

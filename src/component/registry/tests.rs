@@ -56,7 +56,7 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
             .unwrap();
     }
     let mut registry = registry.seal();
-    assert!(registry.type_slots.is_empty());
+    assert!(registry.directory.is_empty());
     registry
         .register_inner(
             &owner,
@@ -68,7 +68,7 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
         )
         .unwrap();
     let mut registry = registry.seal();
-    assert_eq!(registry.type_slots.len(), 4);
+    assert_eq!(registry.directory.0.len(), 4);
     assert_eq!(registry.index_of_type(group[0]), Some(0));
     assert_eq!(
         registry.index_of_type(group[1]),
@@ -78,7 +78,7 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
     let marker = registry
         .register_typed::<Marker>(&owner, None, ComponentOptions::tag())
         .unwrap();
-    assert!(registry.type_slots.is_empty());
+    assert!(registry.directory.is_empty());
     assert_eq!(marker.index(), MIN_INDEXED_ENTRIES);
     assert_eq!(registry.seal().id_of::<Marker>(&owner), Some(marker));
 }

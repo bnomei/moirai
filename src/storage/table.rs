@@ -9,14 +9,18 @@ use crate::time::ChangeTick;
 
 /// Column operations used while relocating entities between archetype tables.
 pub(crate) trait ErasedTableColumn: Any {
-    #[allow(dead_code)]
     fn type_id(&self) -> TypeId;
+    /// Swap-removes a valid row and its ticks before dropping the detached value.
+    /// `output`, when supplied, must be an empty `Option<T>` of this column's component type;
+    /// it receives the value instead of dropping it.
     fn remove_row(&mut self, row: usize, output: Option<&mut dyn Any>);
+    /// Transfers a valid row and both ticks to a column of the same component type, without
+    /// dropping the value or marking it newly added or changed.
     fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn get_value(&self, row: usize) -> Option<&dyn Any>;
-    fn get_value_mut(&mut self, row: usize, tick: ChangeTick) -> Option<&mut dyn Any>;
+    fn mark_changed(&mut self, row: usize, tick: ChangeTick);
     fn added_tick(&self, row: usize) -> Option<ChangeTick>;
     fn changed_tick(&self, row: usize) -> Option<ChangeTick>;
 }
@@ -26,6 +30,42 @@ pub(crate) struct TypedTableColumn<T: 'static> {
     data: alloc::vec::Vec<T>,
     added: alloc::vec::Vec<u64>,
     changed: alloc::vec::Vec<u64>,
+}
+
+/// Row-aligned value and changed-tick slices shared by table and sparse query visitors.
+/// Construct with equal-length slices. Access does not stamp changes unless `stamp` is used;
+/// callers of `rows`, `row`, and `get` own the query's change-detection policy.
+pub(crate) struct Cells<'a, T> {
+    data: &'a mut [T],
+    changed: &'a mut [u64],
+}
+
+impl<'a, T> Cells<'a, T> {
+    pub(crate) fn new(data: &'a mut [T], changed: &'a mut [u64]) -> Self {
+        Self { data, changed }
+    }
+
+    /// Every value in row order, with its changed tick.
+    pub(crate) fn rows(self) -> impl Iterator<Item = (&'a mut T, &'a mut u64)> {
+        self.data.iter_mut().zip(self.changed)
+    }
+
+    /// The value at `row`, with its changed tick.
+    pub(crate) fn row(&mut self, row: usize) -> Option<(&mut T, &mut u64)> {
+        Some((self.data.get_mut(row)?, self.changed.get_mut(row)?))
+    }
+
+    /// The value at `row`, leaving its changed tick alone.
+    pub(crate) fn get(&mut self, row: usize) -> Option<&mut T> {
+        self.data.get_mut(row)
+    }
+
+    /// The value at `row`, marked changed at `tick`.
+    pub(crate) fn stamp(&mut self, row: usize, tick: ChangeTick) -> Option<&mut T> {
+        let value = self.data.get_mut(row)?;
+        self.changed[row] = tick.raw();
+        Some(value)
+    }
 }
 
 impl<T: 'static> TypedTableColumn<T> {
@@ -57,6 +97,10 @@ impl<T: 'static> TypedTableColumn<T> {
 
     pub(crate) fn value_and_changed_mut(&mut self, row: usize) -> Option<(&mut T, &mut u64)> {
         Some((self.data.get_mut(row)?, &mut self.changed[row]))
+    }
+
+    pub(crate) fn cells(&mut self) -> Cells<'_, T> {
+        Cells::new(&mut self.data, &mut self.changed)
     }
 
     fn stamp_row(&mut self, row: usize, tick: ChangeTick, is_new: bool) {
@@ -106,10 +150,8 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
         self.data.get(row).map(|value| value as &dyn Any)
     }
 
-    fn get_value_mut(&mut self, row: usize, tick: ChangeTick) -> Option<&mut dyn Any> {
-        let value = self.data.get_mut(row)?;
+    fn mark_changed(&mut self, row: usize, tick: ChangeTick) {
         self.changed[row] = tick.raw();
-        Some(value as &mut dyn Any)
     }
 
     fn added_tick(&self, row: usize) -> Option<ChangeTick> {

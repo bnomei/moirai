@@ -53,11 +53,7 @@ impl QueryTopologySnapshot {
     pub(crate) fn capture(world: &World, plan: &ResolvedPlan) -> Self {
         let entity_revision =
             matches!(plan.traversal, TraversalSource::All).then_some(world.query_entity_revision);
-        let mut components = Vec::new();
-        components.extend_from_slice(&plan.required_indices);
-        components.extend_from_slice(&plan.without_indices);
-        components.extend_from_slice(&plan.with_tag_indices);
-        components.extend_from_slice(&plan.without_tag_indices);
+        let mut components: Vec<_> = plan.terms.iter().map(|term| term.index as usize).collect();
         match plan.traversal {
             TraversalSource::Sparse { component_index }
             | TraversalSource::Table { component_index } => components.push(component_index),
@@ -297,7 +293,7 @@ impl World {
             });
         }
         if let Some(cache) = params.result_cache {
-            if !plan.added_indices.is_empty() || !plan.changed_indices.is_empty() {
+            if plan.windowed() {
                 return Err(QueryError::MovingChangeWindow);
             }
             if matches!(plan.traversal, super::plan::TraversalSource::Exact { .. }) {

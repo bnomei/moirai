@@ -37,11 +37,25 @@ pub enum FlushError {
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorldError {
-    EntityOwnerMismatch { entity: EntityId },
-    StaleEntity { entity: EntityId },
-    EntityNotLive { entity: EntityId },
-    UnregisteredComponent { name: String },
-    WrongStorageKind { name: String },
+    EntityOwnerMismatch {
+        entity: EntityId,
+    },
+    StaleEntity {
+        entity: EntityId,
+    },
+    EntityNotLive {
+        entity: EntityId,
+    },
+    UnregisteredComponent {
+        name: String,
+    },
+    /// The component is registered without addition and removal channels.
+    ComponentLifecycleEventsDisabled {
+        name: String,
+    },
+    WrongStorageKind {
+        name: String,
+    },
     Registration(RegistrationError),
     Allocator(WorldAllocatorError),
     ChangeTickExhausted,
@@ -50,10 +64,18 @@ pub enum WorldError {
     FlushDuringRun,
     DiscardDuringRun,
     Flush(FlushError),
-    UnregisteredResource { name: String },
-    ResourceInUse { name: String },
-    ResourceScoped { name: String },
-    UnregisteredEvent { name: String },
+    UnregisteredResource {
+        name: String,
+    },
+    ResourceInUse {
+        name: String,
+    },
+    ResourceScoped {
+        name: String,
+    },
+    UnregisteredEvent {
+        name: String,
+    },
     EventChannelClosed,
     NestedRun,
 }
@@ -154,6 +176,9 @@ impl core::fmt::Display for WorldError {
             }
             Self::UnregisteredComponent { name } => {
                 write!(f, "unregistered component {name}")
+            }
+            Self::ComponentLifecycleEventsDisabled { name } => {
+                write!(f, "component lifecycle events disabled for {name}")
             }
             Self::WrongStorageKind { name } => {
                 write!(f, "wrong storage kind for {name}")

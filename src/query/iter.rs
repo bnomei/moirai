@@ -1,690 +1,497 @@
 //! Typed query iterators backing [`Query1`] and [`Query2`].
 //!
-//! Iterators walk sparse dense slots, archetype tables, exact id lists, or materialized caches.
-//! Change-detection cursors commit on exhaustion, not on partial prefix iteration.
-//! A caller can widen a covariant iterator between polls. Cached columns that replace
-//! per-row downcasts must still match the exact type at the next poll.
+//! One walker drives both. It takes candidates from sparse dense slots, archetype tables, exact
+//! id lists, or materialized ids, and reads each component from a column it resolved beforehand.
+//! Filtering preserves source order: exact ids retain caller order, materialized ids retain
+//! their stored order, and uncached rows follow the selected storage driver.
+//! Change-detection cursors commit the captured upper tick on exhaustion, not on partial iteration.
+//!
+//! Covariant widening must not reuse columns that a fresh typed lookup would reject. Such walks
+//! stop yielding when their component type key changes. A single-component sparse-driver walk
+//! instead holds the store's typed value slice, which remains valid under widening.
 
-use alloc::rc::Rc;
+use core::any::TypeId;
+use core::hash::{Hash, Hasher};
 
 use crate::entity::EntityId;
-use crate::world::query::cached_source::QueryCachedSource;
+use crate::hash::FnvHasher;
+use crate::query::{QueryCursor, QueryError};
+use crate::storage::TypedSparseStorage;
+use crate::time::ChangeTick;
+use crate::world::query::filter::{polled_row_matches, Settled, Window};
+use crate::world::query::plan::{ResolvedPlan, TraversalSource};
+use crate::world::World;
 
 /// Lazy read iterator over one component type and its resolved query plan.
 pub struct Query1<'w, 'c, T: 'static> {
-    pub(crate) world: &'w crate::world::World,
-    pub(crate) plan: Rc<crate::world::query::plan::ResolvedPlan>,
-    pub(crate) params_fingerprint: u64,
-    pub(crate) captured_now: crate::time::ChangeTick,
-    pub(crate) since: crate::time::ChangeTick,
-    pub(crate) cursor_committed: bool,
-    pub(crate) cursor: Option<&'c mut crate::query::QueryCursor>,
-    pub(crate) additional_covered_required: Option<usize>,
-    pub(crate) state: Query1State<'w, T>,
-}
-
-/// Active traversal source for a [`Query1`] iterator.
-pub(crate) enum Query1State<'w, T: 'static> {
-    /// Dense iteration over one sparse component population.
-    Sparse {
-        store: &'w crate::storage::TypedSparseStorage<T>,
-        index: usize,
-    },
-    /// Row scan across archetypes that contain the driver table component.
-    Table {
-        archetypes: &'w [usize],
-        rows: core::iter::Zip<core::slice::Iter<'w, u32>, core::slice::Iter<'w, T>>,
-        row_type: core::any::TypeId,
-    },
-    /// Caller-ordered exact entity id list.
-    Exact { ids: Rc<[EntityId]>, index: usize },
-    /// Membership or result cache lookup with optional temporal re-filtering.
-    Cached {
-        source: QueryCachedSource,
-        index: usize,
-    },
-    /// Prepared-query materialized ids, optionally re-filtered for added/changed windows.
-    Borrowed {
-        ids: &'w [EntityId],
-        index: usize,
-        apply_temporal: bool,
-        sparse: Option<&'w crate::storage::TypedSparseStorage<T>>,
-        bound_type: core::any::TypeId,
-    },
-    /// Iterator exhausted; cursor may commit on drop.
-    Done,
+    walk: Walk<'w, 'c, Column<'w, T>>,
 }
 
 /// Lazy read iterator over two component types and their resolved query plan.
 pub struct Query2<'w, 'c, A: 'static, B: 'static> {
-    pub(crate) world: &'w crate::world::World,
-    pub(crate) plan: Rc<crate::world::query::plan::ResolvedPlan>,
-    pub(crate) params_fingerprint: u64,
-    pub(crate) captured_now: crate::time::ChangeTick,
-    pub(crate) since: crate::time::ChangeTick,
-    pub(crate) cursor_committed: bool,
-    pub(crate) cursor: Option<&'c mut crate::query::QueryCursor>,
-    pub(crate) state: Query2State<'w, A, B>,
-    pub(crate) second_index: usize,
-    pub(crate) second_is_table: bool,
+    walk: Walk<'w, 'c, (Column<'w, A>, Column<'w, B>)>,
 }
 
-/// Active traversal source for a [`Query2`] iterator.
-pub(crate) enum Query2State<'w, A: 'static, B: 'static> {
-    /// Dense iteration over the smaller sparse driver population.
-    Sparse { slots: &'w [u32], index: usize },
-    /// Row scan across archetypes that contain the driver table component.
-    Table {
-        archetypes: &'w [usize],
-        rows: core::iter::Enumerate<core::slice::Iter<'w, u32>>,
-        first: RunColumn<'w, A>,
-        second: RunColumn<'w, B>,
-        row_type: core::any::TypeId,
-    },
-    /// Caller-ordered exact entity id list.
-    Exact { ids: Rc<[EntityId]>, index: usize },
-    /// Membership or result cache lookup.
-    Cached {
-        source: QueryCachedSource,
-        index: usize,
-    },
-    /// Prepared-query materialized ids, optionally re-filtered for added/changed windows.
-    Borrowed {
-        ids: &'w [EntityId],
-        index: usize,
-        apply_temporal: bool,
-    },
-    /// Iterator exhausted; cursor may commit on drop.
-    Done,
+/// Candidates of the current run, in the order they are yielded.
+#[derive(Clone, Copy)]
+enum Rows<'w> {
+    /// Rows of one table or sparse store, whose entities are live.
+    Slots(&'w [u32]),
+    /// Materialized ids, known to be live.
+    Live(&'w [EntityId]),
+    /// Ids from the caller.
+    Exact(&'w [EntityId]),
 }
 
-/// Columns borrowed only for the current immutable table run.
-pub(crate) enum RunColumn<'w, T: 'static> {
-    Table(&'w [T]),
-    Sparse(&'w crate::storage::TypedSparseStorage<T>),
-}
-
-impl<'w, T: 'static> RunColumn<'w, T> {
-    fn bind(
-        world: &'w crate::world::World,
-        archetype: usize,
-        index: usize,
-        table: bool,
-    ) -> Option<Self> {
-        if table {
-            world.query_table_values(archetype, index).map(Self::Table)
-        } else {
-            world.sparse_store_by_index(index).ok().map(Self::Sparse)
+impl Rows<'_> {
+    #[inline(always)]
+    fn entity(self, world: &World, row: usize) -> Option<EntityId> {
+        match self {
+            Self::Slots(slots) => slots.get(row).map(|&slot| world.row_entity(slot)),
+            Self::Live(ids) | Self::Exact(ids) => ids.get(row).copied(),
         }
     }
 
-    fn get(&self, row: usize, entity: EntityId) -> Option<&'w T> {
-        match *self {
-            Self::Table(values) => values.get(row),
-            Self::Sparse(store) => store.get(entity),
+    /// Only ids from the caller can be dead.
+    #[inline(always)]
+    fn is_live(self, world: &World, entity: EntityId) -> bool {
+        !matches!(self, Self::Exact(_)) || world.is_alive(entity)
+    }
+}
+
+/// Where a walk finds one component of its candidates.
+enum Place<'w, T: 'static> {
+    /// In the current run, by row. Empty when no storage of this type exists.
+    Run(&'w [T]),
+    /// In a sparse store, by slot.
+    Sparse(&'w TypedSparseStorage<T>),
+    /// In the table of the entity's archetype. Keeps the column of the last one it met.
+    Table { archetype: u32, values: &'w [T] },
+}
+
+struct Column<'w, T: 'static> {
+    index: usize,
+    place: Place<'w, T>,
+}
+
+impl<'w, T: 'static> Column<'w, T> {
+    fn new(reading: &Reading<'w, '_>, index: usize, is_table: bool, empty: bool) -> Self {
+        let place = if empty {
+            Place::Run(&[])
+        } else if is_table {
+            Place::Table {
+                archetype: u32::MAX,
+                values: &[],
+            }
+        } else {
+            match reading.world.typed_sparse_store(index) {
+                Some(store) if reading.sparse_driver() == Some(index) => Place::Run(store.values()),
+                Some(store) => Place::Sparse(store),
+                None => Place::Run(&[]),
+            }
+        };
+        Self { index, place }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn table_values<T: 'static>(world: &World, archetype: usize, index: usize) -> &[T] {
+    world
+        .query_table_values(archetype, index)
+        .unwrap_or_default()
+}
+
+/// Compact type-change key for walks with columns bound before covariant widening.
+/// Hashing avoids retaining a full [`TypeId`] in the per-poll state.
+#[inline(always)]
+fn type_key<T: 'static>() -> u64 {
+    let mut hasher = FnvHasher::new();
+    TypeId::of::<T>().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The components that a walk reads for each candidate.
+trait Columns<'w> {
+    type Item;
+
+    fn type_key() -> u64;
+
+    /// Moves to the rows of one archetype table that satisfies the plan.
+    fn enter(&mut self, world: &'w World, archetype: usize);
+
+    fn get(&mut self, world: &'w World, row: usize, slot: u32) -> Option<Self::Item>;
+
+    /// The rest of the run from `row`, if every component lies in it.
+    fn rest(&self, row: usize) -> Option<impl Iterator<Item = Self::Item>>;
+}
+
+impl<'w, T: 'static> Columns<'w> for Column<'w, T> {
+    type Item = &'w T;
+
+    #[inline(always)]
+    fn type_key() -> u64 {
+        type_key::<T>()
+    }
+
+    fn enter(&mut self, world: &'w World, archetype: usize) {
+        if !matches!(self.place, Place::Sparse(_)) {
+            self.place = Place::Run(table_values(world, archetype, self.index));
         }
+    }
+
+    #[inline(always)]
+    fn get(&mut self, world: &'w World, row: usize, slot: u32) -> Option<&'w T> {
+        match &mut self.place {
+            Place::Run(values) => values.get(row),
+            Place::Sparse(store) => store.at_slot(slot),
+            Place::Table { archetype, values } => {
+                let (found, row) = world.table_location(slot)?;
+                if found != *archetype {
+                    *values = table_values(world, found as usize, self.index);
+                    *archetype = found;
+                }
+                values.get(row)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn rest(&self, row: usize) -> Option<impl Iterator<Item = &'w T>> {
+        match self.place {
+            Place::Run(values) => values.get(row..).map(|values| values.iter()),
+            _ => None,
+        }
+    }
+}
+
+impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) {
+    type Item = (&'w A, &'w B);
+
+    #[inline(always)]
+    fn type_key() -> u64 {
+        type_key::<(A, B)>()
+    }
+
+    fn enter(&mut self, world: &'w World, archetype: usize) {
+        self.0.enter(world, archetype);
+        self.1.enter(world, archetype);
+    }
+
+    #[inline(always)]
+    fn get(&mut self, world: &'w World, row: usize, slot: u32) -> Option<Self::Item> {
+        Some((self.0.get(world, row, slot)?, self.1.get(world, row, slot)?))
+    }
+
+    #[inline(always)]
+    fn rest(&self, row: usize) -> Option<impl Iterator<Item = Self::Item>> {
+        Some(self.0.rest(row)?.zip(self.1.rest(row)?))
+    }
+}
+
+/// A traversal in progress: the current run of candidates and the tables still to visit.
+struct Walk<'w, 'c, C> {
+    world: &'w World,
+    plan: &'w ResolvedPlan,
+    window: Window,
+    cursor: Option<&'c mut QueryCursor>,
+    /// What each candidate still has to pass, if anything.
+    open: Option<Settled>,
+    rows: Rows<'w>,
+    row: usize,
+    archetypes: &'w [usize],
+    columns: C,
+    /// Type-change key for the resolved columns; absent for widening-safe slices or a stopped walk.
+    bound: Option<u64>,
+}
+
+/// The parts of a read that do not depend on its component types.
+pub(crate) struct Reading<'w, 'c> {
+    pub world: &'w World,
+    pub plan: &'w ResolvedPlan,
+    pub since: ChangeTick,
+    pub captured_now: ChangeTick,
+    pub cursor: Option<&'c mut QueryCursor>,
+    /// Live ids with structural terms already validated; only the change window remains.
+    /// May borrow a refreshed cache or a strictly preflighted exact-id list, in stored order.
+    pub materialized: Option<&'w [EntityId]>,
+    pub table_archetypes: Option<&'w [usize]>,
+}
+
+impl<'w, 'c> Reading<'w, 'c> {
+    /// Whether no row can match the change window, which spares an idle query its setup.
+    fn empty_window(&self) -> bool {
+        self.plan
+            .empty_temporal_window(self.since, self.captured_now)
+    }
+
+    /// The sparse store whose rows drive this read.
+    fn sparse_driver(&self) -> Option<usize> {
+        match self.plan.traversal {
+            TraversalSource::Sparse { component_index } if self.materialized.is_none() => {
+                Some(component_index)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve the driver before binding columns. Even an empty walk keeps its cursor until polled.
+    fn walk<C: Columns<'w>>(
+        self,
+        covered: [usize; 2],
+        columns: impl FnOnce(&Self, bool) -> C,
+    ) -> Result<Walk<'w, 'c, C>, QueryError> {
+        let Self { world, plan, .. } = self;
+        let (rows, open, empty) = if self.empty_window() {
+            (Rows::Live(&[]), None, true)
+        } else if let Some(ids) = self.materialized {
+            let open = plan.windowed().then_some(Settled::TERMS);
+            (Rows::Live(ids), open, ids.is_empty())
+        } else {
+            let (rows, tables, empty) = match &plan.traversal {
+                TraversalSource::All => {
+                    return Err(QueryError::WrongQuery {
+                        detail: "entity-only plan cannot back a typed query".into(),
+                    })
+                }
+                TraversalSource::Sparse { component_index } => {
+                    let slots = world.sparse_dense_slots(*component_index).ok_or_else(|| {
+                        QueryError::WrongStorageKind {
+                            name: alloc::format!("component {component_index}"),
+                        }
+                    })?;
+                    (Rows::Slots(slots), false, slots.is_empty())
+                }
+                TraversalSource::Table { .. } => {
+                    let tables = self.table_archetypes.unwrap_or_default();
+                    (Rows::Slots(&[]), true, tables.is_empty())
+                }
+                TraversalSource::Exact { ids } => {
+                    let ids = ids.ordered();
+                    (Rows::Exact(ids), false, ids.is_empty())
+                }
+            };
+            let open = if empty {
+                None
+            } else {
+                Settled::open(plan, covered, tables, true)
+            };
+            (rows, open, empty)
+        };
+        let columns = columns(&self, empty);
+        let archetypes = self.table_archetypes.filter(|_| !empty);
+        Ok(Walk {
+            world,
+            plan,
+            window: (self.since, self.captured_now),
+            cursor: self.cursor,
+            open,
+            rows,
+            row: 0,
+            archetypes: archetypes.unwrap_or_default(),
+            columns,
+            bound: Some(C::type_key()),
+        })
+    }
+}
+
+impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
+    #[inline(always)]
+    fn stop_if_widened(&mut self) {
+        if self.bound.is_some_and(|bound| bound != C::type_key()) {
+            self.rows = Rows::Live(&[]);
+            self.row = 0;
+            self.archetypes = &[];
+            self.bound = None;
+        }
+    }
+
+    #[inline(always)]
+    fn passes(&self, entity: EntityId) -> bool {
+        self.open.as_ref().map_or(true, |settled| {
+            polled_row_matches(self.world, entity, self.plan, settled, &self.window)
+        })
+    }
+
+    /// Tests the next candidate of the current run, or returns `None` at its end.
+    #[inline(always)]
+    fn step(&mut self) -> Option<Option<(EntityId, C::Item)>> {
+        let row = self.row;
+        let entity = self.rows.entity(self.world, row)?;
+        self.row = row + 1;
+        if !self.rows.is_live(self.world, entity) || !self.passes(entity) {
+            return Some(None);
+        }
+        let item = self.columns.get(self.world, row, entity.slot());
+        Some(item.map(|item| (entity, item)))
+    }
+
+    /// Moves to the next table with rows. Without one the walk is exhausted, which commits its
+    /// cursor.
+    #[inline(never)]
+    fn next_run(&mut self) -> bool {
+        while let Some((&archetype, rest)) = self.archetypes.split_first() {
+            let slots = self.world.query_run(archetype, self.plan);
+            if slots.is_empty() {
+                self.archetypes = self.world.skip_empty_table_prefix(rest);
+                continue;
+            }
+            self.archetypes = rest;
+            self.rows = Rows::Slots(slots);
+            self.row = 0;
+            self.columns.enter(self.world, archetype);
+            return true;
+        }
+        if let Some(cursor) = self.cursor.take() {
+            cursor.commit(self.window.1);
+        }
+        false
+    }
+
+    /// Most candidates match, so the first is tested without entering a loop: the setup that a
+    /// loop moves ahead of itself would cost more than the test.
+    #[inline(always)]
+    fn next(&mut self) -> Option<(EntityId, C::Item)> {
+        self.stop_if_widened();
+        match self.step() {
+            Some(Some(found)) => Some(found),
+            _ => self.search(),
+        }
+    }
+
+    #[inline(never)]
+    fn search(&mut self) -> Option<(EntityId, C::Item)> {
+        loop {
+            while let Some(tested) = self.step() {
+                if tested.is_some() {
+                    return tested;
+                }
+            }
+            if !self.next_run() {
+                return None;
+            }
+        }
+    }
+
+    /// Internal iteration: the source and columns are settled once per run instead of per row.
+    #[inline(always)]
+    fn fold<Acc>(mut self, mut acc: Acc, mut f: impl FnMut(Acc, EntityId, C::Item) -> Acc) -> Acc {
+        self.stop_if_widened();
+        loop {
+            if self.rows.entity(self.world, self.row).is_some() {
+                acc = self.fold_run(acc, &mut f);
+            }
+            if !self.next_run() {
+                return acc;
+            }
+        }
+    }
+
+    /// Kept apart from [`Self::fold`] so the loops have the registers to themselves. Rows that need
+    /// a test get their own, since a call in the others would make them reload the walk per row.
+    #[inline(never)]
+    fn fold_run<Acc>(
+        &mut self,
+        mut acc: Acc,
+        f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
+    ) -> Acc {
+        if self.open.is_some() {
+            while let Some(tested) = self.step() {
+                if let Some((entity, item)) = tested {
+                    acc = f(acc, entity, item);
+                }
+            }
+            return acc;
+        }
+        let (rows, mut row) = (self.rows, self.row);
+        if let (Rows::Slots(slots), Some(items)) = (rows, self.columns.rest(row)) {
+            for (&slot, item) in slots[row..].iter().zip(items) {
+                acc = f(acc, self.world.row_entity(slot), item);
+            }
+            return acc;
+        }
+        while let Some(entity) = rows.entity(self.world, row) {
+            if rows.is_live(self.world, entity) {
+                if let Some(item) = self.columns.get(self.world, row, entity.slot()) {
+                    acc = f(acc, entity, item);
+                }
+            }
+            row += 1;
+        }
+        acc
     }
 }
 
 impl<'w, 'c, T: 'static> Query1<'w, 'c, T> {
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub(crate) fn new(
-        world: &'w crate::world::World,
-        plan: Rc<crate::world::query::plan::ResolvedPlan>,
-        since: crate::time::ChangeTick,
-        captured_now: crate::time::ChangeTick,
-        cursor: Option<&'c mut crate::query::QueryCursor>,
-        cached: Option<QueryCachedSource>,
-        table_archetypes: Option<&'w [usize]>,
-        additional_covered_required: Option<usize>,
-    ) -> Result<Self, crate::query::QueryError> {
-        let state = world.query1_state::<T>(&plan, cached, table_archetypes)?;
-        Ok(Self {
-            world,
-            params_fingerprint: plan.fingerprint,
-            plan,
-            captured_now,
-            since,
-            cursor_committed: false,
-            cursor,
-            additional_covered_required,
-            state,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_prepared(
-        world: &'w crate::world::World,
-        plan: Rc<crate::world::query::plan::ResolvedPlan>,
-        since: crate::time::ChangeTick,
-        captured_now: crate::time::ChangeTick,
-        cursor: Option<&'c mut crate::query::QueryCursor>,
-        materialized: Option<(&'w [EntityId], bool)>,
-        table_archetypes: Option<&'w [usize]>,
-    ) -> Result<Self, crate::query::QueryError> {
-        let state = if let Some((ids, apply_temporal)) = materialized {
-            Query1State::Borrowed {
-                ids,
-                index: 0,
-                apply_temporal,
-                bound_type: core::any::TypeId::of::<T>(),
-                sparse: if plan.primary_is_table || ids.is_empty() {
-                    None
-                } else {
-                    world.typed_sparse_store(plan.primary_index)
-                },
-            }
-        } else {
-            world.query1_state::<T>(&plan, None, table_archetypes)?
-        };
-        // Construct the real source first to preserve storage errors. An empty
-        // borrowed source, unlike Done, cannot commit an unpolled cursor on drop.
-        let state = if plan.empty_temporal_window(since, captured_now) {
-            Query1State::Borrowed {
-                ids: &[],
-                index: 0,
-                apply_temporal: false,
-                sparse: None,
-                bound_type: core::any::TypeId::of::<T>(),
-            }
-        } else {
-            state
-        };
-        Ok(Self {
-            world,
-            params_fingerprint: plan.fingerprint,
-            plan,
-            captured_now,
-            since,
-            cursor_committed: false,
-            cursor,
-            additional_covered_required: None,
-            state,
-        })
-    }
-
-    fn commit_cursor_if_needed(&mut self) {
-        if self.cursor_committed {
-            return;
+    pub(crate) fn new(reading: Reading<'w, 'c>) -> Result<Self, QueryError> {
+        let (world, plan) = (reading.world, reading.plan);
+        let driver = reading.sparse_driver();
+        let index = plan.primary_index;
+        let store = driver
+            .map(|i| world.sparse_store_by_index::<T>(i))
+            .transpose()?;
+        let mut walk = reading.walk([index; 2], |reading, empty| match store {
+            Some(store) => Column {
+                index,
+                place: Place::Run(store.values()),
+            },
+            None => Column::new(reading, index, plan.primary_is_table, empty),
+        })?;
+        if driver.is_some() {
+            // This typed slice remains valid under covariance without another registry lookup.
+            walk.bound = None;
         }
-        let world = self.world;
-        let fingerprint = self.params_fingerprint;
-        let cursor = self
-            .cursor
-            .as_mut()
-            .filter(|cursor| cursor.validate(world, fingerprint).is_ok());
-        if let Some(cursor) = cursor {
-            cursor.commit(self.captured_now);
-        }
-        self.cursor_committed = true;
+        Ok(Self { walk })
     }
 }
 
-impl<'w, 'c, T: 'static> Iterator for Query1<'w, 'c, T> {
+impl<'w, T: 'static> Iterator for Query1<'w, '_, T> {
     type Item = (EntityId, &'w T);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match &mut self.state {
-                Query1State::Done => {
-                    self.commit_cursor_if_needed();
-                    return None;
-                }
-                Query1State::Sparse { store, index } => {
-                    let slots = store.dense_slots();
-                    let covered = self
-                        .additional_covered_required
-                        .unwrap_or(self.plan.primary_index);
-                    while *index < slots.len() {
-                        let dense_index = *index;
-                        let slot = slots[dense_index];
-                        *index += 1;
-                        let entity = self.world.entity_from_slot(slot);
-                        if !self.world.query1_accept_source_covered(
-                            entity,
-                            &self.plan,
-                            self.since,
-                            self.captured_now,
-                            covered,
-                        ) {
-                            continue;
-                        }
-                        let value = store
-                            .dense_value(dense_index)
-                            .expect("sparse dense slot and value vectors stay aligned");
-                        return Some((entity, value));
-                    }
-                    self.state = Query1State::Done;
-                }
-                Query1State::Table {
-                    archetypes,
-                    rows,
-                    row_type,
-                } => loop {
-                    if *row_type != core::any::TypeId::of::<T>() {
-                        *rows = [].iter().zip([].iter());
-                        *row_type = core::any::TypeId::of::<T>();
-                    }
-                    for (&slot, value) in rows.by_ref() {
-                        let entity = self.world.entity_from_slot(slot);
-                        if self.world.query1_accept_source_covered(
-                            entity,
-                            &self.plan,
-                            self.since,
-                            self.captured_now,
-                            self.additional_covered_required
-                                .unwrap_or(self.plan.primary_index),
-                        ) {
-                            return Some((entity, value));
-                        }
-                    }
-                    let Some((&archetype, rest)) = archetypes.split_first() else {
-                        self.state = Query1State::Done;
-                        break;
-                    };
-                    *archetypes = rest;
-                    let slots = self.world.archetype_entity_slots(archetype);
-                    if !slots.is_empty() {
-                        if let Some(values) = self
-                            .world
-                            .query_table_values(archetype, self.plan.primary_index)
-                        {
-                            *rows = slots.iter().zip(values);
-                        }
-                    } else {
-                        *archetypes = self.world.skip_empty_table_prefix(rest);
-                    }
-                },
-                Query1State::Exact { ids, index } => {
-                    while *index < ids.len() {
-                        let entity = ids[*index];
-                        *index += 1;
-                        if let Some(value) = self.world.query1_match_any_storage::<T>(
-                            entity,
-                            &self.plan,
-                            self.since,
-                            self.captured_now,
-                        ) {
-                            return Some((entity, value));
-                        }
-                    }
-                    self.state = Query1State::Done;
-                }
-                Query1State::Cached { source, index } => {
-                    let ids = match self
-                        .world
-                        .cached_query_entities(source, self.params_fingerprint)
-                    {
-                        Ok(ids) => ids,
-                        Err(_) => {
-                            self.state = Query1State::Done;
-                            continue;
-                        }
-                    };
-                    while *index < ids.len() {
-                        let entity = ids[*index];
-                        *index += 1;
-                        let value = if !self.plan.added_indices.is_empty()
-                            || !self.plan.changed_indices.is_empty()
-                        {
-                            self.world.query1_match_any_storage::<T>(
-                                entity,
-                                &self.plan,
-                                self.since,
-                                self.captured_now,
-                            )
-                        } else {
-                            self.world.query1_match_cached::<T>(entity, &self.plan)
-                        };
-                        let value = match value {
-                            Some(value) => value,
-                            None => continue,
-                        };
-                        return Some((entity, value));
-                    }
-                    self.state = Query1State::Done;
-                }
-                Query1State::Borrowed {
-                    ids,
-                    index,
-                    apply_temporal,
-                    sparse,
-                    bound_type,
-                } => {
-                    while *index < ids.len() {
-                        let entity = ids[*index];
-                        *index += 1;
-                        if *apply_temporal
-                            && !crate::world::query::filter::entity_matches_temporal(
-                                self.world,
-                                entity,
-                                &self.plan,
-                                self.since,
-                                self.captured_now,
-                            )
-                        {
-                            continue;
-                        }
-                        let value = match *sparse {
-                            Some(store) if *bound_type == core::any::TypeId::of::<T>() => {
-                                store.get(entity)
-                            }
-                            _ => self.world.query1_match_cached::<T>(entity, &self.plan),
-                        };
-                        let value = match value {
-                            Some(value) => value,
-                            None => continue,
-                        };
-                        return Some((entity, value));
-                    }
-                    self.state = Query1State::Done;
-                }
-            }
-        }
+        self.walk.next()
     }
-}
 
-impl<'w, 'c, T: 'static> Drop for Query1<'w, 'c, T> {
-    fn drop(&mut self) {
-        if matches!(self.state, Query1State::Done) {
-            self.commit_cursor_if_needed();
-        }
+    fn fold<Acc, F>(self, init: Acc, mut f: F) -> Acc
+    where
+        F: FnMut(Acc, Self::Item) -> Acc,
+    {
+        self.walk
+            .fold(init, |acc, entity, value| f(acc, (entity, value)))
     }
 }
 
 impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
-    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn new(
-        world: &'w crate::world::World,
-        plan: Rc<crate::world::query::plan::ResolvedPlan>,
-        since: crate::time::ChangeTick,
-        captured_now: crate::time::ChangeTick,
-        cursor: Option<&'c mut crate::query::QueryCursor>,
-        cached: Option<QueryCachedSource>,
-        table_archetypes: Option<&'w [usize]>,
+        reading: Reading<'w, 'c>,
         second_index: usize,
         second_is_table: bool,
-    ) -> Result<Self, crate::query::QueryError> {
-        let state = Self::state(world, &plan, cached, None, table_archetypes)?;
-        Ok(Self {
-            world,
-            params_fingerprint: plan.fingerprint,
-            plan,
-            captured_now,
-            since,
-            cursor_committed: false,
-            cursor,
-            state,
-            second_index,
-            second_is_table,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_prepared(
-        world: &'w crate::world::World,
-        plan: Rc<crate::world::query::plan::ResolvedPlan>,
-        since: crate::time::ChangeTick,
-        captured_now: crate::time::ChangeTick,
-        cursor: Option<&'c mut crate::query::QueryCursor>,
-        materialized: Option<(&'w [EntityId], bool)>,
-        table_archetypes: Option<&'w [usize]>,
-        second_index: usize,
-        second_is_table: bool,
-    ) -> Result<Self, crate::query::QueryError> {
-        let state = Self::state(world, &plan, None, materialized, table_archetypes)?;
-        let state = if plan.empty_temporal_window(since, captured_now) {
-            Query2State::Borrowed {
-                ids: &[],
-                index: 0,
-                apply_temporal: false,
-            }
-        } else {
-            state
-        };
-        Ok(Self {
-            world,
-            params_fingerprint: plan.fingerprint,
-            plan,
-            captured_now,
-            since,
-            cursor_committed: false,
-            cursor,
-            state,
-            second_index,
-            second_is_table,
-        })
-    }
-
-    fn state(
-        world: &'w crate::world::World,
-        plan: &crate::world::query::plan::ResolvedPlan,
-        cached: Option<QueryCachedSource>,
-        materialized: Option<(&'w [EntityId], bool)>,
-        table_archetypes: Option<&'w [usize]>,
-    ) -> Result<Query2State<'w, A, B>, crate::query::QueryError> {
-        if let Some((ids, apply_temporal)) = materialized {
-            return Ok(Query2State::Borrowed {
-                ids,
-                index: 0,
-                apply_temporal,
-            });
-        }
-        if let Some(source) = cached {
-            return Ok(Query2State::Cached { source, index: 0 });
-        }
-        match &plan.traversal {
-            crate::world::query::plan::TraversalSource::All => {
-                Err(crate::query::QueryError::WrongQuery {
-                    detail: alloc::string::String::from(
-                        "entity-only plan cannot back a typed query",
-                    ),
-                })
-            }
-            crate::world::query::plan::TraversalSource::Sparse { component_index } => {
-                let slots = world.sparse_dense_slots(*component_index).ok_or_else(|| {
-                    crate::query::QueryError::WrongStorageKind {
-                        name: alloc::format!("component {component_index}"),
-                    }
-                })?;
-                Ok(Query2State::Sparse { slots, index: 0 })
-            }
-            crate::world::query::plan::TraversalSource::Table { .. } => Ok(Query2State::Table {
-                archetypes: table_archetypes.expect("table archetypes prepared"),
-                rows: [].iter().enumerate(),
-                first: RunColumn::Table(&[]),
-                second: RunColumn::Table(&[]),
-                row_type: core::any::TypeId::of::<(A, B)>(),
-            }),
-            crate::world::query::plan::TraversalSource::Exact { ids } => Ok(Query2State::Exact {
-                ids: ids.ordered().clone(),
-                index: 0,
-            }),
-        }
-    }
-
-    fn commit_cursor_if_needed(&mut self) {
-        if self.cursor_committed {
-            return;
-        }
-        let world = self.world;
-        let fingerprint = self.params_fingerprint;
-        let cursor = self
-            .cursor
-            .as_mut()
-            .filter(|cursor| cursor.validate(world, fingerprint).is_ok());
-        if let Some(cursor) = cursor {
-            cursor.commit(self.captured_now);
-        }
-        self.cursor_committed = true;
-    }
-
-    fn match_entity(&self, entity: EntityId, filter: CandidateFilter) -> Option<(&'w A, &'w B)> {
-        let matches = match filter {
-            CandidateFilter::Full => crate::world::query::filter::entity_matches_with_covered(
-                self.world,
-                entity,
-                &self.plan,
-                self.since,
-                self.captured_now,
-                &[self.plan.primary_index, self.second_index],
-            ),
-            CandidateFilter::Temporal => crate::world::query::filter::entity_matches_temporal(
-                self.world,
-                entity,
-                &self.plan,
-                self.since,
-                self.captured_now,
-            ),
-            CandidateFilter::Trusted => true,
-        };
-        if !matches {
-            return None;
-        }
-        let first = self.world.query_component::<A>(
-            entity,
-            self.plan.primary_index,
-            self.plan.primary_is_table,
-        )?;
-        let second =
-            self.world
-                .query_component::<B>(entity, self.second_index, self.second_is_table)?;
-        Some((first, second))
+    ) -> Result<Self, QueryError> {
+        let plan = reading.plan;
+        let walk = reading.walk([plan.primary_index, second_index], |reading, empty| {
+            let first = Column::new(reading, plan.primary_index, plan.primary_is_table, empty);
+            let second = Column::new(reading, second_index, second_is_table, empty);
+            (first, second)
+        })?;
+        Ok(Self { walk })
     }
 }
 
-impl<'w, 'c, A: 'static, B: 'static> Iterator for Query2<'w, 'c, A, B> {
+impl<'w, A: 'static, B: 'static> Iterator for Query2<'w, '_, A, B> {
     type Item = (EntityId, &'w A, &'w B);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let candidate = match &mut self.state {
-                Query2State::Done => {
-                    self.commit_cursor_if_needed();
-                    return None;
-                }
-                Query2State::Sparse { slots, index } => {
-                    let entity = slots
-                        .get(*index)
-                        .copied()
-                        .map(|slot| self.world.entity_from_slot(slot));
-                    *index += usize::from(entity.is_some());
-                    entity.map(|entity| (entity, CandidateFilter::Full))
-                }
-                Query2State::Table {
-                    archetypes,
-                    rows,
-                    first,
-                    second,
-                    row_type,
-                } => loop {
-                    if *row_type != core::any::TypeId::of::<(A, B)>() {
-                        *rows = [].iter().enumerate();
-                        *row_type = core::any::TypeId::of::<(A, B)>();
-                    }
-                    for (row, &slot) in rows.by_ref() {
-                        let entity = self.world.entity_from_slot(slot);
-                        if self.world.query1_accept_source_covered(
-                            entity,
-                            &self.plan,
-                            self.since,
-                            self.captured_now,
-                            self.second_index,
-                        ) {
-                            if let (Some(a), Some(b)) =
-                                (first.get(row, entity), second.get(row, entity))
-                            {
-                                return Some((entity, a, b));
-                            }
-                        }
-                    }
-                    let Some((&archetype, rest)) = archetypes.split_first() else {
-                        break None;
-                    };
-                    *archetypes = rest;
-                    let slots = self.world.archetype_entity_slots(archetype);
-                    if slots.is_empty() {
-                        *archetypes = self.world.skip_empty_table_prefix(rest);
-                        continue;
-                    }
-                    let Some(a) = RunColumn::bind(
-                        self.world,
-                        archetype,
-                        self.plan.primary_index,
-                        self.plan.primary_is_table,
-                    ) else {
-                        continue;
-                    };
-                    let Some(b) = RunColumn::bind(
-                        self.world,
-                        archetype,
-                        self.second_index,
-                        self.second_is_table,
-                    ) else {
-                        continue;
-                    };
-                    *first = a;
-                    *second = b;
-                    *rows = slots.iter().enumerate();
-                },
-                Query2State::Exact { ids, index } => {
-                    let entity = ids.get(*index).copied();
-                    *index += usize::from(entity.is_some());
-                    entity.map(|entity| (entity, CandidateFilter::Full))
-                }
-                Query2State::Cached { source, index } => {
-                    let ids = match self
-                        .world
-                        .cached_query_entities(source, self.params_fingerprint)
-                    {
-                        Ok(ids) => ids,
-                        Err(_) => {
-                            self.state = Query2State::Done;
-                            continue;
-                        }
-                    };
-                    let entity = ids.get(*index).copied();
-                    *index += usize::from(entity.is_some());
-                    entity.map(|entity| (entity, CandidateFilter::Full))
-                }
-                Query2State::Borrowed {
-                    ids,
-                    index,
-                    apply_temporal,
-                } => {
-                    let entity = ids.get(*index).copied();
-                    *index += usize::from(entity.is_some());
-                    let filter = if *apply_temporal {
-                        CandidateFilter::Temporal
-                    } else {
-                        CandidateFilter::Trusted
-                    };
-                    entity.map(|entity| (entity, filter))
-                }
-            };
-            let Some((entity, filter)) = candidate else {
-                self.state = Query2State::Done;
-                continue;
-            };
-            if let Some((first, second)) = self.match_entity(entity, filter) {
-                return Some((entity, first, second));
-            }
-        }
+        let (entity, (first, second)) = self.walk.next()?;
+        Some((entity, first, second))
     }
-}
 
-#[derive(Clone, Copy)]
-enum CandidateFilter {
-    Full,
-    Temporal,
-    Trusted,
-}
-
-impl<'w, 'c, A: 'static, B: 'static> Drop for Query2<'w, 'c, A, B> {
-    fn drop(&mut self) {
-        if let Query2State::Done = self.state {
-            self.commit_cursor_if_needed();
-        }
+    fn fold<Acc, F>(self, init: Acc, mut f: F) -> Acc
+    where
+        F: FnMut(Acc, Self::Item) -> Acc,
+    {
+        self.walk.fold(init, |acc, entity, (first, second)| {
+            f(acc, (entity, first, second))
+        })
     }
 }
 
@@ -692,10 +499,9 @@ impl<'w, 'c, A: 'static, B: 'static> Drop for Query2<'w, 'c, A, B> {
 mod tests {
     use super::*;
     use crate::component::ComponentOptions;
-    use crate::query::{ExactIdPolicy, QueryError, QueryParams, QuerySpec};
-    use crate::world::query::plan::{ResolvedPlan, TraversalSource};
+    use crate::query::{ExactIdPolicy, QueryParams, QuerySpec};
+    use crate::world::query::plan::Term;
     use crate::world::WorldBuilder;
-    use alloc::rc::Rc;
 
     #[derive(Clone, Copy)]
     struct Pos(i32);
@@ -714,70 +520,54 @@ mod tests {
         builder.build().expect("build")
     }
 
-    #[test]
-    fn cached_iterator_stops_when_cache_lookup_fails_mid_iteration() {
-        use crate::world::query::cached_source::QueryCachedSource;
-
-        let mut world = sparse_world();
-        let entity = world.spawn().expect("spawn");
-        world.insert(entity, Pos(1)).expect("insert");
-        let plan = world
-            .resolve_query1_plan::<Pos>(&QuerySpec::new())
-            .expect("plan");
-        let cache = world
-            .build_query_cache::<Pos>(QuerySpec::new())
-            .expect("cache");
-        let stale = cache.clone();
-        world.invalidate_query_cache(&cache);
-        let mut iter = Query1::<Pos> {
-            world: &world,
-            plan: plan.clone(),
-            params_fingerprint: plan.fingerprint,
+    fn reading<'w>(
+        world: &'w World,
+        plan: &'w ResolvedPlan,
+        since: ChangeTick,
+        materialized: Option<&'w [EntityId]>,
+    ) -> Reading<'w, 'static> {
+        Reading {
+            world,
+            plan,
+            since,
             captured_now: world.change_tick(),
-            since: crate::time::ChangeTick::ZERO,
-            cursor_committed: false,
             cursor: None,
-            additional_covered_required: None,
-            state: Query1State::Cached {
-                source: QueryCachedSource::Membership(stale),
-                index: 0,
-            },
-        };
-        assert!(iter.next().is_none());
-        assert!(matches!(iter.state, Query1State::Done));
+            materialized,
+            table_archetypes: None,
+        }
     }
 
-    #[test]
-    fn query2_new_propagates_query1_resolution_errors() {
-        let world = sparse_world();
-        let plan = Rc::new(crate::world::query::plan::ResolvedPlan {
+    fn plan(traversal: TraversalSource) -> ResolvedPlan {
+        ResolvedPlan {
             fingerprint: 1,
             primary_index: 0,
             primary_is_table: false,
-            traversal: crate::world::query::plan::TraversalSource::Sparse {
-                component_index: 99,
-            },
-            required_indices: alloc::vec![99],
-            without_indices: alloc::vec![],
-            with_tag_indices: alloc::vec![],
-            without_tag_indices: alloc::vec![],
+            traversal,
+            terms: alloc::vec![Term {
+                index: 0,
+                table: false,
+                wanted: true
+            }],
             added_indices: alloc::vec![],
             changed_indices: alloc::vec![],
             exact_id_policy: None,
+        }
+    }
+
+    #[test]
+    fn query2_rejects_plans_without_a_typed_driver() {
+        let world = sparse_world();
+        let unknown = plan(TraversalSource::Sparse {
+            component_index: 99,
         });
         assert!(matches!(
-            Query2::<Pos, Vel>::new(
-                &world,
-                plan,
-                crate::time::ChangeTick::ZERO,
-                crate::time::ChangeTick::ZERO,
-                None,
-                None,
-                None,
-                1,
-                false,
-            ),
+            Query2::<Pos, Vel>::new(reading(&world, &unknown, ChangeTick::ZERO, None), 1, false),
             Err(QueryError::WrongStorageKind { .. })
+        ));
+        let all = plan(TraversalSource::All);
+        assert!(matches!(
+            Query2::<Pos, Vel>::new(reading(&world, &all, ChangeTick::ZERO, None), 1, false),
+            Err(QueryError::WrongQuery { .. })
         ));
     }
 
@@ -789,31 +579,10 @@ mod tests {
         world.insert(partial, Pos(1)).expect("partial");
         world.insert(matched, Pos(2)).expect("matched pos");
         world.insert(matched, Vel(9)).expect("matched vel");
-        let plan = Rc::new(ResolvedPlan {
-            fingerprint: 1,
-            primary_index: 0,
-            primary_is_table: false,
-            traversal: TraversalSource::Sparse { component_index: 0 },
-            required_indices: alloc::vec![0],
-            without_indices: alloc::vec![],
-            with_tag_indices: alloc::vec![],
-            without_tag_indices: alloc::vec![],
-            added_indices: alloc::vec![],
-            changed_indices: alloc::vec![],
-            exact_id_policy: None,
-        });
-        let mut iter = Query2::<Pos, Vel>::new(
-            &world,
-            plan,
-            crate::time::ChangeTick::ZERO,
-            world.change_tick(),
-            None,
-            None,
-            None,
-            1,
-            false,
-        )
-        .expect("query2");
+        let plan = plan(TraversalSource::Sparse { component_index: 0 });
+        let mut iter =
+            Query2::<Pos, Vel>::new(reading(&world, &plan, ChangeTick::ZERO, None), 1, false)
+                .expect("query2");
         assert_eq!(iter.next().map(|(_, pos, _)| pos.0), Some(2));
         assert!(iter.next().is_none());
     }
@@ -826,21 +595,9 @@ mod tests {
         world.insert(partial, Pos(1)).expect("partial pos");
         world.insert(partial, Vel(3)).expect("partial vel");
         world.insert(matched, Pos(2)).expect("matched pos");
-        let plan = world
-            .resolve_query1_plan::<Pos>(&QuerySpec::new().without::<Vel>())
-            .expect("plan");
-        let pos_index = world.component_index::<Pos>().expect("pos index");
-        let mut iter: Query1<'_, '_, Pos> = Query1::new(
-            &world,
-            plan,
-            crate::time::ChangeTick::ZERO,
-            world.change_tick(),
-            None,
-            None,
-            None,
-            Some(pos_index),
-        )
-        .expect("query1");
+        let mut iter = world
+            .query::<Pos>(&QuerySpec::new().without::<Vel>(), QueryParams::new())
+            .expect("query1");
 
         assert_eq!(
             iter.next().map(|(entity, pos)| (entity, pos.0)),
@@ -890,53 +647,44 @@ mod tests {
     }
 
     #[test]
-    fn cached_and_borrowed_query1_return_valid_members() {
-        use crate::world::query::cached_source::QueryCachedSource;
-
+    fn materialized_query1_skips_ids_missing_the_component() {
         let mut world = sparse_world();
         let entity = world.spawn().expect("entity");
-        let stale = world.spawn().expect("stale");
         let missing = world.spawn().expect("missing");
         world.insert(entity, Pos(7)).expect("pos");
-        world.insert(stale, Pos(8)).expect("stale pos");
-        let spec = QuerySpec::new();
-        let plan = world.resolve_query1_plan::<Pos>(&spec).expect("plan");
-        let cache = world.build_query_cache::<Pos>(spec).expect("cache");
-        world.remove::<Pos>(stale).expect("remove stale pos");
-        let mut cached: Query1<'_, '_, Pos> = Query1::new(
-            &world,
-            plan.clone(),
-            crate::time::ChangeTick::ZERO,
-            world.change_tick(),
-            None,
-            Some(QueryCachedSource::Membership(cache)),
-            None,
-            None,
-        )
-        .expect("cached");
-        assert_eq!(
-            cached.next().map(|(id, value)| (id, value.0)),
-            Some((entity, 7))
-        );
-        assert!(cached.next().is_none());
-        drop(cached);
-
+        let plan = plan(TraversalSource::Sparse { component_index: 0 });
         let ids = [missing, entity];
-        let mut borrowed: Query1<'_, '_, Pos> = Query1::new_prepared(
-            &world,
-            plan,
-            crate::time::ChangeTick::ZERO,
-            world.change_tick(),
-            None,
-            Some((&ids, false)),
-            None,
-        )
-        .expect("borrowed");
+        let reading = reading(&world, &plan, ChangeTick::ZERO, Some(&ids));
+        let mut rows = Query1::<Pos>::new(reading).expect("rows");
         assert_eq!(
-            borrowed.next().map(|(id, value)| (id, value.0)),
+            rows.next().map(|(id, value)| (id, value.0)),
             Some((entity, 7))
         );
-        assert!(borrowed.next().is_none());
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn empty_driver_commits_only_on_exhaustion() {
+        let mut world = sparse_world();
+        let entity = world.spawn().unwrap();
+        world.insert(entity, Pos(1)).unwrap();
+        let spec = QuerySpec::new().changed::<Pos>();
+        let mut cursor = QueryCursor::from_spec2_start::<Pos, Vel>(&mut world, &spec).unwrap();
+        let before = cursor.since();
+        let now = world.change_tick();
+        assert!(now > before);
+        {
+            let _unpolled = world
+                .query2::<Pos, Vel>(&spec, QueryParams::new().cursor(&mut cursor))
+                .unwrap();
+        }
+        assert_eq!(cursor.since(), before);
+        let count = world
+            .query2::<Pos, Vel>(&spec, QueryParams::new().cursor(&mut cursor))
+            .unwrap()
+            .count();
+        assert_eq!(count, 0);
+        assert_eq!(cursor.since(), now);
     }
 
     #[test]
@@ -987,124 +735,29 @@ mod tests {
     }
 
     #[test]
-    fn query2_rejects_entity_only_plan_and_stale_cache() {
-        use crate::world::query::cached_source::QueryCachedSource;
-
+    fn materialized_query2_applies_the_change_window_of_its_plan() {
         let mut world = sparse_world();
-        let all_plan = Rc::new(ResolvedPlan {
-            fingerprint: 9,
-            primary_index: 0,
-            primary_is_table: false,
-            traversal: TraversalSource::All,
-            required_indices: alloc::vec![],
-            without_indices: alloc::vec![],
-            with_tag_indices: alloc::vec![],
-            without_tag_indices: alloc::vec![],
-            added_indices: alloc::vec![],
-            changed_indices: alloc::vec![],
-            exact_id_policy: None,
-        });
-        assert!(matches!(
-            Query2::<Pos, Vel>::new(
-                &world,
-                all_plan,
-                crate::time::ChangeTick::ZERO,
-                world.change_tick(),
-                None,
-                None,
-                None,
-                1,
-                false,
-            ),
-            Err(QueryError::WrongQuery { .. })
-        ));
-
-        let entity = world.spawn().expect("entity");
-        world.insert(entity, Pos(1)).expect("pos");
-        world.insert(entity, Vel(2)).expect("vel");
-        let spec = QuerySpec::new();
-        let (plan, second_index, second_is_table) =
-            world.resolve_query2_plan::<Pos, Vel>(&spec).expect("plan");
-        let cache = world.build_query2_cache::<Pos, Vel>(spec).expect("cache");
-        {
-            let mut cached = Query2::<Pos, Vel>::new(
-                &world,
-                plan.clone(),
-                crate::time::ChangeTick::ZERO,
-                world.change_tick(),
-                None,
-                Some(QueryCachedSource::Membership(cache.clone())),
-                None,
-                second_index,
-                second_is_table,
-            )
-            .expect("cached iterator");
-            assert_eq!(cached.next().map(|(id, _, _)| id), Some(entity));
-            assert!(cached.next().is_none());
+        let old = world.spawn().expect("old");
+        let changed = world.spawn().expect("changed");
+        for entity in [old, changed] {
+            world.insert(entity, Pos(1)).expect("pos");
+            world.insert(entity, Vel(2)).expect("vel");
         }
-        let stale = cache.clone();
-        world.invalidate_query_cache(&cache);
-        let mut iter = Query2::<Pos, Vel>::new(
-            &world,
-            plan,
-            crate::time::ChangeTick::ZERO,
-            world.change_tick(),
-            None,
-            Some(QueryCachedSource::Membership(stale)),
-            None,
-            second_index,
-            second_is_table,
-        )
-        .expect("iterator");
-        assert!(iter.next().is_none());
-        assert!(matches!(iter.state, Query2State::Done));
-    }
-
-    #[test]
-    fn borrowed_query2_selects_temporal_and_trusted_filters() {
-        let mut world = sparse_world();
-        let matched = world.spawn().expect("matched");
-        world.insert(matched, Pos(1)).expect("pos");
-        world.insert(matched, Vel(2)).expect("vel");
-        let since = world.change_tick();
-        world.get_mut::<Pos>(matched).expect("get").expect("pos").0 = 3;
-        let spec = QuerySpec::new().changed::<Pos>();
-        let (plan, second_index, second_is_table) =
-            world.resolve_query2_plan::<Pos, Vel>(&spec).expect("plan");
-        let temporal_ids = [matched];
-        let mut temporal = Query2::<Pos, Vel>::new_prepared(
-            &world,
-            plan.clone(),
-            since,
-            world.change_tick(),
-            None,
-            Some((&temporal_ids, true)),
-            None,
-            second_index,
-            second_is_table,
-        )
-        .expect("temporal iterator");
-        assert_eq!(temporal.next().map(|(id, _, _)| id), Some(matched));
-        assert!(temporal.next().is_none());
-        drop(temporal);
-
         let missing_primary = world.spawn().expect("missing primary");
-        world
-            .insert(missing_primary, Vel(4))
-            .expect("secondary only");
-        let trusted_ids = [missing_primary];
-        let mut trusted = Query2::<Pos, Vel>::new_prepared(
-            &world,
-            plan,
-            crate::time::ChangeTick::ZERO,
-            world.change_tick(),
-            None,
-            Some((&trusted_ids, false)),
-            None,
-            second_index,
-            second_is_table,
-        )
-        .expect("trusted iterator");
-        assert!(trusted.next().is_none());
+        world.insert(missing_primary, Vel(4)).expect("vel only");
+        let since = world.change_tick();
+        world.get_mut::<Pos>(changed).expect("get").expect("pos").0 = 3;
+        let mut plan = plan(TraversalSource::Sparse { component_index: 0 });
+
+        let ids = [old, missing_primary, changed];
+        for (changed_indices, expected) in [
+            (alloc::vec![0], &[changed][..]),
+            (alloc::vec![], &[old, changed][..]),
+        ] {
+            plan.changed_indices = changed_indices;
+            let reading = reading(&world, &plan, since, Some(&ids));
+            let rows = Query2::<Pos, Vel>::new(reading, 1, false).expect("rows");
+            assert!(rows.map(|(id, _, _)| id).eq(expected.iter().copied()));
+        }
     }
 }

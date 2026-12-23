@@ -6,13 +6,13 @@ use alloc::vec::Vec;
 use core::any::{type_name, TypeId};
 use core::hash::{Hash, Hasher};
 
-use crate::component::ComponentId;
+use crate::component::{ComponentId, ComponentRegistry};
 use crate::hash::FnvHasher;
 use crate::query::{ExactIdPolicy, QueryError, QuerySpec};
 use crate::world::World;
 use crate::EntityId;
 
-use super::plan::{ResolvedPlan, TraversalSource};
+use super::plan::{ResolvedPlan, Term, TraversalSource};
 use super::plan_cache::QueryResolveScratch;
 
 pub(super) struct PreparedSpec<'a> {
@@ -26,7 +26,11 @@ pub(super) struct PreparedSpec<'a> {
 }
 
 impl PreparedSpec<'_> {
-    pub(super) fn into_plan(self, second: Option<(&World, usize, bool)>) -> ResolvedPlan {
+    pub(super) fn into_plan(
+        self,
+        registry: &ComponentRegistry,
+        second: Option<(&World, usize, bool)>,
+    ) -> ResolvedPlan {
         let traversal = if let Some(ids) = &self.spec.exact_ids {
             TraversalSource::from_input(ids)
         } else {
@@ -51,15 +55,30 @@ impl PreparedSpec<'_> {
             primary_index: self.primary_index,
             primary_is_table: self.primary_is_table,
             traversal,
-            required_indices: self.scratch.required.clone(),
-            without_indices: self.scratch.without.clone(),
-            with_tag_indices: self.scratch.with_tags.clone(),
-            without_tag_indices: self.scratch.without_tags.clone(),
+            terms: resolve_terms(registry, self.scratch),
             added_indices: self.added_indices,
             changed_indices: self.changed_indices,
             exact_id_policy: self.spec.exact_id_policy,
         }
     }
+}
+
+fn resolve_terms(registry: &ComponentRegistry, scratch: &QueryResolveScratch) -> Vec<Term> {
+    [
+        (&scratch.required, true),
+        (&scratch.without, false),
+        (&scratch.with_tags, true),
+        (&scratch.without_tags, false),
+    ]
+    .into_iter()
+    .flat_map(|(indices, wanted)| {
+        indices.iter().map(move |&index| Term {
+            index: index as u32,
+            table: registry.entry_is_table(index),
+            wanted,
+        })
+    })
+    .collect()
 }
 
 pub(super) fn prepare_query1<'a, T: 'static>(
@@ -174,10 +193,7 @@ pub(crate) fn resolve_entities(
         primary_index: usize::MAX,
         primary_is_table: false,
         traversal,
-        required_indices: scratch.required.clone(),
-        without_indices: scratch.without.clone(),
-        with_tag_indices: scratch.with_tags.clone(),
-        without_tag_indices: scratch.without_tags.clone(),
+        terms: resolve_terms(&world.registry, scratch),
         added_indices,
         changed_indices,
         exact_id_policy: spec.exact_id_policy,

@@ -2,6 +2,8 @@
 //!
 //! [`BundleWriter`] routes writes through immediate world mutation, queued commands,
 //! or query-side command enqueue depending on the active spawn path.
+//! Queued writes own their payloads but do not populate storage or record sparse-store
+//! membership until flush commits them through World.
 
 use crate::command::ErasedComponentValue;
 use crate::component::ComponentId;
@@ -15,7 +17,9 @@ pub trait Bundle {
     fn write(self, writer: &mut BundleWriter<'_>) -> Result<(), WorldError>;
 }
 
-/// Runtime-assembled bundle of validated [`ComponentId`] entries and owned values.
+/// Runtime-assembled bundle of component IDs and owned values.
+/// Duplicate indices are rejected on append; target ownership and payload kind are checked
+/// during writing. Entries are written in order rather than prevalidated as an atomic batch.
 pub struct DynamicBundle {
     entries: Vec<DynamicEntry>,
 }
@@ -101,6 +105,9 @@ impl Bundle for DynamicBundle {
 }
 
 /// Checked bundle write surface for immediate, deferred, and query enqueue paths.
+/// Immediate writes use World insertion and its membership/lifecycle bookkeeping; queued
+/// writes only enqueue owned payloads. The caller handles rollback on a returned error;
+/// the writer itself provides no rollback guard for errors or unwinding destructors.
 pub struct BundleWriter<'w> {
     entity: EntityId,
     target: BundleTarget<'w>,
@@ -362,6 +369,7 @@ mod tests {
                 (Some(core::any::TypeId::of::<Health>()), false),
                 (None, true),
             ],
+            Default::default(),
         );
 
         world.ensure_command_target(entity).unwrap();
@@ -391,7 +399,11 @@ mod tests {
     fn query_bundle_test_world_rejects_world_access() {
         let mut world = WorldBuilder::new().build().expect("world");
         let entity = world.spawn().expect("entity");
-        let mut queue = crate::command::CommandQueue::configured(world.owner.clone(), vec![]);
+        let mut queue = crate::command::CommandQueue::configured(
+            world.owner.clone(),
+            vec![],
+            Default::default(),
+        );
         world.ensure_command_target(entity).unwrap();
         BundleWriter::for_validated_target(&mut queue, entity).test_world();
     }

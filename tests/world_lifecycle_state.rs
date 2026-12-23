@@ -121,6 +121,27 @@ fn entity_scratch_retain_live_removes_stale_and_preserves_live_values() {
 }
 
 #[test]
+fn entity_scratch_keeps_higher_slots_when_a_lower_slot_is_touched() {
+    let mut world = WorldBuilder::new().build().expect("build");
+    let [low, middle, high] = [(); 3].map(|()| world.spawn().expect("spawn"));
+    let mut scratch = DenseEntityScratch::new(&world);
+
+    assert_eq!(scratch.insert(&world, high, 3).expect("insert"), None);
+    assert_eq!(scratch.insert(&world, low, 1).expect("insert"), None);
+    assert_eq!(scratch.get_or_insert_with(&world, middle, || 2), Ok(&mut 2));
+    assert_eq!(scratch.get_or_insert_with(&world, low, || 9), Ok(&mut 1));
+    for (entity, value) in [(low, 1), (middle, 2), (high, 3)] {
+        assert_eq!(scratch.get(&world, entity), Ok(Some(&value)));
+    }
+
+    assert_eq!(scratch.remove(&world, high), Ok(Some(3)));
+    assert_eq!(scratch.len(), 2);
+    assert_eq!(scratch.retain_live(&world), Ok(0));
+    scratch.clear();
+    assert!(scratch.is_empty());
+}
+
+#[test]
 fn entity_scratch_values_drop_exactly_once_across_all_ownership_paths() {
     use std::cell::Cell;
     use std::rc::Rc;

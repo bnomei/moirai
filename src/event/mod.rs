@@ -1,7 +1,10 @@
 //! Typed event registration, retention policy, and independent readers.
 //!
 //! Ordinary events are registered through [`EventOptions`] and read with [`EventReader`].
-//! Component lifecycle emits [`ComponentAdded`] and [`ComponentRemoved`] on structural commits.
+//! Component addition and removal emit [`ComponentAdded`] and [`ComponentRemoved`] by default.
+//! Set the [world default](crate::WorldBuilder::component_lifecycle_events) before registration
+//! or [override it per component](crate::ComponentOptions::with_lifecycle_events). Enabled
+//! channels retain events through the Update operation even before a reader opens.
 
 mod component;
 mod queue;

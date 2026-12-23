@@ -5,69 +5,103 @@ use crate::query::{ExactIdPolicy, QueryError};
 use crate::time::ChangeTick;
 use crate::world::World;
 
-use super::plan::{ResolvedPlan, TraversalSource};
+use super::plan::{ResolvedPlan, Term, TraversalSource};
+
+/// Change window `(since, now]` for a plan's added/changed filters.
+pub(crate) type Window = (ChangeTick, ChangeTick);
+
+/// Structural checks guaranteed by the driver, materialized membership, or subsequent fetches.
+#[derive(Clone, Copy)]
+pub(crate) struct Settled {
+    /// Required components present on every row, or fetched right after the filter.
+    covered: [u32; 2],
+    /// Rows come from archetypes that already satisfy every table term.
+    tables: bool,
+    /// Every structural term is settled, so only the change window is left.
+    terms: bool,
+}
+
+impl Settled {
+    /// For entities that no driver has vouched for.
+    pub(crate) const NOTHING: Self = Self {
+        covered: [u32::MAX; 2],
+        tables: false,
+        terms: false,
+    };
+
+    /// For ids that passed every structural term when they were collected.
+    pub(crate) const TERMS: Self = Self {
+        terms: true,
+        ..Self::NOTHING
+    };
+
+    /// Remaining predicate state, or `None` when only covered component fetches remain.
+    /// `tables` requires prefiltered archetypes; `temporal` enables the plan's change-window checks.
+    #[inline(always)]
+    pub(crate) fn open(
+        plan: &ResolvedPlan,
+        covered: [usize; 2],
+        tables: bool,
+        temporal: bool,
+    ) -> Option<Self> {
+        let settled = Self {
+            covered: covered.map(|index| index as u32),
+            tables,
+            terms: false,
+        };
+        let windowed = temporal && plan.windowed();
+        (windowed || !settled.settles_all(plan)).then_some(settled)
+    }
+
+    /// Kept out of [`Self::open`], so its answer never passes through memory. An iterator that
+    /// copies it from there right away would stall.
+    #[inline(never)]
+    fn settles_all(self, plan: &ResolvedPlan) -> bool {
+        plan.terms.iter().all(|term| self.settles(term))
+    }
+
+    fn settles(self, term: &Term) -> bool {
+        self.tables && term.table || term.wanted && self.covered.contains(&term.index)
+    }
+}
 
 pub(crate) fn entity_matches_structural(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
 ) -> bool {
-    if !world.is_alive(entity) {
-        return false;
-    }
-    for &index in &plan.required_indices {
-        if !world.entity_has_component(entity, index) {
-            return false;
-        }
-    }
-    for &index in &plan.without_indices {
-        if world.entity_has_component(entity, index) {
-            return false;
-        }
-    }
-    for &index in &plan.with_tag_indices {
-        if !world.entity_has_tag(entity, index) {
-            return false;
-        }
-    }
-    for &index in &plan.without_tag_indices {
-        if world.entity_has_tag(entity, index) {
-            return false;
-        }
-    }
-    true
+    world.is_alive(entity) && row_matches(world, entity, plan, Settled::NOTHING, None)
 }
 
-pub(crate) fn entity_matches_structural_with_covered(
+/// Tests unsettled structural terms and the optional change window for a known-live entity.
+/// Covered required components must be guaranteed by the source or fetched before yielding.
+#[inline(always)]
+pub(crate) fn row_matches(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
-    covered_required: &[usize],
+    settled: Settled,
+    window: Option<Window>,
 ) -> bool {
-    if !world.is_alive(entity) {
-        return false;
-    }
-    for &index in &plan.required_indices {
-        if !covered_required.contains(&index) && !world.entity_has_component(entity, index) {
-            return false;
-        }
-    }
-    for &index in &plan.without_indices {
-        if world.entity_has_component(entity, index) {
-            return false;
-        }
-    }
-    for &index in &plan.with_tag_indices {
-        if !world.entity_has_tag(entity, index) {
-            return false;
-        }
-    }
-    for &index in &plan.without_tag_indices {
-        if world.entity_has_tag(entity, index) {
-            return false;
-        }
-    }
-    true
+    let mut terms = plan.terms.iter();
+    (settled.terms
+        || terms.all(|term| settled.settles(term) || world.entity_satisfies(entity, term)))
+        && window.map_or(true, |(since, captured_now)| {
+            entity_matches_temporal(world, entity, plan, since, captured_now)
+        })
+}
+
+/// [`row_matches`] for a lazy iterator. Inlined there, its setup would also slow every poll of a
+/// query that has nothing left to test. Borrows its arguments so that such a query never loads them.
+#[inline(never)]
+pub(crate) fn polled_row_matches(
+    world: &World,
+    entity: EntityId,
+    plan: &ResolvedPlan,
+    settled: &Settled,
+    window: &Window,
+) -> bool {
+    row_matches(world, entity, plan, *settled, Some(*window))
 }
 
 pub(crate) fn entity_matches(
@@ -77,12 +111,12 @@ pub(crate) fn entity_matches(
     since: ChangeTick,
     captured_now: ChangeTick,
 ) -> bool {
-    if !entity_matches_structural(world, entity, plan) {
-        return false;
-    }
-    entity_matches_temporal(world, entity, plan, since, captured_now)
+    entity_matches_structural(world, entity, plan)
+        && entity_matches_temporal(world, entity, plan, since, captured_now)
 }
 
+/// Matches any selected tick in `(since, captured_now]`. Plans may request added
+/// or changed ticks, never both. These ticks are independent of lifecycle channels.
 pub(crate) fn entity_matches_temporal(
     world: &World,
     entity: EntityId,
@@ -113,20 +147,6 @@ pub(crate) fn entity_matches_temporal(
         return false;
     }
     true
-}
-
-pub(crate) fn entity_matches_with_covered(
-    world: &World,
-    entity: EntityId,
-    plan: &ResolvedPlan,
-    since: ChangeTick,
-    captured_now: ChangeTick,
-    covered_required: &[usize],
-) -> bool {
-    if !entity_matches_structural_with_covered(world, entity, plan, covered_required) {
-        return false;
-    }
-    entity_matches_temporal(world, entity, plan, since, captured_now)
 }
 
 pub(crate) fn validate_exact_ids(world: &World, plan: &ResolvedPlan) -> Result<(), QueryError> {
@@ -199,10 +219,11 @@ mod tests {
             traversal: TraversalSource::Sparse {
                 component_index: primary,
             },
-            required_indices: alloc::vec![primary],
-            without_indices: alloc::vec![],
-            with_tag_indices: alloc::vec![],
-            without_tag_indices: alloc::vec![],
+            terms: alloc::vec![Term {
+                index: primary as u32,
+                table: false,
+                wanted: true
+            }],
             added_indices: alloc::vec![],
             changed_indices: alloc::vec![],
             exact_id_policy: None,
@@ -336,72 +357,57 @@ mod tests {
 
         let marker = world.component_index::<Marker>().expect("marker index");
         let other = world.component_index::<Other>().expect("other index");
+        let term = |index: usize, wanted| Term {
+            index: index as u32,
+            table: false,
+            wanted,
+        };
+        let both = Settled {
+            covered: [marker as u32, other as u32],
+            tables: false,
+            terms: false,
+        };
+        let marker_only = Settled {
+            covered: [marker as u32; 2],
+            tables: false,
+            terms: false,
+        };
         let mut plan = sparse_plan(marker);
-        plan.required_indices.push(other);
-        plan.with_tag_indices.push(required_tag.index());
-        plan.without_tag_indices.push(blocked_tag.index());
+        assert!(Settled::open(&plan, [marker; 2], false, true).is_none());
+        plan.terms.push(term(other, true));
+        assert!(Settled::open(&plan, [marker; 2], false, true).is_some());
+        assert!(Settled::open(&plan, [marker, other], false, true).is_none());
+        plan.terms.push(term(required_tag.index(), true));
+        plan.terms.push(term(blocked_tag.index(), false));
 
-        assert!(entity_matches_structural_with_covered(
-            &world,
-            entity,
-            &plan,
-            &[marker, other],
-        ));
-        assert!(!entity_matches_structural_with_covered(
-            &world,
-            entity,
-            &plan,
-            &[marker],
-        ));
+        assert!(row_matches(&world, entity, &plan, both, None));
+        assert!(!row_matches(&world, entity, &plan, marker_only, None));
         world
             .remove_tag(entity, &required_tag)
             .expect("remove required");
-        assert!(!entity_matches_structural_with_covered(
-            &world,
-            entity,
-            &plan,
-            &[marker, other],
-        ));
+        assert!(!row_matches(&world, entity, &plan, both, None));
         world
             .add_tag(entity, &required_tag)
             .expect("restore required");
         world.add_tag(entity, &blocked_tag).expect("blocked tag");
-        assert!(!entity_matches_with_covered(
-            &world,
-            entity,
-            &plan,
-            ChangeTick::ZERO,
-            world.change_tick(),
-            &[marker, other],
-        ));
+        let window = Some((ChangeTick::ZERO, world.change_tick()));
+        assert!(!row_matches(&world, entity, &plan, both, window));
         world.remove_tag(entity, &blocked_tag).expect("unblock");
-        plan.without_indices.push(other);
+        plan.terms.push(term(other, false));
         world.insert(entity, Other).expect("other");
-        assert!(!entity_matches_structural_with_covered(
-            &world,
-            entity,
-            &plan,
-            &[marker, other],
-        ));
+        assert!(!row_matches(&world, entity, &plan, both, None));
 
+        let plan = sparse_plan(marker);
+        assert!(entity_matches_structural(&world, entity, &plan));
         let stale = entity.with_generation(entity.generation().wrapping_add(1));
-        assert!(!entity_matches_structural_with_covered(
-            &world,
-            stale,
-            &plan,
-            &[marker, other],
-        ));
+        assert!(!entity_matches_structural(&world, stale, &plan));
         let reserved = world
             .commands()
             .expect("commands")
             .spawn()
             .expect("reserve");
-        assert!(!entity_matches_structural_with_covered(
-            &world,
-            reserved,
-            &plan,
-            &[marker, other],
-        ));
+        assert_eq!(world.allocator.row_entity(entity.slot()), entity);
+        assert!(!entity_matches_structural(&world, reserved, &plan));
     }
 
     #[test]

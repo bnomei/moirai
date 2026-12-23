@@ -2,10 +2,13 @@
 //!
 //! `entity.slot()` maps through `sparse` into parallel `dense`, `data`, `added`, and `changed`
 //! vectors so queries can scan populations without walking empty slots.
+//! Membership is slot-only: World validates ownership and generation before direct access,
+//! and removes rows before slot reuse. Dense rows may move on any removal.
 
 use alloc::vec::Vec;
 
 use crate::entity::EntityId;
+use crate::storage::table::Cells;
 use crate::time::ChangeTick;
 
 // The allocator never issues slot u32::MAX. With at most one row per slot,
@@ -49,12 +52,23 @@ impl<T> SparseSet<T> {
         &self.dense
     }
 
+    /// The dense rows: the slot of each, with its value and changed tick.
+    pub(crate) fn rows_mut(&mut self) -> (&[u32], Cells<'_, T>) {
+        (&self.dense, Cells::new(&mut self.data, &mut self.changed))
+    }
+
     pub fn dense_slot(&self, index: usize) -> Option<u32> {
         self.dense.get(index).copied()
     }
 
-    pub fn dense_value(&self, index: usize) -> Option<&T> {
-        self.data.get(index)
+    pub(crate) fn values(&self) -> &[T] {
+        &self.data
+    }
+
+    /// Looks up a populated slot without validating its entity generation.
+    pub(crate) fn at_slot(&self, slot: u32) -> Option<&T> {
+        // NO_ROW is past the end of every store, so one bounds check rejects it too.
+        self.data.get(*self.sparse.get(slot as usize)? as usize)
     }
 
     pub fn dense_index(&self, entity: EntityId) -> Option<usize> {
@@ -95,8 +109,10 @@ impl<T> SparseSet<T> {
         self.data.get(dense_idx)
     }
 
-    pub(crate) fn value_and_changed_mut(&mut self, entity: EntityId) -> Option<(&mut T, &mut u64)> {
-        let index = self.dense_index(entity)?;
+    /// Borrows a slot's value and changed tick without stamping it or validating generation.
+    pub(crate) fn slot_mut(&mut self, slot: u32) -> Option<(&mut T, &mut u64)> {
+        // NO_ROW is past the end of every store, so one bounds check rejects it too.
+        let index = *self.sparse.get(slot as usize)? as usize;
         Some((self.data.get_mut(index)?, &mut self.changed[index]))
     }
 
@@ -111,6 +127,8 @@ impl<T> SparseSet<T> {
             .is_some_and(|dense_idx| dense_idx < self.dense.len())
     }
 
+    /// Detaches a slot's value and repairs dense membership and ticks before returning it.
+    /// Dropping the returned value may unwind without leaving the set partly removed.
     pub fn remove(&mut self, entity: EntityId) -> Option<T> {
         let slot = entity.slot() as usize;
         let dense_idx = self.dense_index(entity)?;

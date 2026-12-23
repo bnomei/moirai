@@ -1,7 +1,9 @@
 //! Change-detection cursor bound to one query spec and world owner.
 //!
-//! Records the last [`ChangeTick`] observed by a successful
-//! added/changed traversal. Typed iterators commit the cursor only after full exhaustion.
+//! Records the captured upper [`ChangeTick`] of a completed traversal. Typed iterators commit
+//! only on exhaustion; successful mutation traversals commit their pre-traversal tick so that
+//! callback writes remain visible to the next window. Partial reads and failed mutations do not
+//! advance the cursor.
 
 use crate::query::QueryError;
 use crate::time::ChangeTick;
@@ -24,7 +26,7 @@ impl QueryCursor {
         Ok(Self::from_start(world, fingerprint))
     }
 
-    /// Opens a window ending at the world's current change tick for a single-component query.
+    /// Sets the lower bound to the world's current change tick for a single-component query.
     pub fn from_spec_now<T: 'static>(
         world: &mut crate::world::World,
         spec: &crate::query::QuerySpec,
@@ -42,7 +44,7 @@ impl QueryCursor {
         Ok(Self::from_start(world, plan.fingerprint))
     }
 
-    /// Opens a window ending at the world's current change tick for a two-component query.
+    /// Sets the lower bound to the world's current change tick for a two-component query.
     pub fn from_spec2_now<A: 'static, B: 'static>(
         world: &mut crate::world::World,
         spec: &crate::query::QuerySpec,
@@ -144,7 +146,6 @@ mod tests {
         let mut query = world.query::<Position>(&spec, params).expect("query");
         assert!(query.next().is_some());
         assert!(query.next().is_none());
-        drop(query);
         assert!(cursor.since().raw() > 0);
     }
 
@@ -167,7 +168,6 @@ mod tests {
         let params = QueryParams::new().cursor(&mut cursor);
         let mut query = world.query::<Position>(&spec, params).expect("query");
         let _ = query.next();
-        drop(query);
         assert_eq!(cursor.since(), before);
     }
 

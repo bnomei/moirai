@@ -1,7 +1,7 @@
 //! Deterministic ECS schedule: stages, systems, conditions, and deferred flush policy.
 //!
 //! Authoring flows through [`ScheduleBuilder`] into a compiled [`Schedule`] that
-//! [`crate::App`] executes with per-pass condition cursors and set gates. Build-time
+//! [`crate::App`] executes with persistent condition cursors and per-stage set gates. Build-time
 //! validation covers ordering, event roles, flush modes, and world-lease attachment;
 //! runtime faults surface as structured stage/system fault records.
 
@@ -23,29 +23,20 @@ pub use stage::StageId;
 pub use system::{FlushMode, System, SystemId, SystemInitContext, SystemSet};
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::any::TypeId;
 use core::ops::Range;
 
 use crate::operation::StageOperation;
 use crate::schedule::compiled::CompiledSchedule;
 use crate::schedule::owner::ScheduleOwner;
-use crate::time::{ChangeTick, FixedStep};
+use crate::time::FixedStep;
 use crate::world::World;
 
-/// Per-pass scratch for condition cursors, set gates, and fixed-step indices.
+/// Reusable execution scratch for stage-local set gates and current fixed-step metadata.
+/// Temporal cursors live in each [`Condition`], not in this cache.
 pub(crate) struct RunContext {
     pub(crate) fixed_step: Option<FixedStep>,
-    resource_added_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    resource_changed_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    state_transition_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    state_pending_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    set_resource_added_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    set_resource_changed_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    set_state_transition_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
-    set_state_pending_cursors: BTreeMap<(usize, TypeId), ChangeTick>,
     set_gate_cache: Vec<Option<bool>>,
 }
 
@@ -57,14 +48,6 @@ impl RunContext {
     pub(crate) fn with_set_capacity(set_count: usize) -> Self {
         Self {
             fixed_step: None,
-            resource_added_cursors: BTreeMap::new(),
-            resource_changed_cursors: BTreeMap::new(),
-            state_transition_cursors: BTreeMap::new(),
-            state_pending_cursors: BTreeMap::new(),
-            set_resource_added_cursors: BTreeMap::new(),
-            set_resource_changed_cursors: BTreeMap::new(),
-            set_state_transition_cursors: BTreeMap::new(),
-            set_state_pending_cursors: BTreeMap::new(),
             set_gate_cache: vec![None; set_count],
         }
     }
@@ -82,166 +65,6 @@ impl RunContext {
 
     pub(crate) fn set_gate_cached(&self, set_index: usize) -> Option<bool> {
         self.set_gate_cache.get(set_index).copied().flatten()
-    }
-
-    pub(crate) fn resource_added_cursor(&self, system_index: usize, type_id: TypeId) -> ChangeTick {
-        self.resource_added_cursors
-            .get(&(system_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn resource_changed_cursor(
-        &self,
-        system_index: usize,
-        type_id: TypeId,
-    ) -> ChangeTick {
-        self.resource_changed_cursors
-            .get(&(system_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn state_transition_cursor(
-        &self,
-        system_index: usize,
-        type_id: TypeId,
-    ) -> ChangeTick {
-        self.state_transition_cursors
-            .get(&(system_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn state_pending_cursor(&self, system_index: usize, type_id: TypeId) -> ChangeTick {
-        self.state_pending_cursors
-            .get(&(system_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn set_resource_added_cursor(
-        &mut self,
-        system_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.resource_added_cursors
-            .insert((system_index, type_id), tick);
-    }
-
-    pub(crate) fn set_resource_changed_cursor(
-        &mut self,
-        system_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.resource_changed_cursors
-            .insert((system_index, type_id), tick);
-    }
-
-    pub(crate) fn set_state_transition_cursor(
-        &mut self,
-        system_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.state_transition_cursors
-            .insert((system_index, type_id), tick);
-    }
-
-    pub(crate) fn set_state_pending_cursor(
-        &mut self,
-        system_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.state_pending_cursors
-            .insert((system_index, type_id), tick);
-    }
-
-    pub(crate) fn set_resource_added_cursor_for_set(
-        &mut self,
-        set_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.set_resource_added_cursors
-            .insert((set_index, type_id), tick);
-    }
-
-    pub(crate) fn set_resource_changed_cursor_for_set(
-        &mut self,
-        set_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.set_resource_changed_cursors
-            .insert((set_index, type_id), tick);
-    }
-
-    pub(crate) fn set_state_transition_cursor_for_set(
-        &mut self,
-        set_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.set_state_transition_cursors
-            .insert((set_index, type_id), tick);
-    }
-
-    pub(crate) fn resource_added_cursor_for_set(
-        &self,
-        set_index: usize,
-        type_id: TypeId,
-    ) -> ChangeTick {
-        self.set_resource_added_cursors
-            .get(&(set_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn resource_changed_cursor_for_set(
-        &self,
-        set_index: usize,
-        type_id: TypeId,
-    ) -> ChangeTick {
-        self.set_resource_changed_cursors
-            .get(&(set_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn state_transition_cursor_for_set(
-        &self,
-        set_index: usize,
-        type_id: TypeId,
-    ) -> ChangeTick {
-        self.set_state_transition_cursors
-            .get(&(set_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn state_pending_cursor_for_set(
-        &self,
-        set_index: usize,
-        type_id: TypeId,
-    ) -> ChangeTick {
-        self.set_state_pending_cursors
-            .get(&(set_index, type_id))
-            .copied()
-            .unwrap_or(ChangeTick::ZERO)
-    }
-
-    pub(crate) fn set_state_pending_cursor_for_set(
-        &mut self,
-        set_index: usize,
-        type_id: TypeId,
-        tick: ChangeTick,
-    ) {
-        self.set_state_pending_cursors
-            .insert((set_index, type_id), tick);
     }
 }
 

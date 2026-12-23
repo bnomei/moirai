@@ -85,6 +85,7 @@ impl<'world> SystemInitContext<'world> {
     }
 
     /// Persistent component-added lifecycle reader for this system.
+    /// Returns [`WorldError::ComponentLifecycleEventsDisabled`] if `T` opted out.
     pub fn on_add_reader<T: 'static>(
         &mut self,
         start: EventReaderStart,
@@ -93,6 +94,7 @@ impl<'world> SystemInitContext<'world> {
     }
 
     /// Persistent component-removed lifecycle reader for this system.
+    /// Returns [`WorldError::ComponentLifecycleEventsDisabled`] if `T` opted out.
     pub fn on_remove_reader<T: 'static>(
         &mut self,
         start: EventReaderStart,
@@ -382,12 +384,14 @@ impl System {
     }
 
     /// Declares that this system consumes the added lifecycle channel for `T`.
+    /// Schedule construction fails if lifecycle events are disabled for `T`.
     pub fn consumes_on_add<T: 'static>(mut self) -> Self {
         self.push_event_role::<T>(EventRoleKind::ConsumesOnAdd);
         self
     }
 
     /// Declares that this system consumes the removed lifecycle channel for `T`.
+    /// Schedule construction fails if lifecycle events are disabled for `T`.
     pub fn consumes_on_remove<T: 'static>(mut self) -> Self {
         self.push_event_role::<T>(EventRoleKind::ConsumesOnRemove);
         self

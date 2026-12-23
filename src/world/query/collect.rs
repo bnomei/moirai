@@ -1,4 +1,8 @@
 //! Collect query entity ids from sparse, table, archetype, and exact-id sources.
+//!
+//! Structural materialization omits added/changed checks; windowed collection applies them before
+//! storing ids. Both preserve traversal order without sorting: sparse dense rows, archetype rows,
+//! allocator entity order, or the caller's exact-id order.
 
 use alloc::vec::Vec;
 
@@ -7,8 +11,7 @@ use crate::time::ChangeTick;
 use crate::world::World;
 
 use super::filter::{
-    entity_matches, entity_matches_structural, entity_matches_structural_with_covered,
-    entity_matches_with_covered,
+    entity_matches_structural, entity_matches_temporal, row_matches, Settled, Window,
 };
 use super::plan::{ResolvedPlan, TraversalSource};
 
@@ -17,52 +20,7 @@ pub(crate) fn collect_query1_structural_members(
     plan: &ResolvedPlan,
 ) -> Vec<EntityId> {
     let mut out = Vec::new();
-    match &plan.traversal {
-        TraversalSource::All => {
-            world.collect_live_entities(&mut out);
-            out.retain(|&entity| entity_matches_structural(world, entity, plan));
-        }
-        TraversalSource::Sparse { component_index } => {
-            if let Some(slots) = world.sparse_dense_slots(*component_index) {
-                for &slot in slots {
-                    let entity = world.entity_from_slot(slot);
-                    if entity_matches_structural_with_covered(
-                        world,
-                        entity,
-                        plan,
-                        core::slice::from_ref(component_index),
-                    ) {
-                        out.push(entity);
-                    }
-                }
-            }
-        }
-        TraversalSource::Table { component_index } => {
-            for archetype in world
-                .archetypes
-                .archetypes_with_component(*component_index as u32)
-            {
-                for &slot in world.archetype_entity_slots(archetype) {
-                    let entity = world.entity_from_slot(slot);
-                    if entity_matches_structural_with_covered(
-                        world,
-                        entity,
-                        plan,
-                        core::slice::from_ref(component_index),
-                    ) {
-                        out.push(entity);
-                    }
-                }
-            }
-        }
-        TraversalSource::Exact { ids } => {
-            for &entity in ids.ordered().iter() {
-                if entity_matches_structural(world, entity, plan) {
-                    out.push(entity);
-                }
-            }
-        }
-    }
+    collect_rows(world, plan, None, &mut out);
     out
 }
 
@@ -85,54 +43,58 @@ pub(crate) fn collect_query1_entities_into(
     out: &mut Vec<EntityId>,
 ) {
     out.clear();
+    collect_rows(world, plan, Some((since, captured_now)), out);
+}
+
+fn collect_rows(
+    world: &World,
+    plan: &ResolvedPlan,
+    window: Option<Window>,
+    out: &mut Vec<EntityId>,
+) {
     match &plan.traversal {
-        TraversalSource::All => {
-            world.collect_live_entities(out);
-            out.retain(|&entity| entity_matches(world, entity, plan, since, captured_now));
-        }
-        TraversalSource::Sparse { component_index } => {
-            if let Some(slots) = world.sparse_dense_slots(*component_index) {
-                for &slot in slots {
-                    let entity = world.entity_from_slot(slot);
-                    if entity_matches_with_covered(
-                        world,
-                        entity,
-                        plan,
-                        since,
-                        captured_now,
-                        core::slice::from_ref(component_index),
-                    ) {
-                        out.push(entity);
-                    }
-                }
+        TraversalSource::All => out.extend(
+            world
+                .entity_ids()
+                .filter(|&entity| row_matches(world, entity, plan, Settled::NOTHING, window)),
+        ),
+        &TraversalSource::Sparse { component_index } => {
+            if let Some(slots) = world.sparse_dense_slots(component_index) {
+                let open = Settled::open(plan, [component_index; 2], false, window.is_some());
+                collect_run(world, plan, slots, open, window, out);
             }
         }
-        TraversalSource::Table { component_index } => {
-            for slots in world
-                .archetypes
-                .entity_slot_slices_with_component(*component_index as u32)
-            {
-                for &slot in slots {
-                    let entity = world.entity_from_slot(slot);
-                    if entity_matches_with_covered(
-                        world,
-                        entity,
-                        plan,
-                        since,
-                        captured_now,
-                        core::slice::from_ref(component_index),
-                    ) {
-                        out.push(entity);
-                    }
-                }
+        &TraversalSource::Table { component_index } => {
+            let open = Settled::open(plan, [component_index; 2], true, window.is_some());
+            for slots in world.archetypes.runs(&plan.terms) {
+                collect_run(world, plan, slots, open, window, out);
             }
         }
         TraversalSource::Exact { ids } => {
-            for &entity in ids.ordered().iter() {
-                if entity_matches(world, entity, plan, since, captured_now) {
-                    out.push(entity);
-                }
-            }
+            out.extend(ids.ordered().iter().copied().filter(|&entity| {
+                entity_matches_structural(world, entity, plan)
+                    && window.map_or(true, |(since, captured_now)| {
+                        entity_matches_temporal(world, entity, plan, since, captured_now)
+                    })
+            }))
+        }
+    }
+}
+
+#[inline(always)]
+fn collect_run(
+    world: &World,
+    plan: &ResolvedPlan,
+    slots: &[u32],
+    open: Option<Settled>,
+    window: Option<Window>,
+    out: &mut Vec<EntityId>,
+) {
+    for entity in slots.iter().map(|&slot| world.allocator.row_entity(slot)) {
+        if open.map_or(true, |settled| {
+            row_matches(world, entity, plan, settled, window)
+        }) {
+            out.push(entity);
         }
     }
 }
@@ -198,10 +160,7 @@ mod tests {
             traversal: TraversalSource::Sparse {
                 component_index: 99,
             },
-            required_indices: Vec::new(),
-            without_indices: Vec::new(),
-            with_tag_indices: Vec::new(),
-            without_tag_indices: Vec::new(),
+            terms: alloc::vec![],
             added_indices: Vec::new(),
             changed_indices: Vec::new(),
             exact_id_policy: None,
@@ -286,10 +245,7 @@ mod tests {
             primary_index: 0,
             primary_is_table: false,
             traversal: TraversalSource::Sparse { component_index: 0 },
-            required_indices: Vec::new(),
-            without_indices: Vec::new(),
-            with_tag_indices: Vec::new(),
-            without_tag_indices: Vec::new(),
+            terms: alloc::vec![],
             added_indices: Vec::new(),
             changed_indices: Vec::new(),
             exact_id_policy: None,

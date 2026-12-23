@@ -2,6 +2,53 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.4.0 — 2026-12-23
+
+### Added
+
+- `WorldBuilder::component_lifecycle_events` sets the default for subsequent component and
+  tag registrations. Notifications remain enabled by default. Override both add and remove
+  channels with `ComponentOptions::with_lifecycle_events`, including for untyped tags via
+  `WorldBuilder::register_tag_with_options`.
+- Readers and declared system consumers report `WorldError::ComponentLifecycleEventsDisabled`
+  and `BuildError::ComponentLifecycleEventsDisabled`, respectively, when the registered
+  component has no lifecycle channels. Query tracking and ordinary events are unchanged.
+
+### Fixed
+
+- `DenseEntityScratch` keeps values at higher slots when a lower slot is accessed. Previously,
+  inserting or reusing a lower slot could discard values, leave `len()` stale, and cause a
+  later cleanup to panic.
+- A component destructor that panics during despawn or deferred removal no longer leaves
+  table columns out of sync. Deferred removal updates query membership and lifecycle readers
+  before dropping the removed value.
+
+### Changed
+
+- Prepared queries reuse resolved columns and skip filters already satisfied by the storage
+  layout. Mutations can visit rows directly when they need no further filtering or ID preflight.
+- Schedule conditions keep their own change cursors and reuse resource slots. The runner
+  skips building diagnostic events when no observer is listening.
+- Worlds with at least 16 registered resource types build a type index. Smaller registries
+  keep a linear scan. Deferred commands also reuse the component registry's type index.
+- Despawn tracks candidate sparse stores per entity, and table moves avoid copying the
+  archetype signature on every transition.
+
+### Host benchmarks
+
+The [performance table](README.md#performance) compares fresh builds of both versions on one
+x86-64 Linux core using Rust 1.100.1, the default Cargo bench profile and default features.
+Each time is the median of 15 run medians, alternating version order, with Divan's OS timer,
+40 samples per run and two iterations per sample. These timings measure individual operations,
+not device frame rates. The 0.3.0 column comes from this run, not the earlier release's host.
+
+- `queries`: `exact_id_query_construction` (256), `exact_id_query_full_exhaustion` (1 and 256)
+  and `query2_empty_warm_plan` (zero extra selectors).
+- `consumer_hot_paths`: `asteroid_movement_collision_steady` (no churn) and
+  `grass_scheduled_fixed_cadence_with_local_cache` (period 1, phase 0). Both use two sparse
+  components and all 1,024 entities. The grass workload includes the effect of retaining
+  cached coefficients that 0.3.0 could discard.
+
 ## 0.3.0 — 2026-12-11
 
 ### Performance

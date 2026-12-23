@@ -8,6 +8,7 @@ use core::any::Any;
 
 use crate::entity::EntityId;
 use crate::storage::sparse::SparseSet;
+use crate::storage::table::Cells;
 use crate::time::ChangeTick;
 
 /// Sparse storage operations visible to the world without monomorphizing over `T`.
@@ -44,8 +45,12 @@ impl<T: 'static> TypedSparseStorage<T> {
         self.set.get(entity)
     }
 
-    pub(crate) fn value_and_changed_mut(&mut self, entity: EntityId) -> Option<(&mut T, &mut u64)> {
-        self.set.value_and_changed_mut(entity)
+    pub(crate) fn slot_mut(&mut self, slot: u32) -> Option<(&mut T, &mut u64)> {
+        self.set.slot_mut(slot)
+    }
+
+    pub(crate) fn rows_mut(&mut self) -> (&[u32], Cells<'_, T>) {
+        self.set.rows_mut()
     }
 
     pub fn get_mut_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> Option<&mut T> {
@@ -60,12 +65,12 @@ impl<T: 'static> TypedSparseStorage<T> {
         self.set.len()
     }
 
-    pub fn dense_slots(&self) -> &[u32] {
-        self.set.dense_slots()
+    pub(crate) fn values(&self) -> &[T] {
+        self.set.values()
     }
 
-    pub fn dense_value(&self, index: usize) -> Option<&T> {
-        self.set.dense_value(index)
+    pub(crate) fn at_slot(&self, slot: u32) -> Option<&T> {
+        self.set.at_slot(slot)
     }
 
     pub fn added_tick(&self, entity: EntityId) -> Option<ChangeTick> {
@@ -198,6 +203,35 @@ impl ErasedSparseStorage for TagSparseStorage {
     }
 }
 
+/// Conservative candidate sparse-store indices for one entity slot, including tags.
+/// Low indices have individual bits; all indices at or above the final bit share that bit.
+/// Insertions must be recorded, but removals leave bits set until allocator slot recycling.
+/// Candidates can therefore include absent components and unrelated high-index stores;
+/// callers must consult actual store membership before emitting lifecycle notifications.
+#[derive(Clone, Copy)]
+pub(crate) struct StoreSet(usize);
+
+impl StoreSet {
+    pub const EMPTY: Self = Self(0);
+    const SHARED: usize = usize::BITS as usize - 1;
+
+    pub fn insert(&mut self, index: usize) {
+        self.0 |= 1 << index.min(Self::SHARED);
+    }
+
+    /// Candidate indices below the store count `len`, in ascending order, without duplicates.
+    pub fn indices(self, len: usize) -> impl Iterator<Item = usize> {
+        let mut next = 0;
+        core::iter::from_fn(move || {
+            let rest = self.0 >> next.min(Self::SHARED);
+            // Past the last single bit, `rest` is the shared bit and names every index.
+            let index = next + rest.trailing_zeros() as usize;
+            next = index + 1;
+            (rest != 0 && index < len).then_some(index)
+        })
+    }
+}
+
 /// Registry-selected sparse storage variant for one component index.
 pub(crate) enum SparseStore {
     /// Zero-sized tag marker population.
@@ -323,7 +357,7 @@ mod tests {
         let typed = store.typed_mut::<i32>().expect("typed");
         typed.insert_with_tick(entity(1), 7, tick);
         *typed.get_mut_with_tick(entity(1), tick).expect("mut") = 9;
-        assert_eq!(typed.dense_value(0), Some(&9));
+        assert_eq!(typed.values().first(), Some(&9));
         assert_eq!(store.sparse_added_tick(entity(1)), Some(tick));
         assert_eq!(store.sparse_changed_tick(entity(1)), Some(tick));
         store.remove_entity(entity(1));

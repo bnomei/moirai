@@ -114,28 +114,39 @@ impl TraversalSource {
     }
 }
 
-/// Normalized structural query plan with traversal driver and filter indices.
+/// Presence (`wanted`) or absence of a component or tag, with storage resolved at plan time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Term {
+    pub index: u32,
+    pub table: bool,
+    pub wanted: bool,
+}
+
+/// Normalized structural terms and temporal filter indices with a physical traversal driver.
+/// The fingerprint identifies query semantics, so Q2 driver reselection does not invalidate cursors.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedPlan {
     pub fingerprint: u64,
     pub primary_index: usize,
     pub primary_is_table: bool,
     pub traversal: TraversalSource,
-    pub required_indices: Vec<usize>,
-    pub without_indices: Vec<usize>,
-    pub with_tag_indices: Vec<usize>,
-    pub without_tag_indices: Vec<usize>,
+    pub terms: Vec<Term>,
     pub added_indices: Vec<usize>,
     pub changed_indices: Vec<usize>,
     pub exact_id_policy: Option<ExactIdPolicy>,
 }
 
 impl ResolvedPlan {
+    /// Whether rows must also have been added or changed within the caller's window.
+    pub(crate) fn windowed(&self) -> bool {
+        !(self.added_indices.is_empty() && self.changed_indices.is_empty())
+    }
+
     pub(crate) fn empty_temporal_window(
         &self,
         since: crate::time::ChangeTick,
         now: crate::time::ChangeTick,
     ) -> bool {
-        since >= now && (!self.added_indices.is_empty() || !self.changed_indices.is_empty())
+        since >= now && self.windowed()
     }
 }

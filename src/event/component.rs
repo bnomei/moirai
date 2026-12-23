@@ -1,7 +1,7 @@
 //! Component lifecycle event payloads and per-component channel wiring.
 //!
-//! Each registered component index receives paired [`ComponentAdded`] and [`ComponentRemoved`]
-//! channels emitted after successful structural commits.
+//! Enabled components have paired [`ComponentAdded`] and [`ComponentRemoved`] channels.
+//! Disabled indices have no channels, including holes before later enabled components.
 
 use alloc::vec::Vec;
 

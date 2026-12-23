@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 
 use super::EntityId;
+use crate::storage::StoreSet;
 
 const INITIAL_GENERATION: u32 = 1;
 
@@ -23,6 +24,9 @@ pub(crate) struct EntityAllocator {
     owner: u32,
     generations: Vec<u32>,
     states: Vec<SlotState>,
+    /// Conservative sparse-store membership for each slot, including tags. Bits survive
+    /// component removal and are cleared only when the slot is recycled or retired.
+    stores: Vec<StoreSet>,
     free: Vec<u32>,
     next: u32,
     live_count: u32,
@@ -59,6 +63,7 @@ impl EntityAllocator {
             owner,
             generations: Vec::new(),
             states: Vec::new(),
+            stores: Vec::new(),
             free: Vec::new(),
             next: 0,
             live_count: 0,
@@ -131,6 +136,21 @@ impl EntityAllocator {
         )
     }
 
+    /// Reconstructs the live handle for a slot taken from component storage.
+    ///
+    /// The caller must supply a populated storage slot, not an arbitrary or reserved slot.
+    /// World despawn removes component rows before recycling their owning slot; if a component
+    /// destructor unwinds, the slot remains live and any remaining rows keep the same generation.
+    #[inline]
+    pub(crate) fn row_entity(&self, slot: u32) -> EntityId {
+        debug_assert_eq!(self.states[slot as usize], SlotState::Live);
+        let generation = self
+            .generations
+            .get(slot as usize)
+            .map_or(0, |&found| found);
+        EntityId::from_owned_parts(self.owner, slot, generation)
+    }
+
     pub fn is_reserved(&self, id: EntityId) -> bool {
         if id.owner() != self.owner {
             return false;
@@ -168,10 +188,26 @@ impl EntityAllocator {
         self.next = self.next.checked_add(1).expect("slot index overflow");
         self.generations.push(INITIAL_GENERATION);
         self.states.push(state);
+        self.stores.push(StoreSet::EMPTY);
         (slot, INITIAL_GENERATION)
     }
 
+    /// Records a candidate sparse store for a validated entity in this allocator.
+    ///
+    /// Every new sparse value or tag must be recorded before lifecycle notification or any
+    /// user destructor can unwind. Removal need not clear the bit: membership is conservative.
+    pub(crate) fn note_store(&mut self, id: EntityId, index: usize) {
+        self.stores[id.slot() as usize].insert(index);
+    }
+
+    /// Candidate sparse stores for a validated entity; callers must check actual membership.
+    /// Table membership is tracked separately by archetype location.
+    pub(crate) fn stores(&self, id: EntityId) -> StoreSet {
+        self.stores[id.slot() as usize]
+    }
+
     fn recycle_slot(&mut self, slot: usize) -> Result<(), AllocatorError> {
+        self.stores[slot] = StoreSet::EMPTY;
         match self.generations[slot].checked_add(1) {
             Some(next_generation) => {
                 self.generations[slot] = next_generation;
@@ -224,10 +260,7 @@ impl EntityAllocator {
         Some((self.states[slot], generation))
     }
 
-    pub(crate) fn slot_capacity(&self) -> usize {
-        self.generations.len()
-    }
-
+    #[cfg(test)]
     pub(crate) fn generation_for_slot(&self, slot: usize) -> u32 {
         self.generations.get(slot).copied().unwrap_or(0)
     }

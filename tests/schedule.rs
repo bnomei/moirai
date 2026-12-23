@@ -247,6 +247,30 @@ fn event_role_guard_restores_idle_host_access_after_system_error() {
 }
 
 #[test]
+fn disabled_lifecycle_roles_fail_before_execution() {
+    for system in [
+        System::new("watch", stage::UPDATE, |_, _| {}).consumes_on_add::<u8>(),
+        System::new("watch", stage::UPDATE, |_, _| {}).consumes_on_remove::<u8>(),
+    ] {
+        let mut builder = AppBuilder::new();
+        builder
+            .world_builder()
+            .component_lifecycle_events(false)
+            .register_component::<u8>(ComponentOptions::sparse())
+            .unwrap();
+        builder.add_system(system).unwrap();
+        let Err(error) = builder.build() else {
+            panic!("disabled consumer compiled")
+        };
+        #[cfg(feature = "std")]
+        assert!(error.to_string().contains("watch"));
+        assert!(
+            matches!(error, BuildError::ComponentLifecycleEventsDisabled { system, component } if system == "watch" && component == "u8")
+        );
+    }
+}
+
+#[test]
 fn lifecycle_consumer_observes_events_after_structural_flush() {
     #[derive(Clone)]
     struct Health;
@@ -256,7 +280,8 @@ fn lifecycle_consumer_observes_events_after_structural_flush() {
     let mut builder = AppBuilder::new();
     builder
         .world_builder()
-        .register_component::<Health>(ComponentOptions::sparse())
+        .component_lifecycle_events(false)
+        .register_component::<Health>(ComponentOptions::sparse().with_lifecycle_events(true))
         .expect("component");
     builder
         .add_system(System::new("seed", stage::STARTUP, |world, _dt| {
@@ -848,21 +873,48 @@ fn set_run_if_gates_all_members_once_per_stage() {
 
 #[test]
 fn in_state_gates_execution() {
-    static RAN: AtomicU32 = AtomicU32::new(0);
-
+    let runs = Rc::new(RefCell::new(Vec::new()));
+    let record = |name: &'static str| {
+        let seen = Rc::clone(&runs);
+        System::new(name, stage::UPDATE, move |_, _| {
+            seen.borrow_mut().push(name)
+        })
+    };
+    let set = SystemSet::new("set");
     let mut builder = AppBuilder::new();
     builder.insert_state(1u8);
+    builder.register_set(set.clone()).expect("set");
     builder
-        .add_system(
-            System::new("gate", stage::UPDATE, |_world, _dt| {
-                RAN.fetch_add(1, Ordering::SeqCst);
-            })
-            .run_if(Condition::in_state(2u8)),
-        )
-        .expect("add");
+        .set_run_if(&set, Condition::in_state(2u8))
+        .expect("set gate");
+    for system in [
+        record("one").run_if(Condition::in_state(1u8)),
+        record("two").run_if(Condition::in_state(2u8)),
+        record("unregistered").run_if(Condition::in_state(1u16)),
+        record("member").in_set(&set),
+        apply::<u8>("apply", stage::UPDATE)
+            .after("one")
+            .after("two")
+            .after_set(&set),
+    ] {
+        builder.add_system(system).expect("system");
+    }
     let mut app = builder.build().expect("build");
-    app.update(1.0 / 60.0).expect("update");
-    assert_eq!(RAN.load(Ordering::SeqCst), 0);
+
+    for next in [2, 1] {
+        app.world_mut()
+            .resource_mut::<State<u8>>()
+            .unwrap()
+            .unwrap()
+            .request(next)
+            .expect("request");
+        app.update(0.0).expect("requested, applied after the gates");
+        app.update(0.0).expect("applied");
+    }
+    assert_eq!(
+        &*runs.borrow(),
+        &["one", "two", "member", "two", "member", "one"]
+    );
 }
 
 #[test]

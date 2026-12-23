@@ -492,11 +492,6 @@ impl ScheduleBuilder {
             .map(|(index, _)| index)
             .collect();
 
-        let system_enabled = compiled_systems
-            .iter()
-            .map(|system| system.enabled)
-            .collect();
-
         world.attach_execution_lease_with_locks(lease.downgrade(), required_resources);
 
         Ok(Schedule {
@@ -511,7 +506,6 @@ impl ScheduleBuilder {
                 fixed_config: self.fixed_config,
                 fixed_accumulator: FixedAccumulator::new(),
                 startup_complete: false,
-                system_enabled,
                 set_conditions,
                 cursor_range,
             },
@@ -571,9 +565,22 @@ fn validate_event_roles(
                 EventRoleKind::ConsumesOnAdd => world.lifecycle_event_id(role.type_id, true),
                 EventRoleKind::ConsumesOnRemove => world.lifecycle_event_id(role.type_id, false),
             }
-            .ok_or_else(|| BuildError::UnregisteredEventRole {
-                system: system.name.clone(),
-                event: String::from(role.type_name),
+            .ok_or_else(|| {
+                if matches!(
+                    role.kind,
+                    EventRoleKind::ConsumesOnAdd | EventRoleKind::ConsumesOnRemove
+                ) && world.registry_id_of_type(role.type_id).is_some()
+                {
+                    BuildError::ComponentLifecycleEventsDisabled {
+                        system: system.name.clone(),
+                        component: String::from(role.type_name),
+                    }
+                } else {
+                    BuildError::UnregisteredEventRole {
+                        system: system.name.clone(),
+                        event: String::from(role.type_name),
+                    }
+                }
             })?;
             let options = world
                 .event_options(&event_id)

@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 
+use crate::component::TypeDirectory;
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::time::ChangeTick;
 use crate::world::{Bundle, BundleWriter, FlushError, World, WorldError, WorldOwner};
@@ -22,6 +23,7 @@ pub(crate) struct CommandQueue {
     payloads: Vec<Payload>,
     owner: Option<WorldOwner>,
     components: Vec<(Option<TypeId>, bool)>,
+    directory: TypeDirectory,
     preflight_scratch: PreflightScratch,
 }
 
@@ -75,16 +77,24 @@ impl CommandQueue {
             payloads: Vec::new(),
             owner: None,
             components: Vec::new(),
+            directory: TypeDirectory::default(),
             preflight_scratch: PreflightScratch::default(),
         }
     }
 
-    pub(crate) fn configured(owner: WorldOwner, components: Vec<(Option<TypeId>, bool)>) -> Self {
+    /// Captures the world's sealed component schema for deferred writes. The
+    /// directory refers to positions in `components`, including gaps for untyped tags.
+    pub(crate) fn configured(
+        owner: WorldOwner,
+        components: Vec<(Option<TypeId>, bool)>,
+        directory: TypeDirectory,
+    ) -> Self {
         Self {
             ops: Vec::new(),
             payloads: Vec::new(),
             owner: Some(owner),
             components,
+            directory,
             preflight_scratch: PreflightScratch::default(),
         }
     }
@@ -121,18 +131,33 @@ impl CommandQueue {
             .unwrap_or(false)
     }
 
+    /// Probe the first few registrations directly before paying for a hash lookup.
+    /// Without a directory the scan must cover the entire schema.
+    fn component_index(&self, wanted: TypeId) -> Option<usize> {
+        let compared = if self.directory.is_empty() {
+            self.components.len()
+        } else {
+            4
+        };
+        self.components[..compared]
+            .iter()
+            .position(|(type_id, _)| *type_id == Some(wanted))
+            .or_else(|| {
+                self.directory
+                    .find(wanted, |index| self.components[index].0)
+            })
+    }
+
     pub(crate) fn enqueue_insert<T: 'static>(
         &mut self,
         entity: EntityId,
         value: T,
     ) -> Result<(), WorldError> {
-        let component_index = self
-            .components
-            .iter()
-            .position(|(type_id, _)| *type_id == Some(TypeId::of::<T>()))
-            .ok_or_else(|| WorldError::UnregisteredComponent {
+        let component_index = self.component_index(TypeId::of::<T>()).ok_or_else(|| {
+            WorldError::UnregisteredComponent {
                 name: String::from(core::any::type_name::<T>()),
-            })?;
+            }
+        })?;
         if self.components[component_index].1 {
             self.ops.push(CommandOp::InsertTag {
                 entity,
@@ -185,13 +210,11 @@ impl CommandQueue {
         &mut self,
         entity: EntityId,
     ) -> Result<(), WorldError> {
-        let component_index = self
-            .components
-            .iter()
-            .position(|(type_id, _)| *type_id == Some(TypeId::of::<T>()))
-            .ok_or_else(|| WorldError::UnregisteredComponent {
+        let component_index = self.component_index(TypeId::of::<T>()).ok_or_else(|| {
+            WorldError::UnregisteredComponent {
                 name: String::from(core::any::type_name::<T>()),
-            })?;
+            }
+        })?;
         self.ops.push(CommandOp::Remove {
             entity,
             component_index: component_index as u32,
@@ -817,6 +840,7 @@ mod tests {
         let mut queue = CommandQueue::configured(
             owner.clone(),
             vec![(Some(TypeId::of::<Health>()), false), (None, true)],
+            TypeDirectory::default(),
         );
 
         assert!(queue.owner().same(&owner));
@@ -855,8 +879,11 @@ mod tests {
             Err(WorldError::UnregisteredComponent { .. })
         ));
 
-        let mut typed_tag =
-            CommandQueue::configured(owner, vec![(Some(TypeId::of::<Marker>()), true)]);
+        let mut typed_tag = CommandQueue::configured(
+            owner,
+            vec![(Some(TypeId::of::<Marker>()), true)],
+            TypeDirectory::default(),
+        );
         typed_tag
             .enqueue_insert(entity, Marker)
             .expect("typed tag insert");

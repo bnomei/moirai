@@ -118,7 +118,11 @@ impl World {
             .collect();
         let owner_token = owner.token();
         Self {
-            command_queue: CommandQueue::configured(owner.clone(), command_components),
+            command_queue: CommandQueue::configured(
+                owner.clone(),
+                command_components,
+                registry.directory().clone(),
+            ),
             owner,
             allocator: EntityAllocator::with_owner(owner_token),
             registry,
@@ -321,9 +325,11 @@ impl World {
         self.world_tick = next_tick;
     }
 
-    /// Spawn an entity and write a [`Bundle`] in one checked transaction.
+    /// Spawns an entity and writes a [`Bundle`], rolling back on a returned write error.
     ///
-    /// Rolls back the entity allocation when bundle insertion fails.
+    /// Successful writes publish component-added notifications after the bundle finishes.
+    /// Rollback removes inserted components before freeing the slot; it is not an unwind guard
+    /// for a panicking bundle or component destructor.
     pub fn spawn_bundle<B: Bundle>(&mut self, bundle: B) -> Result<EntityId, WorldError> {
         let entity = self.spawn()?;
         self.lifecycle_events_suppressed = true;
@@ -380,6 +386,8 @@ impl World {
     /// Despawn `entity`, removing all components and freeing its slot.
     ///
     /// Structural mutation; requires an idle run guard.
+    /// Removal notifications and query invalidation precede component destruction. If a
+    /// destructor unwinds, removal may be partial and the entity slot is not freed or recycled.
     pub fn despawn(&mut self, entity: EntityId) -> Result<(), WorldError> {
         self.ensure_idle_structural()?;
         self.ensure_mutable()?;
@@ -432,6 +440,9 @@ impl World {
                 name: String::from(type_name::<T>()),
             })?;
         let replaced = store.insert_with_tick(entity, value, tick);
+        if replaced.is_none() {
+            self.allocator.note_store(entity, index);
+        }
         self.emit_component_added(entity, index, replaced.is_none())?;
         Ok(replaced)
     }
@@ -528,7 +539,7 @@ impl World {
                 .ok_or_else(|| WorldError::WrongStorageKind {
                     name: String::from(type_name::<T>()),
                 })?
-                .value_and_changed_mut(entity)
+                .slot_mut(entity.slot())
         };
         let Some((value, changed)) = entry else {
             return Ok(None);
@@ -616,6 +627,17 @@ impl World {
             .get(index)
             .map(|store| store.contains_entity(entity))
             .unwrap_or(false)
+    }
+
+    pub(crate) fn entity_satisfies(&self, entity: EntityId, term: &query::plan::Term) -> bool {
+        let present = if term.table {
+            self.archetypes.has_component(entity, term.index)
+        } else {
+            self.sparse_stores
+                .get(term.index as usize)
+                .is_some_and(|store| store.contains_entity(entity))
+        };
+        present == term.wanted
     }
 
     pub(crate) fn entity_has_tag(&self, entity: EntityId, index: usize) -> bool {
@@ -730,10 +752,6 @@ impl World {
         self.registry.is_tag(component_id) == Some(true)
     }
 
-    pub(crate) fn collect_live_entities(&self, out: &mut Vec<EntityId>) {
-        self.collect_live_entities_from_slots(out);
-    }
-
     pub(crate) fn validate_component_payload(
         &self,
         component_index: u32,
@@ -807,7 +825,11 @@ impl World {
                 .ok_or_else(|| WorldError::WrongStorageKind {
                     name: format!("component {component_index}"),
                 })?;
-            store.insert_with_tick(entity, value, tick).is_none()
+            let is_new = store.insert_with_tick(entity, value, tick).is_none();
+            if is_new {
+                self.allocator.note_store(entity, index);
+            }
+            is_new
         };
         self.emit_component_added(entity, index, is_new)?;
         Ok(())
@@ -831,24 +853,17 @@ impl World {
         tick: ChangeTick,
     ) -> Result<(), WorldError> {
         let _ = tick;
-        let component_id = ComponentId::new(self.owner.clone(), component_index);
         let index = component_index as usize;
-        let removed = if self.is_tag_component(&component_id) {
-            self.remove_tag_index(entity, index)
-        } else if self.registry.is_table_component(&component_id) {
-            self.archetypes.remove_table_index(entity, component_index)
-        } else if let Some(store) = self.sparse_stores.get_mut(index) {
-            if store.contains_entity(entity) {
-                store.remove_entity(entity);
-                true
-            } else {
-                false
-            }
+        if !self.entity_has_component(entity, index) {
+            return Ok(());
+        }
+        // Dropping the value can unwind, so queries and readers learn of the removal first, as
+        // they do when an entity despawns.
+        self.emit_component_removed(entity, index)?;
+        if self.registry.entry_is_table(index) {
+            self.archetypes.remove_table_index(entity, component_index);
         } else {
-            false
-        };
-        if removed {
-            self.emit_component_removed(entity, index)?;
+            self.sparse_stores[index].remove_entity(entity);
         }
         Ok(())
     }
@@ -940,6 +955,7 @@ impl World {
     }
 
     fn insert_tag_index(&mut self, entity: EntityId, index: usize, tick: ChangeTick) -> bool {
+        self.allocator.note_store(entity, index);
         self.tag_store_mut(index).insert_with_tick(entity, tick)
     }
 
@@ -947,18 +963,32 @@ impl World {
         self.tag_store_mut(index).remove(entity)
     }
 
+    /// Removes storage rows before the caller frees the entity's allocator slot.
+    /// Candidate sparse-store bits may be stale, so removal must tolerate absent rows.
+    /// Unless suppressed for bundle rollback, notifications precede all drops. A sparse
+    /// destructor panic stops subsequent stores, whereas archetype removal finishes its
+    /// remaining columns with a drop guard.
     fn remove_all_components(&mut self, entity: EntityId) -> Result<(), WorldError> {
         if !self.lifecycle_events_suppressed {
             self.visit_component_indices(entity, Self::notify_component_removed)?;
         }
-        for store in &mut self.sparse_stores {
-            store.remove_entity(entity);
+        for index in self
+            .allocator
+            .stores(entity)
+            .indices(self.sparse_stores.len())
+        {
+            self.sparse_stores[index].remove_entity(entity);
         }
+        debug_assert!(!self
+            .sparse_stores
+            .iter()
+            .any(|store| store.contains_entity(entity)));
         self.archetypes.remove_entity(entity);
         Ok(())
     }
 
     // Lifecycle emission updates event channels and query revisions, never membership.
+    // Sparse candidates are conservative; only present rows emit. Archetype signatures are exact.
     fn visit_component_indices(
         &mut self,
         entity: EntityId,
@@ -967,7 +997,11 @@ impl World {
         // Only lifecycle payloads are sent here, with no user callbacks or component
         // drops between sends. No reader can advance or disappear between indices.
         let mut first = true;
-        for index in 0..self.sparse_stores.len() {
+        for index in self
+            .allocator
+            .stores(entity)
+            .indices(self.sparse_stores.len())
+        {
             if self.sparse_stores[index].contains_entity(entity) {
                 emit(self, entity, index, first)?;
                 first = false;
@@ -979,22 +1013,6 @@ impl World {
             first = false;
         }
         Ok(())
-    }
-
-    fn collect_live_entities_from_slots(&self, out: &mut Vec<EntityId>) {
-        let counts = self.allocator.counts();
-        let capacity = counts.live as usize + counts.reserved as usize;
-        out.reserve(capacity);
-        for slot in 0..self.allocator.slot_capacity() {
-            let generation = self.allocator.generation_for_slot(slot);
-            if generation == 0 {
-                continue;
-            }
-            let id = EntityId::from_owned_parts(self.owner.token(), slot as u32, generation);
-            if self.allocator.is_alive(id) || self.allocator.is_reserved(id) {
-                out.push(id);
-            }
-        }
     }
 
     fn ensure_sparse_kind(&self, component_id: &ComponentId) -> Result<(), WorldError> {
@@ -1609,21 +1627,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_live_entities_includes_reserved_handles() {
-        let mut world = test_world();
-        let live = world.spawn().expect("live");
-        let reserved = world
-            .commands()
-            .expect("commands")
-            .spawn()
-            .expect("reserved");
-        let mut entities = Vec::new();
-        world.collect_live_entities(&mut entities);
-        assert!(entities.contains(&live));
-        assert!(entities.contains(&reserved));
-    }
-
-    #[test]
     fn remove_tag_via_remove_tag_emits_removed() {
         use crate::event::EventReaderStart;
 
@@ -1861,14 +1864,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_live_entities_skips_empty_slots() {
-        let world = test_world();
-        let mut entities = Vec::new();
-        world.collect_live_entities_from_slots(&mut entities);
-        assert!(entities.is_empty());
-    }
-
-    #[test]
     fn sparse_store_helpers_reject_wrong_type() {
         let mut world = test_world();
         let marker_id = world.registry_id_of::<Marker>().expect("marker");
@@ -2084,16 +2079,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_live_entities_skips_freed_slots_with_zero_generation() {
-        let mut world = test_world();
-        let entity = world.spawn().expect("spawn");
-        world.despawn(entity).expect("despawn");
-        let mut entities = Vec::new();
-        world.collect_live_entities_from_slots(&mut entities);
-        assert!(!entities.contains(&entity));
-    }
-
-    #[test]
     fn map_allocator_error_maps_not_live_to_stale_entity() {
         let mut world = test_world();
         let reserved = world
@@ -2129,16 +2114,6 @@ mod tests {
             world.spawn_bundle(FailingBundle),
             Err(WorldError::StaleEntity { .. })
         ));
-    }
-
-    #[test]
-    fn collect_live_entities_skips_zero_generation_slots() {
-        let mut world = test_world();
-        let entity = world.spawn().expect("spawn");
-        world.allocator_mut().set_generation_for_test(entity, 0);
-        let mut entities = Vec::new();
-        world.collect_live_entities_from_slots(&mut entities);
-        assert!(!entities.contains(&entity));
     }
 
     #[test]

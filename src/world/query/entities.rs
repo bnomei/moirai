@@ -65,6 +65,8 @@ mod tests {
     #[derive(Clone, Copy)]
     struct Position(i32);
 
+    struct Mass;
+
     #[derive(Clone, Copy)]
     struct Player;
 
@@ -73,6 +75,9 @@ mod tests {
         builder
             .register_component::<Position>(ComponentOptions::sparse())
             .expect("position");
+        builder
+            .register_component::<Mass>(ComponentOptions::table())
+            .expect("mass");
         builder
             .register_component::<Player>(ComponentOptions::tag())
             .expect("player");
@@ -101,6 +106,8 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].id(), tagged);
         assert!(refs[0].has::<Player>().expect("tag membership"));
+        assert!(refs[0].has::<Position>().expect("sparse membership"));
+        assert!(!refs[0].has::<Mass>().expect("table membership"));
         assert_eq!(
             refs[0].get::<Position>().expect("position").map(|p| p.0),
             Some(7)

@@ -1,7 +1,9 @@
 use moirai::component::ComponentOptions;
 use moirai::query::{QueryPolicy, QuerySpec, QueryWindow};
-use moirai::world::{DynamicBundle, WorldBuilder};
+use moirai::world::{DynamicBundle, World, WorldBuilder};
+use moirai::EntityId;
 use std::cell::Cell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,45 +162,110 @@ fn exact_table_mutation_reads_the_requested_rows_across_migrations() {
     }
 }
 
-#[test]
-fn table_mutation_reports_the_first_missing_row_after_unwinding_despawn() {
-    struct Fragile(bool);
-    impl Drop for Fragile {
-        fn drop(&mut self) {
-            if self.0 {
-                panic!("component drop");
-            }
+/// A component whose drop panics when told to.
+struct Fragile(bool);
+
+impl Drop for Fragile {
+    fn drop(&mut self) {
+        if self.0 {
+            panic!("component drop");
         }
     }
+}
+
+/// Table columns registered on both sides of the fragile component.
+fn fragile_world(fragile: ComponentOptions) -> World {
     let mut builder = WorldBuilder::new();
-    builder
-        .register_component::<Fragile>(ComponentOptions::table())
-        .unwrap();
     builder
         .register_component::<Position>(ComponentOptions::table())
         .unwrap();
-    let mut world = builder.build().unwrap();
-    let first = world.spawn_bundle((Fragile(false), Position(1))).unwrap();
-    let last = world.spawn_bundle((Fragile(true), Position(2))).unwrap();
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.despawn(last))).is_err()
-    );
-    let spec =
-        QuerySpec::new().exact_ids(vec![first, last], moirai::ExactIdPolicy::ErrorOnUnavailable);
-    let mut query = world
-        .prepare_query2::<Position, Fragile>(spec, QueryPolicy::Prepared)
+    builder.register_component::<Fragile>(fragile).unwrap();
+    builder
+        .register_component::<Rc<()>>(ComponentOptions::table())
         .unwrap();
-    let tick = world.change_tick();
-    let result = query.for_each_mut_read(&mut world, QueryWindow::All, |_, p, _| {
-        p.0 += 10;
-        Ok(())
-    });
-    assert!(
-        matches!(result, Err(moirai::QueryError::TraversalAborted { entity, .. }) if entity == last)
-    );
-    assert_eq!(world.change_tick().raw(), tick.raw() + 2);
-    assert_eq!(world.get::<Position>(first).unwrap(), Some(&Position(11)));
-    assert_eq!(world.get::<Position>(last).unwrap(), Some(&Position(2)));
+    builder.build().unwrap()
+}
+
+fn positions_joined_with<T: 'static>(world: &mut World) -> Vec<(EntityId, i32)> {
+    let mut query = world
+        .prepare_query2::<Position, T>(QuerySpec::new(), QueryPolicy::Prepared)
+        .unwrap();
+    let mut seen = Vec::new();
+    query
+        .for_each_mut_read(world, QueryWindow::All, |entity, position, _| {
+            seen.push((entity, position.0));
+            Ok(())
+        })
+        .unwrap();
+    seen.sort_unstable_by_key(|&(_, position)| position);
+    seen
+}
+
+#[test]
+fn a_component_drop_that_panics_during_despawn_leaves_the_table_consistent() {
+    let mut world = fragile_world(ComponentOptions::table());
+    let held = Rc::new(());
+    let doomed = world
+        .spawn_bundle((Position(1), Fragile(true), Rc::clone(&held)))
+        .unwrap();
+    let kept = world
+        .spawn_bundle((Position(2), Fragile(false), Rc::clone(&held)))
+        .unwrap();
+
+    assert!(catch_unwind(AssertUnwindSafe(|| world.despawn(doomed))).is_err());
+    assert_eq!(Rc::strong_count(&held), 2, "later columns are released too");
+    assert_eq!(world.get::<Position>(doomed).unwrap(), None);
+    assert_eq!(world.get::<Position>(kept).unwrap(), Some(&Position(2)));
+
+    world.despawn(doomed).expect("despawn again");
+    assert!(!world.is_alive(doomed));
+    let later = world
+        .spawn_bundle((Position(3), Fragile(false), Rc::clone(&held)))
+        .unwrap();
+    let expected = [(kept, 2), (later, 3)];
+    assert_eq!(positions_joined_with::<Fragile>(&mut world), expected);
+    assert_eq!(positions_joined_with::<Rc<()>>(&mut world), expected);
+}
+
+#[test]
+fn a_component_drop_that_panics_during_deferred_removal_keeps_the_other_components() {
+    for options in [ComponentOptions::table(), ComponentOptions::sparse()] {
+        removal_survives_a_panicking_drop(fragile_world(options));
+    }
+}
+
+fn removal_survives_a_panicking_drop(mut world: World) {
+    let held = Rc::new(());
+    let changed = world
+        .spawn_bundle((Position(1), Fragile(true), Rc::clone(&held)))
+        .unwrap();
+    let kept = world
+        .spawn_bundle((Position(2), Fragile(false), Rc::clone(&held)))
+        .unwrap();
+    let mut fragile = world
+        .prepare_query1::<Fragile>(QuerySpec::new(), QueryPolicy::Membership)
+        .unwrap();
+    let count = fragile.iter(&mut world, QueryWindow::All).unwrap().count();
+    assert_eq!(count, 2);
+
+    let mut commands = world.commands().unwrap();
+    commands.remove::<Fragile>(changed).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| world.flush())).is_err());
+    assert!(world.get::<Fragile>(changed).unwrap().is_none());
+    assert_eq!(Rc::strong_count(&held), 3);
+    let expected = [(changed, 1), (kept, 2)];
+    assert_eq!(positions_joined_with::<Rc<()>>(&mut world), expected);
+    let mut visited = Vec::new();
+    fragile
+        .for_each_mut(&mut world, QueryWindow::All, |entity, _| {
+            visited.push(entity);
+            Ok(())
+        })
+        .expect("the cached membership forgets the removed component");
+    assert_eq!(visited, [kept]);
+
+    world.insert(changed, Fragile(false)).unwrap();
+    assert_eq!(positions_joined_with::<Fragile>(&mut world), expected);
 }
 
 #[test]

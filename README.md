@@ -11,16 +11,31 @@ Moirai is a small, deterministic, single-threaded entity-component-system librar
 and headless games. It combines checked world construction, validated schedules, prepared queries,
 typed events, fixed-step execution, diagnostics, and replay support in a `no_std + alloc` crate.
 
-**Status:** Moirai 0.3 is pre-1.0. The core API is usable, but minor `0.x` releases may make
+**Status:** Moirai 0.4 is pre-1.0. The core API is usable, but minor `0.x` releases may make
 breaking public-API changes. CI checks the feature matrix, Rust 1.75 support, Rustdoc, dependency
 policy, source coverage, and benchmark compilation.
 
-Moirai 0.3 ran **roughly twice as fast as 0.2** in two host benchmarks: moving 1,024 active
-asteroids and updating 1,024 visible grass entities, both using sparse storage. See the
-[changelog](CHANGELOG.md#performance) for timings, smaller gains, and benchmark conditions.
-
 **Single-threaded** · **`no_std + alloc` by default** · **zero runtime dependencies** ·
 **checked schedules** · **deterministic replay**
+
+## Performance
+
+On an x86-64 Linux host, Moirai 0.4 took **56% less time** to move asteroids and **46% less
+time** to update grass. These timings cover individual operations with lifecycle events enabled,
+not whole game frames. Walking 256 exact IDs got faster, while preparing the query took about as long.
+
+| Selected workload | 0.3.0 | 0.4.0 | Time change |
+| --- | ---: | ---: | ---: |
+| Move 1,024 active asteroids and stage collision candidates | 23.89 µs | 10.51 µs | −56.0% |
+| Update 1,024 visible grass entities every fixed step | 27.00 µs | 14.67 µs | −45.7% |
+| Prepare a warm query for 256 exact IDs | 1.177 µs | 1.179 µs | +0.2% |
+| Walk all 256 results of that query | 3.565 µs | 0.757 µs | −78.8% |
+| Walk a prepared query for one exact ID | 67.34 ns | 49.84 ns | −26.0% |
+| Run a prepared two-component query on an empty world | 48.34 ns | 41.34 ns | −14.5% |
+
+Both game workloads use sparse storage. The grass timing includes a scratch-cache fix:
+0.3.0 could discard cached values between steps. See the [benchmark conditions](CHANGELOG.md#host-benchmarks)
+before comparing these times with other machines or earlier runs.
 
 ## When Moirai fits
 
@@ -53,7 +68,7 @@ This writes a dependency entry like:
 
 ```toml
 [dependencies]
-moirai = { package = "moirai-for-games", version = "0.3" }
+moirai = { package = "moirai-for-games", version = "0.4" }
 ```
 
 ### Run your first app
@@ -124,7 +139,7 @@ system body.
 | World model | World-owned generational entity IDs, resources, sparse and table components, tags, bundles, and deferred commands |
 | Scheduling | Checked stages, system sets, explicit ordering, conditions, fixed-step policy, update plans, and runtime enable/disable handles |
 | Queries | Typed queries, exact-ID policy, prepared membership/result policies, change windows, cursors, and deferred query effects |
-| Events | Typed broadcast events with explicit readers and frame, manual, or bounded retention |
+| Events | Typed broadcasts with frame, manual, or bounded retention, plus optional component addition and removal events |
 | State and time | Checked state transitions, world/change ticks, fixed-step metadata, and debt policy |
 | Constrained hosts | `no_std + alloc`, Q16.16 fixed-point values, dense entity scratch storage, and no runtime dependencies |
 | Verification | Structured diagnostics plus optional deterministic replay reports and exact host snapshots |
@@ -132,6 +147,35 @@ system body.
 Opaque entity, component, event, stage, system, and query handles remain scoped to the
 world or schedule that created them. Cross-owner use returns an error instead of indexing unrelated
 state.
+
+### Choose which components emit lifecycle events
+
+By default, Moirai retains `ComponentAdded` and `ComponentRemoved` events until Update cleanup,
+even if no reader has opened yet. If your game only watches a few components, set the default
+before registration and enable notifications for just those components:
+
+```rust
+use moirai::{ComponentOptions, WorldBuilder};
+
+struct Position(i32, i32);
+struct Inactive;
+
+let mut builder = WorldBuilder::new();
+builder.component_lifecycle_events(false);
+builder.register_component::<Position>(ComponentOptions::table()).unwrap();
+builder.register_component::<Inactive>(ComponentOptions::tag().with_lifecycle_events(true)).unwrap();
+let world = builder.build().unwrap();
+```
+
+With `AppBuilder`, use `app.world_builder()` for the same settings. To silence just one
+component, keep the default and use `.with_lifecycle_events(false)`. Untyped tags inherit
+the default through `register_tag`; use `register_tag_with_options` for an override.
+
+Each registration fixes its policy. Disabled components allocate neither channel. Opening an
+add or remove reader returns `WorldError::ComponentLifecycleEventsDisabled`, and declaring
+a disabled channel in a system fails schedule construction. Ordinary events, query membership,
+and added/changed filters still work. [Lesson B03](src/examples/tier_b/b03_typed_events.rs)
+shows how to read the retained events.
 
 ## Learn through tiered examples
 

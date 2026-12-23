@@ -22,12 +22,31 @@ struct NonCloneSparse(i32);
 struct NonCloneTable(i32);
 
 #[test]
+fn empty_sparse_driver_still_rejects_a_widened_prepared_type() {
+    type General = for<'a> fn(&'a u8);
+    type Static = fn(&'static u8);
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<General>(ComponentOptions::sparse())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let mut widened: moirai::PreparedQuery1<Static> = world
+        .prepare_query1::<General>(QuerySpec::new(), QueryPolicy::Prepared)
+        .unwrap();
+    assert!(matches!(
+        widened.iter(&mut world, QueryWindow::All),
+        Err(QueryError::WrongStorageKind { .. })
+    ));
+}
+
+#[test]
 fn widened_queries_do_not_yield_previously_bound_columns() {
     type General = for<'a> fn(&'a u8);
     type Static = fn(&'static u8);
 
     for (storage, policy) in [
         (ComponentOptions::table(), QueryPolicy::Prepared),
+        (ComponentOptions::table(), QueryPolicy::Membership),
         (ComponentOptions::sparse(), QueryPolicy::Membership),
     ] {
         let mut builder = WorldBuilder::new();
@@ -53,11 +72,72 @@ fn widened_queries_do_not_yield_previously_bound_columns() {
         let mut q2 = world
             .prepare_query2::<u8, General>(QuerySpec::new(), policy)
             .unwrap();
-        let mut it = q2.iter(&mut world, QueryWindow::All).unwrap();
-        assert!(it.next().is_some());
-        let widened: moirai::Query2<'_, '_, u8, Static> = it;
+        for prefix in [0, 1] {
+            let mut it = q2.iter(&mut world, QueryWindow::All).unwrap();
+            assert_eq!(it.by_ref().take(prefix).count(), prefix);
+            let widened: moirai::Query2<'_, '_, u8, Static> = it;
+            assert_eq!(widened.count(), 0);
+        }
+        let mut q2 = world
+            .prepare_query2::<General, u8>(QuerySpec::new(), policy)
+            .unwrap();
+        let it = q2.iter(&mut world, QueryWindow::All).unwrap();
+        let widened: moirai::Query2<'_, '_, Static, u8> = it;
         assert_eq!(widened.count(), 0);
+        let mut widened: moirai::PreparedQuery2<Static, u8> = q2;
+        assert_eq!(
+            widened.iter(&mut world, QueryWindow::All).unwrap().count(),
+            0
+        );
     }
+}
+
+#[test]
+fn exhausted_query_stays_exhausted() {
+    for options in [ComponentOptions::table(), ComponentOptions::sparse()] {
+        let mut builder = WorldBuilder::new();
+        builder.register_component::<Position>(options).unwrap();
+        let mut world = builder.build().unwrap();
+        let id = world.spawn().unwrap();
+        world.insert(id, Position(1)).unwrap();
+        let mut query = world
+            .prepare_query1::<Position>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+        let mut rows = query.iter(&mut world, QueryWindow::All).unwrap();
+        assert_eq!(rows.next(), Some((id, &Position(1))));
+        assert_eq!(rows.next(), None);
+        assert_eq!(rows.next(), None);
+    }
+}
+
+#[test]
+fn exact_id_query2_applies_the_filters_its_columns_do_not_settle() {
+    let mut world = sparse_world();
+    let ids: Vec<_> = (0..4)
+        .map(|value| {
+            let id = world.spawn().unwrap();
+            world.insert(id, Position(value)).unwrap();
+            world.insert(id, Velocity(value * 10)).unwrap();
+            id
+        })
+        .collect();
+    world.insert(ids[1], Enemy).unwrap();
+    world.despawn(ids[2]).unwrap();
+    let spec = QuerySpec::new()
+        .exact_ids(
+            vec![ids[3], ids[2], ids[1], ids[0]],
+            ExactIdPolicy::SkipUnavailable,
+        )
+        .without::<Enemy>();
+    let mut query = world
+        .prepare_query2::<Position, Velocity>(spec, QueryPolicy::Prepared)
+        .unwrap();
+    let rows: Vec<_> = query
+        .iter(&mut world, QueryWindow::All)
+        .unwrap()
+        .map(|(id, position, velocity)| (id, position.0, velocity.0))
+        .collect();
+    assert_eq!(rows, [(ids[3], 3, 30), (ids[0], 0, 0)]);
 }
 
 #[test]
@@ -103,6 +183,80 @@ fn widened_table_read_stamps_only_a_mutable_column_acquired_before_it() {
                 .count(),
             usize::from(mutable_first)
         );
+    }
+}
+
+#[test]
+fn widened_table_mutation_stamps_columns_up_to_the_first_that_does_not_fit() {
+    type General = for<'a> fn(&'a u8);
+    type Static = fn(&'static u8);
+    type Visit = fn(&mut World) -> Result<(), QueryError>;
+
+    let one: Visit = |world| {
+        let mut query: moirai::PreparedQuery1<Static> = world
+            .prepare_query1::<General>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+        query.for_each_mut(world, QueryWindow::All, |_, _| panic!("cannot bind"))
+    };
+    let both: Visit = |world| {
+        let mut query: moirai::PreparedQuery2<u8, Static> = world
+            .prepare_query2::<u8, General>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+        query.for_each_mut_mut(world, QueryWindow::All, |_, _, _| panic!("cannot bind"))
+    };
+    let read: Visit = |world| {
+        let mut query: moirai::PreparedQuery2<Static, u8> = world
+            .prepare_query2::<General, u8>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+        query.for_each_mut_read(world, QueryWindow::All, |_, _, _| panic!("cannot bind"))
+    };
+    let (table, sparse) = (ComponentOptions::table(), ComponentOptions::sparse());
+    // The widened column is always reached and marked. The byte is marked only when the visit
+    // mutates it and acquires it first.
+    for (visit, byte_storage, byte_first, byte_marked) in [
+        (one, table, true, 0),
+        (both, table, true, 1),
+        (both, table, false, 0),
+        (both, sparse, false, 1),
+        (read, table, true, 0),
+        (read, sparse, false, 0),
+    ] {
+        let mut builder = WorldBuilder::new();
+        if byte_first {
+            builder.register_component::<u8>(byte_storage).unwrap();
+        }
+        builder.register_component::<General>(table).unwrap();
+        if !byte_first {
+            builder.register_component::<u8>(byte_storage).unwrap();
+        }
+        let mut world = builder.build().unwrap();
+        let mut first = None;
+        for _ in 0..2 {
+            let id = world.spawn().unwrap();
+            world.insert(id, 1u8).unwrap();
+            world.insert::<General>(id, |_| {}).unwrap();
+            first.get_or_insert(id);
+        }
+        let before = world.change_tick();
+        let result = visit(&mut world);
+        assert!(
+            matches!(result, Err(QueryError::TraversalAborted { entity, .. }) if Some(entity) == first)
+        );
+        assert_eq!(world.change_tick().raw(), before.raw() + 1);
+        let marked = world
+            .prepare_query1::<General>(QuerySpec::new().changed::<General>(), QueryPolicy::Prepared)
+            .unwrap()
+            .iter(&mut world, QueryWindow::Since(before))
+            .unwrap()
+            .count();
+        assert_eq!(marked, 1);
+        let marked = world
+            .prepare_query1::<u8>(QuerySpec::new().changed::<u8>(), QueryPolicy::Prepared)
+            .unwrap()
+            .iter(&mut world, QueryWindow::Since(before))
+            .unwrap()
+            .count();
+        assert_eq!(marked, byte_marked);
     }
 }
 
@@ -1329,6 +1483,124 @@ fn prepared_query2_mutation_skips_entities_missing_second() {
             .0,
         102
     );
+}
+
+/// Which rows a mutation visits and stamps must not depend on where the components are stored,
+/// which of them drives the traversal, or how the callback ends.
+#[test]
+fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing() {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Through,
+        Fails,
+        Panics,
+    }
+
+    fn changed<T: 'static>(world: &mut World, since: moirai::ChangeTick) -> Vec<moirai::EntityId> {
+        let mut query = world
+            .prepare_query1::<T>(QuerySpec::new().changed::<T>(), QueryPolicy::Prepared)
+            .unwrap();
+        let rows = query.iter(world, QueryWindow::Since(since)).unwrap();
+        let mut ids: Vec<_> = rows.map(|(id, _)| id).collect();
+        ids.sort();
+        ids
+    }
+
+    let (sparse, table) = (ComponentOptions::sparse, ComponentOptions::table);
+    for case in 0..48 {
+        let end = [End::Through, End::Fails, End::Panics][case / 16];
+        let (second_drives, mutate_second) = (case & 4 != 0, case & 8 != 0);
+        let mut builder = WorldBuilder::new();
+        let first = if case & 1 == 0 { sparse() } else { table() };
+        let second = if case & 2 == 0 { sparse() } else { table() };
+        builder.register_component::<Position>(first).unwrap();
+        builder.register_component::<Velocity>(second).unwrap();
+        // A third column spreads the matching rows over two archetypes.
+        builder.register_component::<TablePos>(table()).unwrap();
+        let mut world = builder.build().unwrap();
+        let ids: Vec<_> = (0..24)
+            .map(|i| {
+                let id = world.spawn().unwrap();
+                // The smaller population drives, and half of its rows lack the other component.
+                let (few, many) = (i % 2 == 0, i % 4 != 0);
+                let (first, second) = if second_drives {
+                    (many, few)
+                } else {
+                    (few, many)
+                };
+                if first {
+                    world.insert(id, Position(i)).unwrap();
+                }
+                if second {
+                    world.insert(id, Velocity(100 + i)).unwrap();
+                }
+                if i % 5 == 0 {
+                    world.insert(id, TablePos(i)).unwrap();
+                }
+                id
+            })
+            .collect();
+        let mut query = world
+            .prepare_query2::<Position, Velocity>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+
+        let before = world.change_tick();
+        let mut visited = Vec::new();
+        let mut visit = |id, position: &mut Position, velocity: i32| {
+            position.0 += velocity;
+            visited.push(id);
+            match end {
+                End::Fails if visited.len() == 2 => Err(QueryError::WrongOwner),
+                End::Panics if visited.len() == 2 => resume_unwind(Box::new(())),
+                _ => Ok(()),
+            }
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if mutate_second {
+                query.for_each_mut_mut(&mut world, QueryWindow::All, |id, a, b| visit(id, a, b.0))
+            } else {
+                query.for_each_mut_read(&mut world, QueryWindow::All, |id, a, b| visit(id, a, b.0))
+            }
+        }));
+        let seen = match result {
+            Ok(Ok(())) => End::Through,
+            Ok(Err(_)) => End::Fails,
+            Err(_) => End::Panics,
+        };
+        assert_eq!(seen, end, "case {case}");
+
+        let ticks = world.change_tick().raw() - before.raw();
+        assert_eq!(ticks, visited.len() as u64, "case {case}");
+        visited.sort();
+        let matching = [2, 6, 10, 14, 18, 22].map(|i: usize| ids[i]);
+        if end == End::Through {
+            assert_eq!(visited, matching, "case {case}");
+        }
+        assert_eq!(
+            changed::<Position>(&mut world, before),
+            visited,
+            "case {case}"
+        );
+        let stamped = if mutate_second { &visited[..] } else { &[] };
+        assert_eq!(
+            changed::<Velocity>(&mut world, before),
+            stamped,
+            "case {case}"
+        );
+        for (i, &id) in (0..).zip(&ids) {
+            let moved = visited.contains(&id);
+            assert!(!moved || matching.contains(&id), "case {case}");
+            if let Some(position) = world.get::<Position>(id).unwrap() {
+                assert_eq!(
+                    position.0,
+                    if moved { 100 + 2 * i } else { i },
+                    "case {case}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

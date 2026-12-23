@@ -1,10 +1,9 @@
 //! Component storage engines: sparse sets and archetype tables.
 //!
-//! **Semantic map**
-//! - [`sparse`]: entity-indexed sparse arrays with dense iteration and change ticks.
-//! - [`erased`]: type-erased sparse facade for registry-driven lookup.
-//! - [`archetype`]: signature-grouped entity rows and column migration.
-//! - [`table`]: typed component columns within an archetype.
+//! Sparse values and tags keep independent dense populations; table components share
+//! signature-grouped archetype rows. Both track membership by entity slot, leaving handle
+//! validation and slot-reuse ordering to World. Erased facades support registry-driven
+//! access and relocation, while [`Cells`] exposes row-aligned values and changed ticks.
 
 mod archetype;
 mod erased;
@@ -12,4 +11,5 @@ mod sparse;
 mod table;
 
 pub(crate) use archetype::{table_column_factory, ArchetypeStorage, TableColumnFactory};
-pub(crate) use erased::{SparseStore, TagSparseStorage, TypedSparseStorage};
+pub(crate) use erased::{SparseStore, StoreSet, TagSparseStorage, TypedSparseStorage};
+pub(crate) use table::Cells;

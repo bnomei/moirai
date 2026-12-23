@@ -1,6 +1,7 @@
 //! Typed resource table with added/changed ticks, borrow locks, and scoped take/restore.
 //!
-//! Used internally by [`crate::world::World`] resource APIs and schedule validation.
+//! Registration assigns stable slots that schedule conditions can reuse. Removing
+//! a value or lending it to a scope leaves its slot and type mapping intact.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -8,12 +9,14 @@ use alloc::vec::Vec;
 use core::any::type_name;
 use core::any::{Any, TypeId};
 
+use crate::component::TypeDirectory;
 use crate::time::ChangeTick;
 use crate::world::WorldError;
 
 #[allow(dead_code)]
 pub(crate) struct ResourceStore {
     registered: Vec<TypeId>,
+    directory: TypeDirectory,
     registered_names: Vec<&'static str>,
     entries: Vec<Option<ResourceEntry>>,
     locked: Vec<TypeId>,
@@ -57,6 +60,7 @@ impl ResourceStore {
     pub fn new() -> Self {
         Self {
             registered: Vec::new(),
+            directory: TypeDirectory::default(),
             entries: Vec::new(),
             locked: Vec::new(),
             scoped: None,
@@ -73,10 +77,19 @@ impl ResourceStore {
             return index;
         }
         let index = self.registered.len();
+        // Normally only the builder registers. Never leave a stale directory on append.
+        self.directory = TypeDirectory::default();
         self.registered.push(type_id);
         self.registered_names.push(name);
         self.entries.push(None);
         index
+    }
+
+    /// Builds the optional type index after registration and before seeding values.
+    pub fn seal(mut self) -> Self {
+        self.directory =
+            TypeDirectory::new(self.registered.len(), &|index| Some(self.registered[index]));
+        self
     }
 
     pub fn register_state<S: Eq + 'static>(&mut self) {
@@ -91,9 +104,13 @@ impl ResourceStore {
         self.entry_for(type_id).is_some()
     }
 
+    /// A vacant slot is accessible, but a scoped slot belongs to the callback
+    /// until its guard restores the value or cancels the scope.
     pub fn accessible_index<R: 'static>(&self) -> Result<usize, WorldError> {
-        self.ensure_accessible::<R>()?;
-        self.require_registered::<R>()
+        match self.index_of(TypeId::of::<R>()) {
+            Some(index) if self.scoped != Some(index) => Ok(index),
+            found => Err(inaccessible(found.is_some(), type_name::<R>())),
+        }
     }
 
     pub fn is_present_at(&self, index: usize) -> bool {
@@ -102,11 +119,9 @@ impl ResourceStore {
 
     pub fn scope_index<R: 'static>(&self) -> Result<usize, WorldError> {
         if self.scoped.is_some() {
-            return Err(WorldError::ResourceScoped {
-                name: String::from(type_name::<R>()),
-            });
+            return Err(inaccessible(true, type_name::<R>()));
         }
-        self.require_registered::<R>()
+        self.accessible_index::<R>()
     }
 
     pub fn take_for_scope_at<R: 'static>(&mut self, index: usize) -> Option<ScopedResource<R>> {
@@ -175,13 +190,13 @@ impl ResourceStore {
     }
 
     pub fn remove<R: 'static>(&mut self) -> Result<Option<R>, WorldError> {
-        self.ensure_accessible::<R>()?;
+        // A lease locks only resources that are present, so a locked type is always registered.
+        let index = self.accessible_index::<R>()?;
         if self.is_locked::<R>() {
             return Err(WorldError::ResourceInUse {
                 name: String::from(type_name::<R>()),
             });
         }
-        let index = self.require_registered::<R>()?;
         Ok(self.entries[index].take().map(|entry| {
             *entry
                 .value
@@ -195,6 +210,7 @@ impl ResourceStore {
         Ok(self.entries[index].as_ref().map(ResourceEntry::get::<R>))
     }
 
+    #[cfg(test)]
     pub fn get_optional<R: 'static>(&self) -> Option<&R> {
         self.entry_for(TypeId::of::<R>())
             .map(ResourceEntry::get::<R>)
@@ -253,32 +269,32 @@ impl ResourceStore {
         self.entries[self.index_of(type_id)?].as_ref()
     }
 
+    /// Keep both search paths out of line so each typed accessor shares the
+    /// same machine code on targets with limited flash.
+    #[inline(never)]
     pub fn index_of(&self, type_id: TypeId) -> Option<usize> {
-        self.registered.iter().position(|id| *id == type_id)
-    }
-
-    fn require_registered<R: 'static>(&self) -> Result<usize, WorldError> {
-        self.index_of(TypeId::of::<R>())
-            .ok_or_else(|| WorldError::UnregisteredResource {
-                name: String::from(type_name::<R>()),
-            })
-    }
-
-    fn ensure_accessible<R: 'static>(&self) -> Result<(), WorldError> {
-        if self
-            .scoped
-            .is_some_and(|slot| self.registered[slot] == TypeId::of::<R>())
-        {
-            return Err(WorldError::ResourceScoped {
-                name: String::from(type_name::<R>()),
-            });
+        if self.directory.is_empty() {
+            return self.registered.iter().position(|id| *id == type_id);
         }
-        Ok(())
+        self.directory
+            .find(type_id, |index| Some(self.registered[index]))
     }
 
     fn is_locked<R: 'static>(&self) -> bool {
         let type_id = TypeId::of::<R>();
         self.locked.contains(&type_id)
+    }
+}
+
+// Keep error construction and type-name allocation out of generic accessors.
+#[cold]
+#[inline(never)]
+fn inaccessible(registered: bool, name: &str) -> WorldError {
+    let name = String::from(name);
+    if registered {
+        WorldError::ResourceScoped { name }
+    } else {
+        WorldError::UnregisteredResource { name }
     }
 }
 

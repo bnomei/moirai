@@ -328,6 +328,14 @@ impl ChangeTick {
         self.advance()
     }
 
+    /// Issues one tick from a batch whose upper bound passed [`Self::can_advance_n`].
+    /// The caller must count every issuance against that bound, including partial visits.
+    #[inline]
+    pub(crate) fn issue_preflighted(&mut self) -> Self {
+        self.0 += 1;
+        *self
+    }
+
     pub(crate) fn can_advance_n(&self, count: usize) -> bool {
         let count = count as u64;
         self.0.checked_add(count).is_some()

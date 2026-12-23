@@ -1,4 +1,4 @@
-use moirai::world::WorldBuilder;
+use moirai::world::{WorldBuilder, WorldError};
 use moirai::ChangeTick;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -230,4 +230,47 @@ fn resource_scope_ref_drops_values_exactly_once_across_exit_paths() {
             .expect("remove unwind"),
     );
     assert_eq!(unwind_drops.get(), 1);
+}
+
+#[test]
+fn a_world_with_many_resource_types_keeps_each_one_apart() {
+    struct Numbered<const N: usize>(usize);
+    // Enough types for a built world to index them instead of scanning.
+    macro_rules! for_each_number {
+        ($do:ident) => {
+            $do!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29)
+        };
+    }
+
+    let mut builder = WorldBuilder::new();
+    macro_rules! seed {
+        ($($n:literal)*) => { $(builder.insert_resource(Numbered::<$n>($n));)* };
+    }
+    for_each_number!(seed);
+    let mut world = builder.build().expect("build");
+
+    macro_rules! add_hundred {
+        ($($n:literal)*) => { $({
+            let value = world.resource_mut::<Numbered<$n>>().expect("registered");
+            value.expect("present").0 += 100;
+        })* };
+    }
+    for_each_number!(add_hundred);
+    assert!(world
+        .remove_resource::<Numbered<7>>()
+        .expect("remove")
+        .is_some());
+    macro_rules! check {
+        ($($n:literal)*) => { $({
+            let found = world.resource::<Numbered<$n>>().expect("registered");
+            assert_eq!(found.map(|value| value.0), ($n != 7).then_some($n + 100));
+        })* };
+    }
+    for_each_number!(check);
+
+    assert!(!world.contains_resource::<Score>());
+    assert!(matches!(
+        world.resource::<Score>(),
+        Err(WorldError::UnregisteredResource { .. })
+    ));
 }

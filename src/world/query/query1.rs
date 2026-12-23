@@ -1,16 +1,15 @@
-//! Single-component query execution, matching, and delta collection.
+//! Typed read-source preparation and structural delta collection.
 
 use core::num::NonZeroU32;
 
 use crate::entity::EntityId;
 use crate::query::{
-    decode_delta_row, encode_delta_row, Query1, QueryError, QueryParams, QuerySpec,
+    decode_delta_row, encode_delta_row, Query1, QueryError, QueryParams, QuerySpec, Reading,
 };
-use crate::time::ChangeTick;
 use crate::world::World;
 
 use super::cached_source::QueryCachedSource;
-use super::filter::{entity_matches, validate_exact_ids};
+use super::filter::validate_exact_ids;
 use super::plan::{ResolvedPlan, TraversalSource};
 
 impl World {
@@ -28,96 +27,63 @@ impl World {
         params: QueryParams<'c>,
     ) -> Result<Query1<'w, 'c, T>, QueryError> {
         let plan = self.resolve_query1_plan::<T>(spec)?;
-        validate_exact_ids(self, &plan)?;
-        self.validate_query_params_caches(&params, &plan)?;
+        Query1::new(self.read_query(&plan, params)?)
+    }
+
+    /// Validates a one-off read and captures its change window before borrowing its sources.
+    /// `plan` must be present in this world's resolved-plan cache. Refreshed cache ids replace
+    /// storage traversal; table archetypes are prepared only for an uncached table driver.
+    pub(crate) fn read_query<'w, 'c>(
+        &'w mut self,
+        plan: &ResolvedPlan,
+        params: QueryParams<'c>,
+    ) -> Result<Reading<'w, 'c>, QueryError> {
+        validate_exact_ids(self, plan)?;
+        self.validate_query_params_caches(&params, plan)?;
         let captured_now = self.change_tick();
         let since = params.since_tick(plan.fingerprint, self)?;
 
-        let table_component = match &plan.traversal {
-            TraversalSource::Table { component_index } => Some(*component_index),
-            _ => None,
-        };
-
         let cached = if let Some(cache) = params.result_cache {
-            self.refresh_result_cache(cache, &plan, since, captured_now)?;
+            self.refresh_result_cache(cache, plan, since, captured_now)?;
             Some(QueryCachedSource::Result(cache.clone()))
         } else if let Some(cache) = params.membership_cache {
-            self.refresh_membership_cache(cache, &plan)?;
+            self.refresh_membership_cache(cache, plan)?;
             Some(QueryCachedSource::Membership(cache.clone()))
         } else {
             None
         };
-
+        let table_component = match plan.traversal {
+            TraversalSource::Table { component_index } if cached.is_none() => Some(component_index),
+            _ => None,
+        };
         if let Some(component_index) = table_component {
             self.ensure_table_archetypes(component_index);
         }
-        let table_archetypes = table_component.map(|index| {
-            self.table_archetype_cache[index]
-                .as_deref()
-                .expect("table archetypes prepared")
-        });
 
-        Query1::new(
-            self,
-            plan,
+        let world = &*self;
+        let materialized = match &cached {
+            Some(source) => Some(world.cached_query_entities(source, plan.fingerprint)?),
+            None => None,
+        };
+        Ok(Reading {
+            world,
+            plan: &world.resolved_plan_cache[&plan.fingerprint],
             since,
             captured_now,
-            params.cursor,
-            cached,
-            table_archetypes,
-            None,
-        )
+            cursor: params.cursor,
+            materialized,
+            table_archetypes: table_component.and_then(|index| world.table_archetypes(index)),
+        })
     }
 
-    pub(crate) fn query1_state<'w, T: 'static>(
-        &'w self,
-        plan: &ResolvedPlan,
-        cached: Option<QueryCachedSource>,
-        table_archetypes: Option<&'w [usize]>,
-    ) -> Result<crate::query::Query1State<'w, T>, QueryError> {
-        if let Some(source) = cached {
-            return Ok(crate::query::Query1State::Cached { source, index: 0 });
-        }
-        match &plan.traversal {
-            TraversalSource::All => Err(QueryError::WrongQuery {
-                detail: alloc::string::String::from("entity-only plan cannot back a typed query"),
-            }),
-            TraversalSource::Sparse { component_index } => {
-                let store = self.sparse_store_by_index::<T>(*component_index)?;
-                Ok(crate::query::Query1State::Sparse { store, index: 0 })
-            }
-            TraversalSource::Table { .. } => {
-                let archetypes = table_archetypes.expect("table archetypes prepared");
-                Ok(crate::query::Query1State::Table {
-                    archetypes,
-                    rows: [].iter().zip([].iter()),
-                    row_type: core::any::TypeId::of::<T>(),
-                })
-            }
-            TraversalSource::Exact { ids } => Ok(crate::query::Query1State::Exact {
-                ids: ids.ordered().clone(),
-                index: 0,
-            }),
-        }
+    #[inline]
+    pub(crate) fn row_entity(&self, slot: u32) -> EntityId {
+        self.allocator.row_entity(slot)
     }
 
-    pub(crate) fn query1_accept_source_covered(
-        &self,
-        entity: EntityId,
-        plan: &ResolvedPlan,
-        since: ChangeTick,
-        captured_now: ChangeTick,
-        additional_covered_required: usize,
-    ) -> bool {
-        let primary = plan.primary_index;
-        super::filter::entity_matches_with_covered(
-            self,
-            entity,
-            plan,
-            since,
-            captured_now,
-            &[primary, additional_covered_required],
-        )
+    #[inline]
+    pub(crate) fn table_location(&self, slot: u32) -> Option<(u32, usize)> {
+        self.archetypes.locate(slot)
     }
 
     pub(crate) fn query_table_values<T: 'static>(
@@ -128,46 +94,15 @@ impl World {
         self.archetypes.table_values(archetype, index as u32)
     }
 
-    pub(crate) fn query1_match_cached<T: 'static>(
-        &self,
-        entity: EntityId,
-        plan: &ResolvedPlan,
-    ) -> Option<&T> {
-        if plan.primary_is_table {
-            self.archetypes.get_table(entity, plan.primary_index as u32)
-        } else {
-            self.sparse_store_by_index::<T>(plan.primary_index)
-                .ok()?
-                .get(entity)
-        }
-    }
-
-    pub(crate) fn query1_match_any_storage<T: 'static>(
-        &self,
-        entity: EntityId,
-        plan: &ResolvedPlan,
-        since: ChangeTick,
-        captured_now: ChangeTick,
-    ) -> Option<&T> {
-        if !entity_matches(self, entity, plan, since, captured_now) {
-            return None;
-        }
-        if plan.primary_is_table {
-            self.archetypes.get_table(entity, plan.primary_index as u32)
-        } else {
-            self.sparse_store_by_index::<T>(plan.primary_index)
-                .ok()?
-                .get(entity)
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn entity_from_slot(&self, slot: u32) -> EntityId {
         let generation = self.allocator.generation_for_slot(slot as usize);
         EntityId::from_owned_parts(self.owner_token().token(), slot, generation)
     }
 
-    pub(crate) fn archetype_entity_slots(&self, archetype: usize) -> &[u32] {
-        self.archetypes.entity_slots(archetype)
+    /// Rows of one driver archetype, or none when it fails a table term of `plan`.
+    pub(crate) fn query_run(&self, archetype: usize, plan: &ResolvedPlan) -> &[u32] {
+        self.archetypes.run(archetype, &plan.terms)
     }
 
     pub(crate) fn skip_empty_table_prefix<'a>(&self, rest: &'a [usize]) -> &'a [usize] {
@@ -275,10 +210,9 @@ impl World {
 }
 
 fn plan_depends_on_component(plan: &ResolvedPlan, component_index: usize) -> bool {
-    plan.required_indices.contains(&component_index)
-        || plan.without_indices.contains(&component_index)
-        || plan.with_tag_indices.contains(&component_index)
-        || plan.without_tag_indices.contains(&component_index)
+    plan.terms
+        .iter()
+        .any(|term| term.index as usize == component_index)
 }
 
 #[cfg(test)]
@@ -392,68 +326,23 @@ mod tests {
     }
 
     #[test]
-    fn query1_private_match_helpers_cover_both_storage_kinds_and_covered_requirements() {
+    fn query1_requires_a_component_of_the_other_storage_kind() {
         let mut world = world();
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Sparse(5)).expect("sparse");
         world.insert(entity, Table(6)).expect("table");
         let sparse_only = world.spawn().expect("sparse only");
         world.insert(sparse_only, Sparse(7)).expect("sparse");
-        let now = world.change_tick();
 
         assert!(world
             .query::<Sparse>(&QuerySpec::new().with::<Table>(), QueryParams::new())
             .expect("sparse driver with table requirement")
             .map(|(entity, value)| (entity, value.0))
             .eq([(entity, 5)]));
-        let sparse_plan = world
-            .resolve_query1_plan::<Sparse>(&QuerySpec::new())
-            .expect("sparse plan");
-        assert_eq!(
-            world
-                .query1_match_cached::<Sparse>(entity, &sparse_plan)
-                .map(|value| value.0),
-            Some(5)
-        );
-        assert_eq!(
-            world
-                .query1_match_any_storage::<Sparse>(entity, &sparse_plan, ChangeTick::ZERO, now,)
-                .map(|value| value.0),
-            Some(5)
-        );
-
-        let table_plan = world
-            .resolve_query1_plan::<Table>(&QuerySpec::new().with::<Sparse>())
-            .expect("table plan");
-        assert_eq!(
-            world
-                .query1_match_cached::<Table>(entity, &table_plan)
-                .map(|value| value.0),
-            Some(6)
-        );
-        assert_eq!(
-            world
-                .query1_match_any_storage::<Table>(entity, &table_plan, ChangeTick::ZERO, now,)
-                .map(|value| value.0),
-            Some(6)
-        );
-
-        let missing = world.spawn().expect("missing");
-        assert!(world
-            .query1_match_any_storage::<Sparse>(missing, &sparse_plan, ChangeTick::ZERO, now,)
-            .is_none());
         assert!(world
             .query::<Table>(&QuerySpec::new().with::<Sparse>(), QueryParams::new())
             .expect("table driver with sparse requirement")
             .map(|(id, value)| (id, value.0))
             .eq([(entity, 6)]));
-
-        let all_plan = world
-            .resolve_entity_plan(&QuerySpec::new())
-            .expect("entity plan");
-        assert!(matches!(
-            world.query1_state::<Sparse>(&all_plan, None, None),
-            Err(QueryError::WrongQuery { .. })
-        ));
     }
 }

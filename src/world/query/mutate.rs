@@ -1,25 +1,69 @@
 //! Mutable query traversal across sparse and archetype component storage.
+//!
+//! Direct row visits require settled structural filters, no added/changed filters, matching runtime
+//! component types, and tick capacity for the whole traversal. Other paths prepare candidate ids
+//! first, preserving their order. Each acquired mutable component is stamped before its callback;
+//! callback errors retain prior writes and issued ticks rather than rolling them back.
 
 #![allow(dead_code)]
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::any::type_name;
+use core::any::{type_name, TypeId};
 
 use crate::entity::EntityId;
 use crate::query::{QueryEffects, QueryError, QueryParams, QuerySpec};
-use crate::storage::{SparseStore, TypedSparseStorage};
+use crate::storage::{Cells, SparseStore, TypedSparseStorage};
 use crate::time::ChangeTick;
 use crate::world::World;
 
 use super::collect::{
     collect_query1_entities, collect_query1_entities_into, collect_query2_entities,
 };
-use super::filter::{entity_matches, entity_matches_temporal, validate_exact_ids};
+use super::filter::{entity_matches, entity_matches_temporal, validate_exact_ids, Settled};
+use super::plan::{ResolvedPlan, TraversalSource};
+
+const CHECKED: &str = "the caller checked every type";
 
 enum PreparedCandidates<'a> {
     Borrowed(&'a [EntityId]),
     Scratch(&'a [EntityId]),
+}
+
+/// Issues preflighted ticks from a local copy, which a visit loop can keep in a register. The
+/// world gets the last one back when this drops, also when a callback unwinds.
+struct Ticks<'a> {
+    world: &'a mut ChangeTick,
+    last: ChangeTick,
+}
+
+impl<'a> Ticks<'a> {
+    fn new(world: &'a mut ChangeTick) -> Self {
+        let last = *world;
+        Self { world, last }
+    }
+}
+
+impl Drop for Ticks<'_> {
+    fn drop(&mut self) {
+        *self.world = self.last;
+    }
+}
+
+/// Visits the driver rows whose entity also has a value in the sparse store `beside` them.
+#[inline(always)]
+fn visit_beside<X, Y: 'static, E>(
+    slots: &[u32],
+    rows: Cells<'_, X>,
+    beside: &mut TypedSparseStorage<Y>,
+    mut visit: impl FnMut(u32, (&mut X, &mut u64), (&mut Y, &mut u64)) -> Result<(), E>,
+) -> Result<(), E> {
+    for (&slot, row) in slots.iter().zip(rows.rows()) {
+        if let Some(other) = beside.slot_mut(slot) {
+            visit(slot, row, other)?;
+        }
+    }
+    Ok(())
 }
 
 impl PreparedCandidates<'_> {
@@ -163,12 +207,18 @@ impl World {
     pub(crate) fn for_each_mut_resolved<T: 'static>(
         &mut self,
         plan: &super::plan::ResolvedPlan,
-        materialized: Option<(&[EntityId], bool)>,
+        materialized: Option<&[EntityId]>,
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
         f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
+        if materialized.is_none()
+            && self.rows_match_in_place(plan, [plan.primary_index; 2])
+            && self.holds::<T>(plan.primary_index)
+        {
+            return self.visit_rows(plan, f);
+        }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
         self.visit_mut_batch(
             plan.primary_index,
@@ -184,7 +234,7 @@ impl World {
         plan: &super::plan::ResolvedPlan,
         second_index: usize,
         second_is_table: bool,
-        materialized: Option<(&[EntityId], bool)>,
+        materialized: Option<&[EntityId]>,
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
@@ -194,6 +244,13 @@ impl World {
             return Err(QueryError::DuplicateMutableComponent {
                 name: String::from(type_name::<A>()),
             });
+        }
+        if materialized.is_none()
+            && self.rows_match_in_place(plan, [plan.primary_index, second_index])
+            && self.holds::<A>(plan.primary_index)
+            && self.holds::<B>(second_index)
+        {
+            return self.visit_row_pairs::<true, _, _>(plan, second_index, second_is_table, f);
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
         self.visit_two_mut_batch(
@@ -212,16 +269,28 @@ impl World {
         plan: &super::plan::ResolvedPlan,
         second_index: usize,
         second_is_table: bool,
-        materialized: Option<(&[EntityId], bool)>,
+        materialized: Option<&[EntityId]>,
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
-        f: impl FnMut(EntityId, &mut A, &B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        mut f: impl FnMut(EntityId, &mut A, &B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         if plan.primary_index == second_index {
             return Err(QueryError::DuplicateMutableComponent {
                 name: String::from(type_name::<A>()),
             });
+        }
+        if materialized.is_none()
+            && self.rows_match_in_place(plan, [plan.primary_index, second_index])
+            && self.holds::<A>(plan.primary_index)
+            && self.holds::<B>(second_index)
+        {
+            return self.visit_row_pairs::<false, _, _>(
+                plan,
+                second_index,
+                second_is_table,
+                |entity, a, b: &mut B, effects| f(entity, a, b, effects),
+            );
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
         let entities = candidates.as_slice();
@@ -242,10 +311,146 @@ impl World {
         )
     }
 
+    /// Whether every driver row with the `queried` components matches, so a mutation can visit the
+    /// rows in place instead of collecting their ids first.
+    fn rows_match_in_place(&self, plan: &ResolvedPlan, queried: [usize; 2]) -> bool {
+        let tables = match plan.traversal {
+            TraversalSource::Sparse { .. } => false,
+            TraversalSource::Table { .. } => true,
+            _ => return false,
+        };
+        // The row count is unknown here, but no world holds more than u32::MAX entities.
+        !self.mutation_poisoned
+            && self.change_tick.can_advance_n(u32::MAX as usize)
+            && Settled::open(plan, queried, tables, true).is_none()
+    }
+
+    /// Checks the registry's component type against `T`, which may have widened since preparation.
+    fn holds<T: 'static>(&self, index: usize) -> bool {
+        self.registry.type_id_for_index(index) == Some(TypeId::of::<T>())
+    }
+
+    #[inline(never)]
+    fn visit_rows<T: 'static>(
+        &mut self,
+        plan: &ResolvedPlan,
+        mut f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let owner = self.owner_token();
+        let mut effects = QueryEffects::from_parts(
+            &mut self.command_queue,
+            &mut self.allocator,
+            &mut self.events,
+            &self.run_guard,
+            owner,
+        );
+        let mut ticks = Ticks::new(&mut self.change_tick);
+        let mut visit = |slots: &[u32], cells: Cells<'_, T>| {
+            for (&slot, (value, changed)) in slots.iter().zip(cells.rows()) {
+                *changed = ticks.last.issue_preflighted().raw();
+                f(effects.row_entity(slot), value, &mut effects)?;
+            }
+            Ok(())
+        };
+        if !plan.primary_is_table {
+            let store = self.sparse_stores[plan.primary_index].typed_mut::<T>();
+            let (slots, cells) = store.expect(CHECKED).rows_mut();
+            return visit(slots, cells);
+        }
+        for table in self.archetypes.tables_mut(&plan.terms) {
+            visit(table.slots, table.column(plan.primary_index))?;
+        }
+        Ok(())
+    }
+
+    /// Visits both components of every driver row. Only a `STAMP_B` visit marks B changed.
+    #[inline(never)]
+    fn visit_row_pairs<const STAMP_B: bool, A: 'static, B: 'static>(
+        &mut self,
+        plan: &ResolvedPlan,
+        index_b: usize,
+        second_is_table: bool,
+        mut f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let owner = self.owner_token();
+        let mut effects = QueryEffects::from_parts(
+            &mut self.command_queue,
+            &mut self.allocator,
+            &mut self.events,
+            &self.run_guard,
+            owner,
+        );
+        let mut ticks = Ticks::new(&mut self.change_tick);
+        let mut visit =
+            |slot, (a, changed_a): (&mut A, &mut u64), (b, changed_b): (&mut B, &mut u64)| {
+                let tick = ticks.last.issue_preflighted().raw();
+                *changed_a = tick;
+                if STAMP_B {
+                    *changed_b = tick;
+                }
+                f(effects.row_entity(slot), a, b, &mut effects)
+            };
+        let index_a = plan.primary_index;
+        let stores = &mut self.sparse_stores;
+        let archetypes = &mut self.archetypes;
+        let tables = matches!(plan.traversal, TraversalSource::Table { .. });
+        match (plan.primary_is_table, second_is_table) {
+            (true, true) => {
+                for table in archetypes.tables_mut(&plan.terms) {
+                    let slots = table.slots;
+                    let (a, b) = table.column_pair(index_a, index_b);
+                    for ((&slot, a), b) in slots.iter().zip(a.rows()).zip(b.rows()) {
+                        visit(slot, a, b)?;
+                    }
+                }
+                Ok(())
+            }
+            (false, false) => {
+                let (a, b) = split_sparse_stores_mut::<A, B>(stores, index_a, index_b)?;
+                if matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index_a)
+                {
+                    let (slots, rows) = a.rows_mut();
+                    visit_beside(slots, rows, b, visit)
+                } else {
+                    let (slots, rows) = b.rows_mut();
+                    visit_beside(slots, rows, a, |slot, b, a| visit(slot, a, b))
+                }
+            }
+            (true, false) => {
+                let b = stores[index_b].typed_mut::<B>().expect(CHECKED);
+                if tables {
+                    for table in archetypes.tables_mut(&plan.terms) {
+                        visit_beside(table.slots, table.column(index_a), b, &mut visit)?;
+                    }
+                    Ok(())
+                } else {
+                    let (slots, rows) = b.rows_mut();
+                    archetypes.visit_slots(index_a, slots, rows, |slot, b, a| visit(slot, a, b))
+                }
+            }
+            (false, true) => {
+                let a = stores[index_a].typed_mut::<A>().expect(CHECKED);
+                if tables {
+                    for table in archetypes.tables_mut(&plan.terms) {
+                        visit_beside(table.slots, table.column(index_b), a, |slot, b, a| {
+                            visit(slot, a, b)
+                        })?;
+                    }
+                    Ok(())
+                } else {
+                    let (slots, rows) = a.rows_mut();
+                    archetypes.visit_slots(index_b, slots, rows, visit)
+                }
+            }
+        }
+    }
+
+    /// Borrows structurally validated ids when possible, otherwise collects into reusable scratch.
+    /// Temporal filtering uses the captured pre-mutation window and preserves candidate order.
     fn prepared_candidates<'a>(
         &self,
         plan: &'a super::plan::ResolvedPlan,
-        materialized: Option<(&'a [EntityId], bool)>,
+        materialized: Option<&'a [EntityId]>,
         since: ChangeTick,
         captured_now: ChangeTick,
         scratch: &'a mut Vec<EntityId>,
@@ -253,11 +458,10 @@ impl World {
         if plan.empty_temporal_window(since, captured_now) {
             return PreparedCandidates::Borrowed(&[]);
         }
-        let Some((ids, apply_temporal)) = materialized else {
+        let Some(ids) = materialized else {
             if let super::plan::TraversalSource::Exact { ids } = &plan.traversal {
                 if plan.exact_id_policy == Some(crate::query::ExactIdPolicy::ErrorOnUnavailable)
-                    && plan.added_indices.is_empty()
-                    && plan.changed_indices.is_empty()
+                    && !plan.windowed()
                 {
                     // Strict availability was checked before this batch acquired its rows.
                     return PreparedCandidates::Borrowed(ids.ordered());
@@ -266,7 +470,7 @@ impl World {
             collect_query1_entities_into(self, plan, since, captured_now, scratch);
             return PreparedCandidates::Scratch(scratch);
         };
-        if !apply_temporal {
+        if !plan.windowed() {
             return PreparedCandidates::Borrowed(ids);
         }
         scratch.clear();
@@ -372,13 +576,14 @@ impl World {
             (entity, tick)
         }));
         if is_table {
-            return rows.try_for_each(|(entity, tick)| {
-                let value = self
-                    .archetypes
-                    .get_table_mut(entity, index as u32, tick)
-                    .ok_or_else(|| missing::<T>(entity))?;
-                f(entity, value, &mut effects)
-            });
+            return self.archetypes.visit_cells::<true, _, _>(
+                index as u32,
+                rows,
+                |entity, _, value| {
+                    let value = value.ok_or_else(|| missing::<T>(entity))?;
+                    f(entity, value, &mut effects)
+                },
+            );
         }
         let store = self
             .sparse_stores
@@ -441,34 +646,29 @@ impl World {
                     f(entity, a, b, &mut effects)
                 })
             }
-            (true, true) => rows.try_for_each(|(entity, tick)| {
-                let (a, b) = self
-                    .archetypes
-                    .get_two_table_mut::<A, B>(
-                        entity,
-                        primary_index as u32,
-                        second_index as u32,
-                        tick,
-                    )
-                    .ok_or_else(|| missing_table_pair(entity))?;
-                f(entity, a, b, &mut effects)
-            }),
+            (true, true) => self.archetypes.visit_pairs::<true, _, _, _>(
+                (primary_index as u32, second_index as u32),
+                rows,
+                missing_table_pair,
+                |entity, a, b| f(entity, a, b, &mut effects),
+            ),
             (false, true) => {
                 let store = self
                     .sparse_stores
                     .get_mut(primary_index)
                     .and_then(|store| store.typed_mut::<A>())
                     .ok_or_else(|| wrong_storage(primary_index))?;
-                rows.try_for_each(|(entity, tick)| {
-                    let a = store
-                        .get_mut_with_tick(entity, tick)
-                        .ok_or_else(|| missing::<A>(entity))?;
-                    let b = self
-                        .archetypes
-                        .get_table_mut::<B>(entity, second_index as u32, tick)
-                        .ok_or_else(|| missing::<B>(entity))?;
-                    f(entity, a, b, &mut effects)
-                })
+                self.archetypes.visit_cells::<true, _, _>(
+                    second_index as u32,
+                    rows,
+                    |entity, tick, value| {
+                        let a = store
+                            .get_mut_with_tick(entity, tick)
+                            .ok_or_else(|| missing::<A>(entity))?;
+                        let b = value.ok_or_else(|| missing::<B>(entity))?;
+                        f(entity, a, b, &mut effects)
+                    },
+                )
             }
             (true, false) => {
                 let store = self
@@ -476,16 +676,17 @@ impl World {
                     .get_mut(second_index)
                     .and_then(|store| store.typed_mut::<B>())
                     .ok_or_else(|| wrong_storage(second_index))?;
-                rows.try_for_each(|(entity, tick)| {
-                    let a = self
-                        .archetypes
-                        .get_table_mut::<A>(entity, primary_index as u32, tick)
-                        .ok_or_else(|| missing::<A>(entity))?;
-                    let b = store
-                        .get_mut_with_tick(entity, tick)
-                        .ok_or_else(|| missing::<B>(entity))?;
-                    f(entity, a, b, &mut effects)
-                })
+                self.archetypes.visit_cells::<true, _, _>(
+                    primary_index as u32,
+                    rows,
+                    |entity, tick, value| {
+                        let a = value.ok_or_else(|| missing::<A>(entity))?;
+                        let b = store
+                            .get_mut_with_tick(entity, tick)
+                            .ok_or_else(|| missing::<B>(entity))?;
+                        f(entity, a, b, &mut effects)
+                    },
+                )
             }
         }
     }
@@ -561,12 +762,11 @@ impl World {
                     visit(entity, a, b)
                 })
             }
-            (true, true) => self.archetypes.visit_mut_read_rows(
-                primary_index as u32,
-                second_index as u32,
+            (true, true) => self.archetypes.visit_pairs::<false, _, _, _>(
+                (primary_index as u32, second_index as u32),
                 rows,
                 missing_table_pair,
-                visit,
+                |entity, a, b: &mut B| visit(entity, a, b),
             ),
             (false, true) => {
                 let store = self
@@ -574,16 +774,17 @@ impl World {
                     .get_mut(primary_index)
                     .and_then(|store| store.typed_mut::<A>())
                     .ok_or_else(|| wrong_storage(primary_index))?;
-                rows.try_for_each(|(entity, tick)| {
-                    let a = store
-                        .get_mut_with_tick(entity, tick)
-                        .ok_or_else(|| missing::<A>(entity))?;
-                    let b = self
-                        .archetypes
-                        .get_table::<B>(entity, second_index as u32)
-                        .ok_or_else(|| missing::<B>(entity))?;
-                    visit(entity, a, b)
-                })
+                self.archetypes.visit_cells::<false, _, _>(
+                    second_index as u32,
+                    rows,
+                    |entity, tick, value| {
+                        let a = store
+                            .get_mut_with_tick(entity, tick)
+                            .ok_or_else(|| missing::<A>(entity))?;
+                        let b = value.ok_or_else(|| missing::<B>(entity))?;
+                        visit(entity, a, b)
+                    },
+                )
             }
             (true, false) => {
                 let store = self
@@ -591,14 +792,15 @@ impl World {
                     .get(second_index)
                     .and_then(|store| store.typed::<B>())
                     .ok_or_else(|| missing::<B>(entities[0]))?;
-                rows.try_for_each(|(entity, tick)| {
-                    let b = store.get(entity).ok_or_else(|| missing::<B>(entity))?;
-                    let a = self
-                        .archetypes
-                        .get_table_mut::<A>(entity, primary_index as u32, tick)
-                        .ok_or_else(|| missing::<A>(entity))?;
-                    visit(entity, a, b)
-                })
+                self.archetypes.visit_cells::<true, _, _>(
+                    primary_index as u32,
+                    rows,
+                    |entity, _, value| {
+                        let b = store.get(entity).ok_or_else(|| missing::<B>(entity))?;
+                        let a = value.ok_or_else(|| missing::<A>(entity))?;
+                        visit(entity, a, b)
+                    },
+                )
             }
         }
     }

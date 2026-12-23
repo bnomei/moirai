@@ -1,7 +1,7 @@
 //! Checked [`World`] schema construction.
 //!
-//! Registers components, resources, state, and events, then materializes sparse stores,
-//! archetype column factories, and lifecycle event channels in [`WorldBuilder::build`].
+//! Component registration fixes each component's lifecycle policy and registers enabled
+//! channels. [`WorldBuilder::build`] creates the world and allocates event storage.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -65,6 +65,7 @@ pub struct WorldBuilder {
     resource_seeds: Vec<ResourceSeed>,
     event_registry: EventRegistry,
     lifecycle_registry: ComponentLifecycleRegistry,
+    component_lifecycle_events: bool,
 }
 
 impl WorldBuilder {
@@ -79,10 +80,26 @@ impl WorldBuilder {
             resource_seeds: Vec::new(),
             event_registry: EventRegistry::new(),
             lifecycle_registry: ComponentLifecycleRegistry::new(),
+            component_lifecycle_events: true,
         }
     }
 
-    /// Register typed component `T` with `options` and wire lifecycle events.
+    /// Sets the default for component addition and removal events (enabled initially).
+    ///
+    /// Set this before registering components or tags to apply it to the whole world.
+    /// Changing the default affects subsequent registrations only. An explicit
+    /// [`ComponentOptions::with_lifecycle_events`] takes precedence. Registering the
+    /// same component again with a different effective policy returns a conflict.
+    ///
+    /// Disabled components allocate neither channel. Their query membership and
+    /// change ticks still update, and events registered with [`Self::add_event`]
+    /// keep their own retention policy.
+    pub fn component_lifecycle_events(&mut self, enabled: bool) -> &mut Self {
+        self.component_lifecycle_events = enabled;
+        self
+    }
+
+    /// Register typed component `T` with its storage and lifecycle event policy.
     pub fn register_component<T: 'static>(
         &mut self,
         options: ComponentOptions,
@@ -108,15 +125,23 @@ impl WorldBuilder {
         } else {
             ComponentFactory::Table(table_column_factory::<T>())
         };
-        self.finish_component(id, factory)
+        self.finish_component(id, factory, options)
     }
 
-    /// Register an untyped tag component identified by `name`.
+    /// Register an untyped tag using the current lifecycle event default.
     pub fn register_tag(&mut self, name: &str) -> Result<ComponentId, RegistrationError> {
-        let id = self
-            .registry
-            .register_untyped(&self.owner, name, ComponentOptions::tag())?;
-        self.finish_component(id, ComponentFactory::Sparse(SparseStore::new_tag))
+        self.register_tag_with_options(name, ComponentOptions::tag())
+    }
+
+    /// Register an untyped tag with an optional lifecycle override.
+    /// Only [`ComponentOptions::tag`] is valid for untyped registration.
+    pub fn register_tag_with_options(
+        &mut self,
+        name: &str,
+        options: ComponentOptions,
+    ) -> Result<ComponentId, RegistrationError> {
+        let id = self.registry.register_untyped(&self.owner, name, options)?;
+        self.finish_component(id, ComponentFactory::Sparse(SparseStore::new_tag), options)
     }
 
     /// Reserve a resource slot for `R` without seeding an initial value.
@@ -161,7 +186,9 @@ impl WorldBuilder {
         self.event_registry.register::<E>(&self.owner, options)
     }
 
-    /// Materialize storage, resources, events, and seeded values into a [`World`].
+    /// Builds a [`World`] with fixed component and resource slots.
+    /// All registrations finish before any seed runs, so seeding and runtime
+    /// access resolve each type to the same slot.
     pub fn build(self) -> Result<World, WorldError> {
         // The original full-span factory lookup rejected a registry whose u32 IDs wrapped.
         assert_eq!(
@@ -178,6 +205,7 @@ impl WorldBuilder {
         for registrar in self.resource_registrars {
             registrar(&mut resources);
         }
+        let resources = resources.seal();
         let storage = EventStorage::from_retentions(self.event_registry.retentions());
         let events = WorldEvents {
             registry: self.event_registry,
@@ -213,8 +241,29 @@ impl WorldBuilder {
         &mut self,
         id: ComponentId,
         factory: ComponentFactory,
+        options: ComponentOptions,
     ) -> Result<ComponentId, RegistrationError> {
         let index = id.index();
+        let enabled = options
+            .lifecycle_events
+            .unwrap_or(self.component_lifecycle_events);
+        if index < self.sparse_factories.len().max(self.table_factories.len()) {
+            // A repeat must not rewire channels or invalidate previously issued event IDs.
+            if self
+                .lifecycle_registry
+                .added_event_id(&self.owner, index)
+                .is_some()
+                != enabled
+            {
+                return Err(RegistrationError::LayoutConflict {
+                    name: self.registry.component_name(&id),
+                    detail: alloc::string::String::from(
+                        "conflicting component lifecycle event policy",
+                    ),
+                });
+            }
+            return Ok(id);
+        }
         match factory {
             ComponentFactory::Sparse(make) => {
                 Self::set_factory(&mut self.sparse_factories, index, make)
@@ -223,18 +272,18 @@ impl WorldBuilder {
                 Self::set_factory(&mut self.table_factories, index, make)
             }
         }
-        self.lifecycle_registry
-            .register_component(&mut self.event_registry, &self.owner, index)
-            .map_err(map_lifecycle_registration_error)?;
+        if enabled {
+            self.lifecycle_registry
+                .register_component(&mut self.event_registry, &self.owner, index)
+                .map_err(map_lifecycle_registration_error)?;
+        }
         Ok(id)
     }
 
     fn set_factory<F: Copy>(slots: &mut Vec<Option<F>>, index: usize, factory: F) {
-        // Keep holes below the last real factory; an exact repeat must not truncate the tail.
-        if slots.len() <= index {
-            slots.resize(index + 1, None);
-        }
-        slots[index] = Some(factory);
+        // Intervening indices belong to the other storage kind.
+        slots.resize(index, None);
+        slots.push(Some(factory));
     }
 
     fn replace_resource_seed<R: 'static>(&mut self, seed: ResourceSeeder) {

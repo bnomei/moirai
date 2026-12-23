@@ -104,6 +104,12 @@ impl<'w> QueryEffects<'w> {
         }
     }
 
+    /// The entity that owns a row, for a visit whose callback also holds these effects.
+    #[inline]
+    pub(crate) fn row_entity(&self, slot: u32) -> EntityId {
+        self.allocator.row_entity(slot)
+    }
+
     /// Structural commands when the active stage operation is `Update`.
     pub fn commands(&mut self) -> Result<QueryCommands<'_>, QueryError> {
         match self.run_guard.operation() {

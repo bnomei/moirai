@@ -1,7 +1,8 @@
 //! Typed [`World`] access helpers.
 //!
-//! [`DenseEntityScratch`] provides generational, entity-keyed transient storage for
-//! per-system scratch data that must not outlive live entity handles.
+//! [`DenseEntityScratch`] validates world ownership and entity generation on access.
+//! Stale values remain stored until explicitly removed by retention, clearing, or slot reuse;
+//! this scratch storage is independent of component membership and change detection.
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -59,6 +60,8 @@ impl<V> DenseSlot<V> {
 /// Values are addressed directly by entity slot. An active-slot list keeps clearing
 /// and liveness retention proportional to the number of stored values rather than
 /// the highest entity slot that has been observed.
+/// Replacing a stale generation or removing an entry repairs slot/list bookkeeping before
+/// dropping its value. If that destructor unwinds, unvisited entries remain stored.
 pub struct DenseEntityScratch<V> {
     owner: u32,
     slots: Vec<DenseSlot<V>>,
@@ -251,7 +254,10 @@ impl<V> DenseEntityScratch<V> {
     }
 
     fn ensure_slot(&mut self, slot_index: usize) {
-        self.slots.resize_with(slot_index + 1, DenseSlot::vacant);
+        // Never shrink: higher slots may still own values and active-list entries.
+        if self.slots.len() <= slot_index {
+            self.slots.resize_with(slot_index + 1, DenseSlot::vacant);
+        }
     }
 
     fn slot_value(&self, entity: EntityId) -> Option<&V> {

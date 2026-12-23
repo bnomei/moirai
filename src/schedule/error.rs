@@ -41,6 +41,8 @@ pub enum BuildError {
     MissingRequiredResource { name: String },
     /// System event role references an unregistered event or lifecycle channel.
     UnregisteredEventRole { system: String, event: String },
+    /// A declared add or remove consumer requires a channel the component opted out of.
+    ComponentLifecycleEventsDisabled { system: String, component: String },
     /// Frame-retained event operation does not match the system's stage operation.
     EventOperationMismatch {
         system: String,
@@ -132,6 +134,10 @@ impl core::fmt::Display for BuildError {
             Self::UnregisteredEventRole { system, event } => {
                 write!(f, "system '{system}' declares unregistered event role '{event}'")
             }
+            Self::ComponentLifecycleEventsDisabled { system, component } => write!(
+                f,
+                "system '{system}' requires disabled lifecycle events for component '{component}'"
+            ),
             Self::EventOperationMismatch {
                 system,
                 event,

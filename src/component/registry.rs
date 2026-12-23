@@ -45,7 +45,7 @@ pub enum RegistrationError {
         /// Requested entry name.
         requested: String,
     },
-    /// Size, alignment, or owner metadata does not match an existing entry.
+    /// Incompatible layout, ownership, tag options, or lifecycle event policy.
     LayoutConflict {
         /// Registration name associated with the conflict.
         name: String,
@@ -114,11 +114,71 @@ fn type_bucket(type_id: TypeId, mask: usize) -> usize {
     hash.finish() as usize & mask
 }
 
+/// Maps component or resource types to their original registration slots.
+/// Untyped tags keep their slots but have no entry in the hash table.
+#[derive(Clone, Default)]
+pub(crate) struct TypeDirectory(Box<[u32]>);
+
+impl TypeDirectory {
+    /// Builds the index at seal time. Callers scan the registry if it is small,
+    /// has no typed entries, or cannot allocate the buckets.
+    pub(crate) fn new(len: usize, type_at: &dyn Fn(usize) -> Option<TypeId>) -> Self {
+        if len < MIN_INDEXED_ENTRIES || len > u32::MAX as usize {
+            return Self::default();
+        }
+        let typed = (0..len).filter_map(type_at).count();
+        // The entry allocation already holds many words per entry, so this
+        // count fits in usize. Leave at least one empty bucket to terminate misses.
+        let count = (typed + typed.div_ceil(2)).next_power_of_two();
+        let mut slots = Vec::new();
+        if typed != 0 && slots.try_reserve_exact(count).is_ok() {
+            slots.resize(count, EMPTY);
+            let mask = count - 1;
+            for ordinal in 0..len {
+                if let Some(type_id) = type_at(ordinal) {
+                    let mut bucket = type_bucket(type_id, mask);
+                    while slots[bucket] != EMPTY {
+                        bucket = (bucket + 1) & mask;
+                    }
+                    slots[bucket] = ordinal as u32;
+                }
+            }
+        }
+        Self(slots.into_boxed_slice())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Resolves collisions against the full type ID. `type_at` must use the same
+    /// registration order as the registry that built this directory.
+    pub(crate) fn find(
+        &self,
+        type_id: TypeId,
+        type_at: impl Fn(usize) -> Option<TypeId>,
+    ) -> Option<usize> {
+        let mask = self.0.len().checked_sub(1)?;
+        let mut bucket = type_bucket(type_id, mask);
+        loop {
+            let candidate = self.0[bucket];
+            if candidate == EMPTY {
+                return None;
+            }
+            let index = candidate as usize;
+            if type_at(index) == Some(type_id) {
+                return Some(index);
+            }
+            bucket = (bucket + 1) & mask;
+        }
+    }
+}
+
 /// Checked component registration table.
 pub(crate) struct ComponentRegistry {
     entries: Vec<ComponentEntry>,
-    // Derived only when sealing a wide registry. Empty means use the dense scan.
-    type_slots: Box<[u32]>,
+    // Derived only when sealing.
+    directory: TypeDirectory,
 }
 
 impl ComponentId {
@@ -147,33 +207,12 @@ impl ComponentRegistry {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
-            type_slots: Box::default(),
+            directory: TypeDirectory::default(),
         }
     }
 
     pub(crate) fn seal(mut self) -> Self {
-        if self.len() < MIN_INDEXED_ENTRIES || self.len() > u32::MAX as usize {
-            return self;
-        }
-        let typed = self.entries.iter().filter(|e| e.type_id.is_some()).count();
-        // The entry allocation already holds many words per component, so this
-        // count fits in usize. Leave at least one empty bucket to terminate misses.
-        let count = (typed + typed.div_ceil(2)).next_power_of_two();
-        let mut slots = Vec::new();
-        if typed != 0 && slots.try_reserve_exact(count).is_ok() {
-            slots.resize(count, EMPTY);
-            let mask = count - 1;
-            for (ordinal, entry) in self.entries.iter().enumerate() {
-                if let Some(type_id) = entry.type_id {
-                    let mut bucket = type_bucket(type_id, mask);
-                    while slots[bucket] != EMPTY {
-                        bucket = (bucket + 1) & mask;
-                    }
-                    slots[bucket] = ordinal as u32;
-                }
-            }
-        }
-        self.type_slots = slots.into_boxed_slice();
+        self.directory = TypeDirectory::new(self.len(), &|index| self.entries[index].type_id);
         self
     }
 
@@ -263,25 +302,18 @@ impl ComponentRegistry {
 
     #[inline]
     pub(crate) fn index_of_type(&self, type_id: TypeId) -> Option<usize> {
-        if self.type_slots.is_empty() {
+        if self.directory.is_empty() {
             return self
                 .entries
                 .iter()
                 .position(|entry| entry.type_id == Some(type_id));
         }
-        let mask = self.type_slots.len() - 1;
-        let mut bucket = type_bucket(type_id, mask);
-        loop {
-            let candidate = self.type_slots[bucket];
-            if candidate == EMPTY {
-                return None;
-            }
-            let index = candidate as usize;
-            if self.entries[index].type_id == Some(type_id) {
-                return Some(index);
-            }
-            bucket = (bucket + 1) & mask;
-        }
+        self.directory
+            .find(type_id, |index| self.entries[index].type_id)
+    }
+
+    pub(crate) fn directory(&self) -> &TypeDirectory {
+        &self.directory
     }
 
     pub(crate) fn id_of<T: 'static>(&self, owner: &WorldOwner) -> Option<ComponentId> {
@@ -351,7 +383,7 @@ impl ComponentRegistry {
 
         let index = self.entries.len() as u32;
         // Normally only the builder registers. Never leave a stale directory on append.
-        self.type_slots = Box::default();
+        self.directory = TypeDirectory::default();
         self.entries.push(ComponentEntry {
             name: requested.into_stored(),
             type_id,

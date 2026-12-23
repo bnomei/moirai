@@ -2,32 +2,89 @@
 //!
 //! Entities sharing the same table-component signature live in one archetype row set.
 //! Inserts and removals relocate rows between archetypes while preserving change ticks.
+//! Locations and rows use entity slots, not generations; World validates handles and removes
+//! rows before recycling slots. Entities without table components have no archetype location.
 
 use crate::component::{ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::EntityId;
-use crate::storage::table::{ErasedTableColumn, TypedTableColumn};
+use crate::storage::table::{Cells, ErasedTableColumn, TypedTableColumn};
 use crate::time::ChangeTick;
+use crate::world::query::plan::Term;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::any::Any;
+use core::any::{Any, TypeId};
 use core::num::NonZeroU32;
 
 pub(crate) type TableColumnFactory = fn() -> Box<dyn ErasedTableColumn>;
 
 const WORD_BITS: usize = usize::BITS as usize;
+const ALIGNED: &str = "table columns and entity slots stay aligned";
 
-// A failed row may have stamped A already. Acquire in physical column order.
-fn ordered_pair<A, B>(
-    a_first: bool,
-    a: impl FnOnce() -> Option<A>,
-    b: impl FnOnce() -> Option<B>,
-) -> Option<(A, B)> {
-    if a_first {
-        Some((a()?, b()?))
-    } else {
-        let b = b()?;
-        Some((a()?, b))
+/// Preserves partial change stamping when a widened query names the wrong column type.
+/// Physical column order determines which mutable columns are stamped before the first type
+/// mismatch stops acquisition. `wanted` contains column positions, requested types, and stamps.
+#[cold]
+fn stamp_unbound_row(
+    columns: &mut [Box<dyn ErasedTableColumn>],
+    wanted: &mut [(usize, TypeId, bool)],
+    row: usize,
+    tick: ChangeTick,
+) {
+    wanted.sort_unstable_by_key(|&(at, ..)| at);
+    for &mut (at, type_id, stamp) in wanted {
+        let column = &mut *columns[at];
+        if stamp {
+            column.mark_changed(row, tick);
+        }
+        if ErasedTableColumn::type_id(column) != type_id {
+            break;
+        }
     }
+}
+
+#[inline]
+fn two_columns(
+    columns: &mut [Box<dyn ErasedTableColumn>],
+    a: usize,
+    b: usize,
+) -> (&mut dyn ErasedTableColumn, &mut dyn ErasedTableColumn) {
+    let (low, high) = columns.split_at_mut(a.max(b));
+    if a < b {
+        (&mut *low[a], &mut *high[0])
+    } else {
+        (&mut *high[0], &mut *low[b])
+    }
+}
+
+/// Exclusive row-aligned view of one archetype for in-place query visitation.
+/// Column access requires present indices with matching types; a pair must use distinct indices.
+/// Table-term filtering does not validate types or sparse membership; callers check those.
+pub(crate) struct Table<'a> {
+    pub slots: &'a [u32],
+    signature: &'a Signature,
+    columns: &'a mut [Box<dyn ErasedTableColumn>],
+}
+
+impl<'a> Table<'a> {
+    pub(crate) fn column<T: 'static>(self, index: usize) -> Cells<'a, T> {
+        let at = self.signature.position(index as u32).expect(ALIGNED);
+        bind(&mut *self.columns[at]).expect(ALIGNED)
+    }
+
+    pub(crate) fn column_pair<A: 'static, B: 'static>(
+        self,
+        index_a: usize,
+        index_b: usize,
+    ) -> (Cells<'a, A>, Cells<'a, B>) {
+        let at = |index| self.signature.position(index as u32).expect(ALIGNED);
+        let (a, b) = two_columns(self.columns, at(index_a), at(index_b));
+        (bind(a).expect(ALIGNED), bind(b).expect(ALIGNED))
+    }
+}
+
+fn bind<T: 'static>(column: &mut dyn ErasedTableColumn) -> Option<Cells<'_, T>> {
+    let column = column.as_any_mut().downcast_mut::<TypedTableColumn<T>>()?;
+    Some(column.cells())
 }
 
 /// Sorted set of table component indices that identifies one archetype.
@@ -47,12 +104,28 @@ impl Signature {
         self.components.binary_search(&component_index).is_ok()
     }
 
+    fn satisfies(&self, terms: &[Term]) -> bool {
+        terms
+            .iter()
+            .all(|term| !term.table || self.contains(term.index) == term.wanted)
+    }
+
     fn position(&self, component_index: u32) -> Option<usize> {
         if self.components.len() <= 16 {
             self.components.iter().position(|&i| i == component_index)
         } else {
             self.components.binary_search(&component_index).ok()
         }
+    }
+
+    /// Whether this signature is `smaller` plus `component_index`, which `smaller` lacks.
+    fn adds(&self, smaller: &Self, component_index: u32) -> bool {
+        let (larger, smaller) = (&self.components, &smaller.components);
+        let at = smaller.partition_point(|&index| index < component_index);
+        larger.len() == smaller.len() + 1
+            && larger[at] == component_index
+            && larger[..at] == smaller[..at]
+            && larger[at + 1..] == smaller[at..]
     }
 
     fn with_added(mut self, component_index: u32) -> Self {
@@ -89,6 +162,29 @@ impl Location {
 
     fn row(self) -> u32 {
         self.row_one.get() - 1
+    }
+}
+
+/// Finishes removing a row from all columns if a component destructor unwinds.
+/// The iterator advances before each removal, and each column detaches its value and ticks
+/// before dropping it. Drop therefore resumes at the next column; a second panic aborts.
+struct RowRemoval<'a> {
+    columns: core::slice::IterMut<'a, Box<dyn ErasedTableColumn>>,
+    row: usize,
+}
+
+impl RowRemoval<'_> {
+    // Only typed removal supplies an output, and then the table has a single column.
+    fn run(&mut self, mut output: Option<&mut dyn Any>) {
+        for column in self.columns.by_ref() {
+            column.remove_row(self.row, output.take());
+        }
+    }
+}
+
+impl Drop for RowRemoval<'_> {
+    fn drop(&mut self) {
+        self.run(None);
     }
 }
 
@@ -202,128 +298,158 @@ impl ArchetypeStorage {
             .value_and_changed_mut(location.row() as usize)
     }
 
-    pub(crate) fn get_two_table_mut<TA: 'static, TB: 'static>(
-        &mut self,
-        entity: EntityId,
-        index_a: u32,
-        index_b: u32,
-        tick: ChangeTick,
-    ) -> Option<(&mut TA, &mut TB)> {
-        if index_a == index_b {
-            return None;
-        }
-        let location = self.location(entity)?;
-        let archetype = location.archetype as usize;
-        let signature = &self.signatures[archetype];
-        let col_a = signature.position(index_a)?;
-        let col_b = signature.position(index_b)?;
-        let row = location.row() as usize;
-        let columns = &mut self.columns[archetype];
-        if col_a < col_b {
-            let (left, right) = columns.split_at_mut(col_b);
-            let a = left[col_a].get_value_mut(row, tick)?.downcast_mut::<TA>()?;
-            let b = right[0].get_value_mut(row, tick)?.downcast_mut::<TB>()?;
-            Some((a, b))
-        } else {
-            let (left, right) = columns.split_at_mut(col_a);
-            let b = left[col_b].get_value_mut(row, tick)?.downcast_mut::<TB>()?;
-            let a = right[0].get_value_mut(row, tick)?.downcast_mut::<TA>()?;
-            Some((a, b))
-        }
-    }
-
+    /// Visits `rows` with two distinct columns of the same entity, resolving both typed columns
+    /// once per run of rows from the same archetype. Only a `STAMP_B` visit marks B changed.
     #[inline(never)]
-    pub(crate) fn visit_mut_read_rows<A: 'static, B: 'static, E>(
+    pub(crate) fn visit_pairs<const STAMP_B: bool, A: 'static, B: 'static, E>(
         &mut self,
-        index_a: u32,
-        index_b: u32,
+        (index_a, index_b): (u32, u32),
         rows: impl Iterator<Item = (EntityId, ChangeTick)>,
         missing: impl Fn(EntityId) -> E,
-        mut visit: impl FnMut(EntityId, &mut A, &B) -> Result<(), E>,
+        mut visit: impl FnMut(EntityId, &mut A, &mut B) -> Result<(), E>,
     ) -> Result<(), E> {
         let locations = &self.locations;
         let mut rows = rows.map(|(entity, tick)| {
-            let loc = locations.get(entity.slot() as usize).copied().flatten();
-            (entity, tick, loc)
+            let location = locations.get(entity.slot() as usize).copied().flatten();
+            (entity, tick, location)
         });
         let mut pending = rows.next();
-        while let Some((entity, tick, loc)) = pending {
-            let loc = loc.ok_or_else(|| missing(entity))?;
-            let arch = loc.archetype as usize;
-            let signature = &self.signatures[arch];
+        while let Some((mut entity, mut tick, location)) = pending {
+            let mut location = location.ok_or_else(|| missing(entity))?;
+            let archetype = location.archetype;
+            let signature = &self.signatures[archetype as usize];
             let col_a = signature.position(index_a).ok_or_else(|| missing(entity))?;
             let col_b = signature.position(index_b).ok_or_else(|| missing(entity))?;
-            let (lo, hi) = self.columns[arch].split_at_mut(col_a.max(col_b));
-            let (a, b) = if col_a < col_b {
-                (&mut lo[col_a], &hi[0])
-            } else if col_a > col_b {
-                (&mut hi[0], &lo[col_b])
-            } else {
+            if col_a == col_b {
+                return Err(missing(entity));
+            }
+            let (a, b) = two_columns(&mut self.columns[archetype as usize], col_a, col_b);
+            let (Some(mut a), Some(mut b)) = (bind::<A>(a), bind::<B>(b)) else {
+                stamp_unbound_row(
+                    &mut self.columns[archetype as usize],
+                    &mut [
+                        (col_a, TypeId::of::<A>(), true),
+                        (col_b, TypeId::of::<B>(), STAMP_B),
+                    ],
+                    location.row() as usize,
+                    tick,
+                );
                 return Err(missing(entity));
             };
-            let row = loc.row() as usize;
-            let first_a = &mut **a;
-            let (first_a, first_b) = ordered_pair(
-                col_a < col_b,
-                move || first_a.get_value_mut(row, tick)?.downcast_mut::<A>(),
-                || b.get_value(row)?.downcast_ref::<B>(),
-            )
-            .ok_or_else(|| missing(entity))?;
-            visit(entity, first_a, first_b)?;
-
-            // Advance only after a successful visit. Leave the first foreign (or
-            // unlocated) row in pending; its tick must not be issued a second time.
-            let mut tail = core::iter::from_fn(|| {
+            // Ask for the next row, and so issue its tick, only after a successful visit.
+            loop {
+                let row = location.row() as usize;
+                let a = a.stamp(row, tick).expect(ALIGNED);
+                let b = if STAMP_B {
+                    b.stamp(row, tick)
+                } else {
+                    b.get(row)
+                };
+                visit(entity, a, b.expect(ALIGNED))?;
                 pending = rows.next();
-                let (entity, tick, next) = pending?;
-                let next = next?;
-                (next.archetype == loc.archetype).then_some((entity, tick, next.row() as usize))
-            });
-            let Some(second) = tail.next() else {
-                continue;
-            };
-            // The erased row succeeded. TypedTableColumn<T> is the only erased
-            // implementation and always exposes T, so these checked casts must match.
-            let a = a
-                .as_any_mut()
-                .downcast_mut::<TypedTableColumn<A>>()
-                .expect("first row verified column A");
-            let b = b
-                .as_any()
-                .downcast_ref::<TypedTableColumn<B>>()
-                .expect("first row verified column B")
-                .values();
-            for (entity, tick, row) in core::iter::once(second).chain(tail) {
-                let a = &mut *a;
-                let (a, b) = ordered_pair(
-                    col_a < col_b,
-                    move || {
-                        let (value, changed) = a.value_and_changed_mut(row)?;
-                        *changed = tick.raw();
-                        Some(value)
-                    },
-                    || b.get(row),
-                )
-                .ok_or_else(|| missing(entity))?;
-                visit(entity, a, b)?;
+                match pending {
+                    Some((next, next_tick, Some(at))) if at.archetype == archetype => {
+                        (entity, tick, location) = (next, next_tick, at);
+                    }
+                    _ => break,
+                }
             }
         }
         Ok(())
     }
 
-    pub fn get_table_mut<T: 'static>(
+    /// Visits the rows of another driver whose entity also has `component_index`, resolving the
+    /// typed column once per run of rows from the same archetype. The caller checked its type.
+    #[inline(always)]
+    pub(crate) fn visit_slots<X, T: 'static, E>(
         &mut self,
-        entity: EntityId,
+        component_index: usize,
+        slots: &[u32],
+        rows: Cells<'_, X>,
+        mut visit: impl FnMut(u32, (&mut X, &mut u64), (&mut T, &mut u64)) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let locations = &self.locations;
+        let mut rows = slots.iter().zip(rows.rows()).filter_map(|(&slot, row)| {
+            let location = locations.get(slot as usize).copied().flatten()?;
+            Some((slot, row, location))
+        });
+        let mut pending = rows.next();
+        while let Some((mut slot, mut row, mut location)) = pending {
+            let archetype = location.archetype;
+            let at = self.signatures[archetype as usize].position(component_index as u32);
+            let mut cells =
+                at.map(|at| bind::<T>(&mut *self.columns[archetype as usize][at]).expect(ALIGNED));
+            loop {
+                if let Some(cells) = &mut cells {
+                    visit(
+                        slot,
+                        row,
+                        cells.row(location.row() as usize).expect(ALIGNED),
+                    )?;
+                }
+                pending = rows.next();
+                match pending {
+                    Some((next, beside, at)) if at.archetype == archetype => {
+                        (slot, row, location) = (next, beside, at);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits `rows` with their value in one column, resolving the typed column once per run of
+    /// rows from the same archetype. Only a `STAMP` visit marks the values changed. A row without
+    /// the column gets `None` and ends the visit, so the caller decides which missing storage it
+    /// reports first.
+    #[inline(always)]
+    pub(crate) fn visit_cells<const STAMP: bool, T: 'static, E>(
+        &mut self,
         component_index: u32,
-        tick: ChangeTick,
-    ) -> Option<&mut T> {
-        let location = self.location(entity)?;
-        let archetype = location.archetype as usize;
-        let column = self.signatures[archetype].position(component_index)?;
-        let row = location.row() as usize;
-        self.columns[archetype][column]
-            .get_value_mut(row, tick)?
-            .downcast_mut::<T>()
+        rows: impl Iterator<Item = (EntityId, ChangeTick)>,
+        mut visit: impl FnMut(EntityId, ChangeTick, Option<&mut T>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let locations = &self.locations;
+        let mut rows = rows.map(|(entity, tick)| {
+            let location = locations.get(entity.slot() as usize).copied().flatten();
+            (entity, tick, location)
+        });
+        let mut pending = rows.next();
+        while let Some((mut entity, mut tick, location)) = pending {
+            let found = location.and_then(|location| {
+                let signature = &self.signatures[location.archetype as usize];
+                Some((location, signature.position(component_index)?))
+            });
+            let Some((mut location, at)) = found else {
+                return visit(entity, tick, None);
+            };
+            let archetype = location.archetype;
+            let columns = &mut self.columns[archetype as usize];
+            let Some(mut cells) = bind::<T>(&mut *columns[at]) else {
+                let wanted = &mut [(at, TypeId::of::<T>(), STAMP)];
+                stamp_unbound_row(columns, wanted, location.row() as usize, tick);
+                return visit(entity, tick, None);
+            };
+            // Ask for the next row, and so issue its tick, only after a successful visit.
+            loop {
+                let row = location.row() as usize;
+                let value = if STAMP {
+                    cells.stamp(row, tick)
+                } else {
+                    cells.get(row)
+                };
+                visit(entity, tick, value)?;
+                pending = rows.next();
+                match pending {
+                    Some((next, next_tick, Some(at))) if at.archetype == archetype => {
+                        (entity, tick, location) = (next, next_tick, at);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn remove_table_index(&mut self, entity: EntityId, component_index: u32) -> bool {
@@ -392,22 +518,38 @@ impl ArchetypeStorage {
             .sum()
     }
 
-    pub(crate) fn entity_slot_slices_with_component(
-        &self,
-        component_index: u32,
-    ) -> impl Iterator<Item = &[u32]> {
+    /// Row slots of archetypes satisfying all table terms; sparse terms are checked elsewhere.
+    pub(crate) fn runs<'a>(&'a self, terms: &'a [Term]) -> impl Iterator<Item = &'a [u32]> {
         self.signatures
             .iter()
             .zip(&self.entity_slots)
-            .filter_map(move |(signature, slots)| {
-                signature
-                    .contains(component_index)
-                    .then_some(slots.as_slice())
+            .filter(move |(signature, _)| signature.satisfies(terms))
+            .map(|(_, slots)| slots.as_slice())
+    }
+
+    /// [`Self::runs`] with the columns of each archetype.
+    pub(crate) fn tables_mut<'a>(
+        &'a mut self,
+        terms: &'a [Term],
+    ) -> impl Iterator<Item = Table<'a>> {
+        self.signatures
+            .iter()
+            .zip(&self.entity_slots)
+            .zip(&mut self.columns)
+            .filter(move |((signature, _), _)| signature.satisfies(terms))
+            .map(|((signature, slots), columns)| Table {
+                slots,
+                signature,
+                columns,
             })
     }
 
-    pub(crate) fn entity_slots(&self, archetype: usize) -> &[u32] {
-        &self.entity_slots[archetype]
+    pub(crate) fn run(&self, archetype: usize, terms: &[Term]) -> &[u32] {
+        if self.signatures[archetype].satisfies(terms) {
+            &self.entity_slots[archetype]
+        } else {
+            &[]
+        }
     }
 
     /// After an empty table, discard only a provably empty prefix of a sorted driver list.
@@ -480,16 +622,20 @@ impl ArchetypeStorage {
                 return edge.with;
             }
         }
-        let current = if let Some(source) = source {
-            let current = &self.signatures[source as usize];
-            if current.contains(component) {
-                return source;
-            }
-            current.clone()
-        } else {
-            Signature::empty()
+        let empty = Signature::empty();
+        let current = match source {
+            Some(source) if self.signatures[source as usize].contains(component) => return source,
+            Some(source) => &self.signatures[source as usize],
+            None => &empty,
         };
-        let with = self.find_or_create_archetype(&current.with_added(component));
+        let found = self
+            .signatures
+            .iter()
+            .position(|existing| existing.adds(current, component));
+        let with = match found {
+            Some(index) => index as u32,
+            None => self.create_archetype(current.clone().with_added(component)),
+        };
         self.last_transition = Some(Transition {
             component,
             without: source,
@@ -512,8 +658,14 @@ impl ArchetypeStorage {
         let without = if current.components.len() == 1 {
             None
         } else {
-            let destination = current.clone().with_removed(component);
-            Some(self.find_or_create_archetype(&destination))
+            let found = self
+                .signatures
+                .iter()
+                .position(|existing| current.adds(existing, component));
+            Some(match found {
+                Some(index) => index as u32,
+                None => self.create_archetype(current.clone().with_removed(component)),
+            })
         };
         self.last_transition = Some(Transition {
             component,
@@ -555,13 +707,18 @@ impl ArchetypeStorage {
         location.row()
     }
 
+    /// Moves retained columns and their ticks, repairing the source's swap-removed slot.
+    ///
+    /// Destinations differ by one component; `None` removes all table components. On insertion,
+    /// the caller fills the new column after relocation. On removal, locations and retained
+    /// columns are settled before the removed value can drop. Whole-row removal uses a guard
+    /// to finish the remaining columns if one destructor unwinds; it does not roll back.
     fn relocate_entity(
         &mut self,
         entity: EntityId,
         destination: Option<u32>,
-        mut output: Option<&mut dyn Any>,
+        output: Option<&mut dyn Any>,
     ) -> u32 {
-        let dest_archetype = destination.map(|dest| dest as usize);
         let source = self.location(entity).expect("entity located");
         let source_archetype = source.archetype as usize;
         let source_row = source.row() as usize;
@@ -576,32 +733,43 @@ impl ArchetypeStorage {
             self.locations[repaired_slot as usize] = Some(source);
         }
 
-        let source_column_count = self.signatures[source_archetype].components.len();
-        for source_column in 0..source_column_count {
-            let component_index = self.signatures[source_archetype].components[source_column];
-            if let Some(dest_archetype) = dest_archetype {
-                if self.signatures[dest_archetype].contains(component_index) {
-                    let dest_column = self.column_position(dest_archetype, component_index);
-                    self.move_table_row(
-                        source_archetype,
-                        source_column,
-                        source_row,
-                        dest_archetype,
-                        dest_column,
-                    );
-                    continue;
-                }
-            }
-            // Only typed removal supplies an output, and it removes exactly one column.
-            self.columns[source_archetype][source_column].remove_row(source_row, output.take());
-        }
-
-        if let Some(dest) = destination {
-            self.append_entity_slot(entity, dest)
-        } else {
+        let Some(dest) = destination else {
             self.clear_location(entity);
-            0
+            RowRemoval {
+                columns: self.columns[source_archetype].iter_mut(),
+                row: source_row,
+            }
+            .run(output);
+            return 0;
+        };
+
+        let dest_archetype = dest as usize;
+        let mut removed_column = None;
+        for source_column in 0..self.signatures[source_archetype].components.len() {
+            let component_index = self.signatures[source_archetype].components[source_column];
+            if !self.signatures[dest_archetype].contains(component_index) {
+                debug_assert!(
+                    removed_column.is_none(),
+                    "a transition removes one component"
+                );
+                removed_column = Some(source_column);
+                continue;
+            }
+            let dest_column = self.column_position(dest_archetype, component_index);
+            self.move_table_row(
+                source_archetype,
+                source_column,
+                source_row,
+                dest_archetype,
+                dest_column,
+            );
         }
+        let row = self.append_entity_slot(entity, dest);
+        // Retained columns and both locations are settled before the removed value can drop.
+        if let Some(column) = removed_column {
+            self.columns[source_archetype][column].remove_row(source_row, output);
+        }
+        row
     }
 
     fn move_table_row(
@@ -624,15 +792,7 @@ impl ArchetypeStorage {
         }
     }
 
-    fn find_or_create_archetype(&mut self, signature: &Signature) -> u32 {
-        if let Some(index) = self
-            .signatures
-            .iter()
-            .position(|existing| existing == signature)
-        {
-            return index as u32;
-        }
-
+    fn create_archetype(&mut self, signature: Signature) -> u32 {
         let mut columns = Vec::with_capacity(signature.components.len());
         for component_index in &signature.components {
             let factory =
@@ -644,7 +804,7 @@ impl ArchetypeStorage {
         if self.occupied.len() == index / WORD_BITS {
             self.occupied.push(0);
         }
-        self.signatures.push(signature.clone());
+        self.signatures.push(signature);
         self.columns.push(columns);
         self.entity_slots.push(Vec::new());
         index as u32
@@ -656,6 +816,13 @@ impl ArchetypeStorage {
             .iter()
             .position(|index| *index == component_index)
             .expect("component in archetype")
+    }
+
+    /// The archetype and row that hold the table components of the entity in `slot`.
+    #[inline]
+    pub(crate) fn locate(&self, slot: u32) -> Option<(u32, usize)> {
+        let location = (*self.locations.get(slot as usize)?)?;
+        Some((location.archetype, location.row() as usize))
     }
 
     fn location(&self, entity: EntityId) -> Option<Location> {
@@ -788,7 +955,7 @@ mod tests {
             }
         }
         assert!(catch_unwind(AssertUnwindSafe(|| storage.remove_entity(entity(0)))).is_err());
-        assert_eq!(drops.borrow().as_slice(), &[0, 1]);
+        assert_eq!(drops.borrow().as_slice(), &[0, 1, 2]);
         assert_eq!(storage.get_table::<Probe>(entity(1), 1).unwrap().0, 4);
         assert_eq!(
             storage.table_added_tick(entity(1), 1),
@@ -825,48 +992,28 @@ mod tests {
         assert!(!storage.has_component(entity(1), 1));
         assert!(storage.table_added_tick(entity(1), 0).is_some());
         assert!(storage
-            .get_table_mut::<Health>(entity(1), 0, later)
+            .table_value_and_changed_mut::<Health>(entity(1), 0)
             .is_some());
     }
 
     #[test]
-    fn get_two_table_mut_rejects_duplicate_index_and_missing_components() {
+    fn table_pairs_cover_both_column_orders_and_stamp_only_mutable_columns() {
         let mut storage = table_storage();
-        let tick = ChangeTick::from_raw(1);
-        storage.insert_table(entity(2), 0, Health(1), tick);
-        assert!(storage
-            .get_two_table_mut::<Health, Mana>(entity(2), 0, 0, tick)
-            .is_none());
-        assert!(storage
-            .get_two_table_mut::<Health, Mana>(entity(2), 0, 1, tick)
-            .is_none());
-        storage.insert_table(entity(2), 1, Mana(4), tick);
-        let (health, mana) = storage
-            .get_two_table_mut::<Health, Mana>(entity(2), 0, 1, tick)
-            .expect("pair");
-        assert_eq!(health.0, 1);
-        assert_eq!(mana.0, 4);
-    }
-
-    #[test]
-    fn mutable_read_table_pair_covers_both_column_orders() {
-        let mut storage = table_storage();
-        let tick = ChangeTick::from_raw(2);
+        let (added, later) = (ChangeTick::from_raw(2), ChangeTick::from_raw(3));
         let id = entity(30);
-        storage.insert_table(id, 0, Health(5), tick);
-        let rows = || core::iter::once((id, tick));
+        storage.insert_table(id, 0, Health(5), added);
+        let rows = || core::iter::once((id, later));
         assert!(storage
-            .visit_mut_read_rows::<Health, Health, _>(0, 0, rows(), |_| (), |_, _, _| Ok(()))
+            .visit_pairs::<true, Health, Health, _>((0, 0), rows(), |_| (), |_, _, _| Ok(()))
             .is_err());
         assert!(storage
-            .visit_mut_read_rows::<Health, Mana, _>(0, 1, rows(), |_| (), |_, _, _| Ok(()))
+            .visit_pairs::<true, Health, Mana, _>((0, 1), rows(), |_| (), |_, _, _| Ok(()))
             .is_err());
-        storage.insert_table(id, 1, Mana(6), tick);
+        storage.insert_table(id, 1, Mana(6), added);
 
         storage
-            .visit_mut_read_rows::<Health, Mana, _>(
-                0,
-                1,
+            .visit_pairs::<false, Health, Mana, _>(
+                (0, 1),
                 rows(),
                 |_| (),
                 |_, health, mana| {
@@ -875,10 +1022,11 @@ mod tests {
                 },
             )
             .expect("forward");
+        assert_eq!(storage.table_changed_tick(id, 0), Some(later));
+        assert_eq!(storage.table_changed_tick(id, 1), Some(added));
         storage
-            .visit_mut_read_rows::<Mana, Health, _>(
-                1,
-                0,
+            .visit_pairs::<true, Mana, Health, _>(
+                (1, 0),
                 rows(),
                 |_| (),
                 |_, mana, health| {
@@ -887,6 +1035,7 @@ mod tests {
                 },
             )
             .expect("reverse");
+        assert_eq!(storage.table_changed_tick(id, 1), Some(later));
         assert_eq!(storage.get_table::<Health>(id, 0), Some(&Health(11)));
         assert_eq!(storage.get_table::<Mana>(id, 1), Some(&Mana(17)));
     }
@@ -935,7 +1084,7 @@ mod tests {
             storage.insert_table(id, index, 100 + index, tick);
         }
         assert_eq!(storage.remove_table::<u32>(id, 8), None);
-        assert!(storage.get_table_mut::<u32>(id, 8, tick).is_none());
+        assert!(storage.table_value_and_changed_mut::<u32>(id, 8).is_none());
         assert_eq!(storage.table_added_tick(id, 8), None);
         assert_eq!(storage.table_changed_tick(id, 8), None);
         for index in 0..18 {

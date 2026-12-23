@@ -47,7 +47,6 @@ pub(crate) struct CompiledSchedule {
     pub fixed_config: Option<FixedConfig>,
     pub fixed_accumulator: FixedAccumulator,
     pub startup_complete: bool,
-    pub system_enabled: Vec<bool>,
     pub set_conditions: Vec<Condition>,
     /// Bounds set conditions with temporal cursors; empty when none need advancing.
     pub cursor_range: core::ops::Range<usize>,
@@ -86,12 +85,11 @@ impl CompiledSchedule {
         enabled: bool,
     ) -> Result<(), crate::schedule::ScheduleError> {
         id.validate_owner(&self.owner, self.generation)?;
-        let index = id.index();
-        if index >= self.system_enabled.len() {
-            return Err(crate::schedule::ScheduleError::StaleHandle);
-        }
-        self.system_enabled[index] = enabled;
-        self.systems[index].enabled = enabled;
+        let system = self
+            .systems
+            .get_mut(id.index())
+            .ok_or(crate::schedule::ScheduleError::StaleHandle)?;
+        system.enabled = enabled;
         Ok(())
     }
 }
@@ -123,7 +121,6 @@ mod tests {
             fixed_config: None,
             fixed_accumulator: FixedAccumulator::new(),
             startup_complete: false,
-            system_enabled: Vec::new(),
             set_conditions: Vec::new(),
             cursor_range: 0..0,
         }
@@ -142,7 +139,6 @@ mod tests {
             id: SystemId::new(schedule.owner.clone(), 0, schedule.generation),
             event_access: Rc::new(crate::world::guard::EventAccess::default()),
         });
-        schedule.system_enabled.push(true);
         assert_eq!(schedule.system_name(0), "work");
     }
 
