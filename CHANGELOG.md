@@ -2,7 +2,7 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
-## 0.4.1 — 2026-12-23
+## 0.5.0 — 2026-12-23
 
 ### Added
 
