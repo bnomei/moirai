@@ -14,12 +14,18 @@ use crate::entity::EntityId;
 use crate::query::{Query1, Query2, QueryCursor, QueryEffects, QueryError, QuerySpec, Reading};
 use crate::time::ChangeTick;
 use crate::world::query::cache::QueryTopologySnapshot;
-use crate::world::query::collect::{collect_query1_entities, collect_query1_structural_members};
+use crate::world::query::collect::{
+    collect_query1_entities, collect_query1_entities_into, collect_query1_structural_members,
+    collect_query1_structural_members_into,
+};
 use crate::world::query::filter::{validate_exact_availability, validate_exact_ids};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::{World, WorldOwner};
 
 /// How a prepared query reuses its plan or materializes matching entity ids between executions.
+///
+/// `Membership` and `Result` refresh their ID lists in place. A smaller result
+/// retains the buffer's capacity for later growth until the query is dropped.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum QueryPolicy {
@@ -185,7 +191,7 @@ impl Materialization {
             Self::Prepared => {}
             Self::Membership(set) => {
                 if topology_changed(&mut set.topology, world) {
-                    set.ids = collect_query1_structural_members(world, plan);
+                    collect_query1_structural_members_into(world, plan, &mut set.ids);
                     set.topology.refresh_typed_revisions(world);
                 }
             }
@@ -210,8 +216,8 @@ impl Materialization {
             }
             Self::Result(set) => {
                 if topology_changed(&mut set.topology, world) {
-                    set.ids =
-                        collect_query1_entities(world, plan, ChangeTick::ZERO, world.change_tick());
+                    let now = world.change_tick();
+                    collect_query1_entities_into(world, plan, ChangeTick::ZERO, now, &mut set.ids);
                     set.topology.refresh_typed_revisions(world);
                 }
             }

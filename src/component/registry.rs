@@ -300,8 +300,15 @@ impl ComponentRegistry {
         self.entries.get(index).and_then(|entry| entry.type_id)
     }
 
-    #[inline]
+    /// Keep one copy of the search across generic callers. The non-generic
+    /// world lookup can inline `find_type` directly.
+    #[inline(never)]
     pub(crate) fn index_of_type(&self, type_id: TypeId) -> Option<usize> {
+        self.find_type(type_id)
+    }
+
+    #[inline]
+    pub(crate) fn find_type(&self, type_id: TypeId) -> Option<usize> {
         if self.directory.is_empty() {
             return self
                 .entries

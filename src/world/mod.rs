@@ -17,6 +17,7 @@ mod owner;
 
 pub(crate) use owner::WorldOwner;
 pub(crate) mod query;
+mod reader;
 mod resources;
 mod spawn;
 
@@ -25,6 +26,7 @@ pub use access::{DenseEntityScratch, EntityScratchError};
 pub use builder::WorldBuilder;
 pub use bundle::{Bundle, BundleWriter, DynamicBundle};
 pub use error::{EventReadError, FlushError, FlushReport, WorldAllocatorError, WorldError};
+pub use reader::ComponentReader;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -96,6 +98,32 @@ pub struct World {
     table_archetype_cache_signature_count: usize,
     query_resolve_scratch: RefCell<crate::world::query::plan_cache::QueryResolveScratch>,
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
+}
+
+/// Storage classification shared by immutable and mutable component lookups.
+enum ComponentPlace {
+    /// The entity is not accessible or the type is not registered.
+    Unknown,
+    Tag,
+    Table(usize),
+    Sparse(usize),
+}
+
+// Error construction stays out of the typed accessors, which exist once per component.
+#[cold]
+#[inline(never)]
+fn unregistered(name: &str) -> WorldError {
+    WorldError::UnregisteredComponent {
+        name: String::from(name),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_storage(name: &str) -> WorldError {
+    WorldError::WrongStorageKind {
+        name: String::from(name),
+    }
 }
 
 impl World {
@@ -497,21 +525,40 @@ impl World {
     }
 
     /// Immutable access to component `T` on a live entity.
+    /// For repeated lookups of the same type, use [`Self::reader`].
     pub fn get<T: 'static>(&self, entity: EntityId) -> Result<Option<&T>, WorldError> {
-        self.ensure_live_access(entity)?;
-        let index = self.component_index::<T>()?;
-        if self.registry.entry_is_tag(index) {
-            return Ok(None);
+        match self.place_of(entity, TypeId::of::<T>()) {
+            ComponentPlace::Tag => Ok(None),
+            ComponentPlace::Table(index) => Ok(self.archetypes.get_table(entity, index as u32)),
+            ComponentPlace::Sparse(index) => self
+                .typed_sparse_store::<T>(index)
+                .map(|store| store.get(entity))
+                .ok_or_else(|| wrong_storage(type_name::<T>())),
+            ComponentPlace::Unknown => Err(self.no_place(entity, type_name::<T>())),
         }
-        if self.registry.entry_is_table(index) {
-            return Ok(self.archetypes.get_table(entity, index as u32));
+    }
+
+    /// Keep the lookup out of each typed accessor to limit code size on small targets.
+    #[inline(never)]
+    fn place_of(&self, entity: EntityId, type_id: TypeId) -> ComponentPlace {
+        if !self.allocator.is_alive(entity) {
+            return ComponentPlace::Unknown;
         }
-        let store =
-            self.typed_sparse_store::<T>(index)
-                .ok_or_else(|| WorldError::WrongStorageKind {
-                    name: String::from(type_name::<T>()),
-                })?;
-        Ok(store.get(entity))
+        match self.registry.find_type(type_id) {
+            None => ComponentPlace::Unknown,
+            Some(index) if self.registry.entry_is_table(index) => ComponentPlace::Table(index),
+            Some(index) if self.registry.entry_is_tag(index) => ComponentPlace::Tag,
+            Some(index) => ComponentPlace::Sparse(index),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn no_place(&self, entity: EntityId, name: &str) -> WorldError {
+        match self.ensure_live_access(entity) {
+            Err(error) => error,
+            Ok(()) => unregistered(name),
+        }
     }
 
     /// Mutable access to component `T` on a live entity.
@@ -519,27 +566,18 @@ impl World {
     /// Issues a change tick when the component is present.
     pub fn get_mut<T: 'static>(&mut self, entity: EntityId) -> Result<Option<&mut T>, WorldError> {
         self.ensure_mutable()?;
-        self.ensure_live_access(entity)?;
-        let component_id = self.component_id::<T>()?;
-        component_id.validate_owner(&self.owner)?;
-        if self.is_tag_component(&component_id) {
-            return Err(WorldError::WrongStorageKind {
-                name: String::from(type_name::<T>()),
-            });
-        }
-        let index = component_id.index();
-        let entry = if self.registry.is_table_component(&component_id) {
-            self.archetypes
-                .table_value_and_changed_mut(entity, index as u32)
-        } else {
-            self.ensure_sparse_kind(&component_id)?;
-            self.sparse_stores
+        let entry = match self.place_of(entity, TypeId::of::<T>()) {
+            ComponentPlace::Unknown => return Err(self.no_place(entity, type_name::<T>())),
+            ComponentPlace::Tag => return Err(wrong_storage(type_name::<T>())),
+            ComponentPlace::Table(index) => self
+                .archetypes
+                .table_value_and_changed_mut(entity, index as u32),
+            ComponentPlace::Sparse(index) => self
+                .sparse_stores
                 .get_mut(index)
                 .and_then(|store| store.typed_mut::<T>())
-                .ok_or_else(|| WorldError::WrongStorageKind {
-                    name: String::from(type_name::<T>()),
-                })?
-                .slot_mut(entity.slot())
+                .ok_or_else(|| wrong_storage(type_name::<T>()))?
+                .slot_mut(entity.slot()),
         };
         let Some((value, changed)) = entry else {
             return Ok(None);
@@ -900,9 +938,7 @@ impl World {
     fn component_id<T: 'static>(&self) -> Result<ComponentId, WorldError> {
         self.registry
             .id_of::<T>(&self.owner)
-            .ok_or_else(|| WorldError::UnregisteredComponent {
-                name: String::from(type_name::<T>()),
-            })
+            .ok_or_else(|| unregistered(type_name::<T>()))
     }
 
     fn sparse_store<T: 'static>(
@@ -1922,6 +1958,10 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         let index = world.registry_id_of::<Marker>().expect("id").index();
         world.sparse_stores[index] = SparseStore::new_tag();
+        assert!(matches!(
+            world.reader::<Marker>(),
+            Err(WorldError::WrongStorageKind { .. })
+        ));
         assert!(matches!(
             world.insert(entity, Marker(1)),
             Err(WorldError::WrongStorageKind { .. })

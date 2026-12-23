@@ -20,8 +20,17 @@ pub(crate) fn collect_query1_structural_members(
     plan: &ResolvedPlan,
 ) -> Vec<EntityId> {
     let mut out = Vec::new();
-    collect_rows(world, plan, None, &mut out);
+    collect_query1_structural_members_into(world, plan, &mut out);
     out
+}
+
+pub(crate) fn collect_query1_structural_members_into(
+    world: &World,
+    plan: &ResolvedPlan,
+    out: &mut Vec<EntityId>,
+) {
+    out.clear();
+    collect_rows(world, plan, None, out);
 }
 
 pub(crate) fn collect_query1_entities(

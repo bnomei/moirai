@@ -2,6 +2,21 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.4.1 — 2026-12-23
+
+### Added
+
+- `World::reader::<T>()` resolves component storage once for repeated lookups by entity ID.
+  Construction checks registration. `ComponentReader::get` checks each entity and returns
+  the same value or entity error as `World::get` for the registered type.
+
+### Changed
+
+- Prepared one- and two-component queries reuse their `Membership` and `Result` ID buffers
+  after structural changes. Smaller results retain capacity until the query is dropped.
+- `World::get` and `World::get_mut` share storage lookup and error handling to reduce
+  duplicated machine code across component types.
+
 ## 0.4.0 — 2026-12-23
 
 ### Added

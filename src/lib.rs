@@ -94,6 +94,6 @@ pub use time::{
     WorldTick,
 };
 pub use world::{
-    Bundle, Commands, DenseEntityScratch, DynamicBundle, EntityScratchError, World, WorldBuilder,
-    WorldError,
+    Bundle, Commands, ComponentReader, DenseEntityScratch, DynamicBundle, EntityScratchError,
+    World, WorldBuilder, WorldError,
 };

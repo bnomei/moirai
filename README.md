@@ -37,6 +37,10 @@ Both game workloads use sparse storage. The grass timing includes a scratch-cach
 0.3.0 could discard cached values between steps. See the [benchmark conditions](CHANGELOG.md#host-benchmarks)
 before comparing these times with other machines or earlier runs.
 
+Version 0.4.1 adds [component readers](#read-one-component-across-known-entities) and reuses
+the ID buffers of prepared `Membership` and `Result` queries after structural changes.
+The table above measures 0.4.0, before these changes.
+
 ## When Moirai fits
 
 Use Moirai when you want an ECS that is:
@@ -68,7 +72,7 @@ This writes a dependency entry like:
 
 ```toml
 [dependencies]
-moirai = { package = "moirai-for-games", version = "0.4" }
+moirai = { package = "moirai-for-games", version = "0.4.1" }
 ```
 
 ### Run your first app
@@ -147,6 +151,33 @@ system body.
 Opaque entity, component, event, stage, system, and query handles remain scoped to the
 world or schedule that created them. Cross-owner use returns an error instead of indexing unrelated
 state.
+
+### Read one component across known entities
+
+If a collision pass already produced a list of entity IDs, resolve the component once
+before walking the list. Use `world.get::<T>(id)` for a single lookup or a query when
+you need to find the matching entities first.
+
+```rust
+use moirai::{EntityId, World, WorldError};
+
+struct Health(u32);
+
+fn total_health(world: &World, ids: &[EntityId]) -> Result<u64, WorldError> {
+    let health = world.reader::<Health>()?;
+    let mut total = 0;
+    for &id in ids {
+        if let Some(value) = health.get(id)? {
+            total += u64::from(value.0);
+        }
+    }
+    Ok(total)
+}
+```
+
+Creating a reader checks registration even for an empty list. Each read checks the ID
+and returns `None` for a missing value. Tags carry no value, so use `world.has_tag` for
+membership. Finish using the reader and its references before mutating the world.
 
 ### Choose which components emit lifecycle events
 

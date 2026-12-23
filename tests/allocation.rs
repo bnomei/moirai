@@ -632,6 +632,36 @@ fn membership_cache_hit_is_allocation_free() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "allocation contracts require --release")]
+fn materialized_query_refresh_reuses_its_allocation() {
+    for policy in [QueryPolicy::Membership, QueryPolicy::Result] {
+        let mut world = warmed_sparse_world(32);
+        let entity = world.entity_ids().next().unwrap();
+        let mut query = world
+            .prepare_query1::<Pos>(QuerySpec::new(), policy)
+            .unwrap();
+        assert_eq!(
+            query.iter(&mut world, QueryWindow::All).unwrap().count(),
+            32
+        );
+        world.remove::<Pos>(entity).unwrap();
+        assert_steady_state_zero_allocations(|| {
+            assert_eq!(
+                query.iter(&mut world, QueryWindow::All).unwrap().count(),
+                31
+            );
+        });
+        world.insert(entity, Pos(42)).unwrap();
+        assert_steady_state_zero_allocations(|| {
+            assert_eq!(
+                query.iter(&mut world, QueryWindow::All).unwrap().count(),
+                32
+            );
+        });
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "allocation contracts require --release")]
 fn schedule_build_reuses_world_without_extra_topology_alloc_in_steady_query() {
     let mut world = warmed_sparse_world(8);
     let schedule = ScheduleBuilder::standard()
