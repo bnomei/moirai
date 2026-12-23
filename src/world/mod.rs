@@ -524,8 +524,11 @@ impl World {
         Ok(self.tag_store(tag.index()).contains(entity))
     }
 
-    /// Immutable access to component `T` on a live entity.
-    /// For repeated lookups of the same type, use [`Self::reader`].
+    /// Read `T` from one entity, checking the entity before resolving the type.
+    ///
+    /// A live entity returns `None` for an absent value or a registered tag.
+    /// Use [`Self::has_tag`] for tag membership and [`Self::reader`] for repeated
+    /// lookups of the same type.
     pub fn get<T: 'static>(&self, entity: EntityId) -> Result<Option<&T>, WorldError> {
         match self.place_of(entity, TypeId::of::<T>()) {
             ComponentPlace::Tag => Ok(None),
@@ -563,7 +566,9 @@ impl World {
 
     /// Mutable access to component `T` on a live entity.
     ///
-    /// Issues a change tick when the component is present.
+    /// Acquiring a mutable reference issues a change tick even if the caller never
+    /// writes through it. An absent value returns `None` without advancing the tick.
+    /// Tags have no mutable value and return [`WorldError::WrongStorageKind`].
     pub fn get_mut<T: 'static>(&mut self, entity: EntityId) -> Result<Option<&mut T>, WorldError> {
         self.ensure_mutable()?;
         let entry = match self.place_of(entity, TypeId::of::<T>()) {

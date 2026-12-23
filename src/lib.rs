@@ -16,6 +16,10 @@
 //! [`examples`] is the canonical ordered learning path. Its stable, runnable doctests
 //! progress from a first app through scheduling, queries, and deterministic replay.
 //!
+//! For one entity, use [`World::get`]. If you already have a list of entity IDs,
+//! use [`World::reader`] to resolve the component once. To find matching entities
+//! across repeated runs, [prepare a query](examples::tier_c::c01_prepared_queries).
+//!
 //! # Privacy boundary
 //!
 //! Internal modules are not reachable from downstream crates:

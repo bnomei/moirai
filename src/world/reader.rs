@@ -67,7 +67,10 @@ impl World {
 impl<'w, T: 'static> ComponentReader<'w, T> {
     /// Read a live entity's value, returning `None` for absent components and
     /// for tags regardless of membership. Use [`World::has_tag`] to test a tag.
-    /// Foreign, reserved and stale IDs return the same errors as [`World::get`].
+    ///
+    /// IDs from another world return [`WorldError::EntityOwnerMismatch`]. A queued
+    /// spawn returns [`WorldError::EntityNotLive`] until flush. A despawned ID
+    /// returns [`WorldError::StaleEntity`] even if its slot has since been reused.
     #[inline]
     pub fn get(&self, entity: EntityId) -> Result<Option<&'w T>, WorldError> {
         self.world.ensure_live_access(entity)?;
