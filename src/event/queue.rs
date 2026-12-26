@@ -8,8 +8,6 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::marker::PhantomData;
-#[cfg(test)]
-use core::mem;
 
 use crate::event::registry::{EventId, EventRetention};
 use crate::operation::StageOperation;
@@ -22,7 +20,8 @@ pub(crate) struct EventStorage {
 }
 
 struct EventChannel {
-    entries: EventEntries,
+    /// The [`Entries`] of the channel's event type, from its first event on.
+    entries: Option<Box<dyn Any>>,
     active_len: usize,
     next_sequence: u64,
     oldest_retained: u64,
@@ -31,17 +30,18 @@ struct EventChannel {
     queued_for_frame_clear: bool,
 }
 
-struct EventEntry {
+/// The active entries of a channel, oldest first, then recycled ones. The payload of a recycled entry
+/// is dropped when a later event takes its place.
+type Entries<E> = VecDeque<EventEntry<E>>;
+
+struct EventEntry<E> {
     sequence: u64,
-    payload: Box<dyn Any>,
+    payload: E,
 }
 
-enum EventEntries {
-    Linear(Vec<EventEntry>),
-    Ring(VecDeque<EventEntry>),
-}
-
-const LINEAR_BOUNDED_CAPACITY_MAX: usize = 16;
+/// Up to this capacity, a full channel replaces its oldest payload at once. A larger one keeps it
+/// for one more event.
+const REPLACE_AT_ONCE_MAX: usize = 16;
 
 /// Explicit reader cursor policy when creating an [`EventReader`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -104,7 +104,7 @@ impl EventStorage {
                 channel.queued_for_frame_clear = false;
             }
         }
-        channel.set_retention(retention);
+        channel.retention = retention;
         if let EventRetention::Frame(operation) = retention {
             if channel.active_len != 0 || channel.oldest_retained != channel.next_sequence {
                 self.dirty_frame_channels[operation as usize].push(index);
@@ -190,17 +190,14 @@ impl EventStorage {
             return Ok(None);
         };
         let entry = channel
-            .entries
-            .get(position)
-            .expect("active event position must be present");
-        let sequence = entry.sequence;
-        let event = entry
-            .payload
-            .downcast_ref::<E>()
+            .entries::<E>()
             .ok_or_else(|| EventReadError::UnregisteredEvent {
                 name: alloc::format!("event {}", reader.event_id.index()),
             })?
-            .clone();
+            .get(position)
+            .expect("active event position must be present");
+        let sequence = entry.sequence;
+        let event = entry.payload.clone();
         // Take the box first so a panic dropping the previous clone leaves the cache empty.
         reader.last_payload = Some(match reader.last_payload.take() {
             Some(mut payload) => match payload.downcast_mut::<E>() {
@@ -236,8 +233,7 @@ impl EventStorage {
                 })?;
         let cursor = match start {
             EventReaderStart::OldestRetained => channel
-                .first_active()
-                .map(|entry| entry.sequence.saturating_sub(1))
+                .before_first_active::<E>()
                 .unwrap_or(channel.oldest_retained),
             EventReaderStart::FromNow => channel.next_sequence,
         };
@@ -303,7 +299,7 @@ impl EventStorage {
     pub fn clear_frame(&mut self, operation: StageOperation) {
         for index in self.dirty_frame_channels[operation as usize].drain(..) {
             let channel = &mut self.channels[index];
-            channel.recycle_payloads();
+            channel.active_len = 0;
             channel.oldest_retained = channel.next_sequence;
             channel.queued_for_frame_clear = false;
         }
@@ -313,7 +309,7 @@ impl EventStorage {
 impl EventChannel {
     fn new(retention: EventRetention) -> Self {
         Self {
-            entries: EventEntries::new(retention),
+            entries: None,
             active_len: 0,
             next_sequence: 0,
             oldest_retained: 0,
@@ -323,166 +319,63 @@ impl EventChannel {
         }
     }
 
-    fn enforce_capacity(&mut self, capacity: usize) {
-        while self.active_len > capacity {
-            self.entries.recycle_oldest();
-            self.active_len -= 1;
-        }
-        self.refresh_oldest_retained();
+    fn entries<E: 'static>(&self) -> Option<&Entries<E>> {
+        self.entries.as_deref()?.downcast_ref()
+    }
+
+    fn entries_mut<E: 'static>(&mut self) -> &mut Entries<E> {
+        self.entries
+            .get_or_insert_with(|| Box::new(Entries::<E>::new()))
+            .downcast_mut()
+            .expect("a channel holds one type of event")
     }
 
     #[inline(never)]
-    fn push_bounded<E: 'static>(&mut self, capacity: usize, sequence: u64, event: E) {
-        if capacity != 0 && capacity <= LINEAR_BOUNDED_CAPACITY_MAX && self.active_len == capacity {
-            self.entries
-                .overwrite_oldest_linear(self.active_len, sequence, event);
-        } else {
-            self.push_event(sequence, event);
+    fn push_bounded<E: 'static>(&mut self, capacity: usize, sequence: u64, payload: E) {
+        if self.active_len == capacity && (1..=REPLACE_AT_ONCE_MAX).contains(&capacity) {
+            let entries = self.entries_mut::<E>();
+            if capacity > 1 {
+                entries.rotate_left(1);
+            }
+            let newest = &mut entries[capacity - 1];
+            newest.payload = payload;
+            newest.sequence = sequence;
+            self.oldest_retained = entries[0].sequence.saturating_sub(1);
+            return;
         }
-        self.enforce_capacity(capacity);
+        self.push_event(sequence, payload);
+        while self.active_len > capacity {
+            self.entries_mut::<E>().rotate_left(1);
+            self.active_len -= 1;
+        }
+        self.oldest_retained = self
+            .before_first_active::<E>()
+            .unwrap_or(self.next_sequence);
     }
 
     #[inline(always)]
-    fn push_event<E: 'static>(&mut self, sequence: u64, event: E) {
-        if let Some(entry) = self.entries.get_mut(self.active_len) {
-            if let Some(slot) = entry.payload.downcast_mut::<E>() {
-                *slot = event;
-                entry.sequence = sequence;
-                self.active_len += 1;
-                return;
-            }
-        }
-        self.push_payload(sequence, Box::new(event));
-    }
-
-    /// Kept untyped and out of line. Channels reuse their payloads once they have grown.
-    #[inline(never)]
-    fn push_payload(&mut self, sequence: u64, payload: Box<dyn Any>) {
-        if let Some(entry) = self.entries.get_mut(self.active_len) {
+    fn push_event<E: 'static>(&mut self, sequence: u64, payload: E) {
+        let active_len = self.active_len;
+        let entries = self.entries_mut::<E>();
+        if let Some(entry) = entries.get_mut(active_len) {
             entry.payload = payload;
             entry.sequence = sequence;
         } else {
-            self.entries.push(EventEntry { sequence, payload });
+            entries.push_back(EventEntry { sequence, payload });
         }
         self.active_len += 1;
     }
 
-    fn recycle_payloads(&mut self) {
-        self.active_len = 0;
-    }
-
-    fn refresh_oldest_retained(&mut self) {
-        self.oldest_retained = self
-            .first_active()
-            .map(|entry| entry.sequence.saturating_sub(1))
-            .unwrap_or(self.next_sequence);
-    }
-
-    fn first_active(&self) -> Option<&EventEntry> {
-        (self.active_len != 0)
-            .then(|| self.entries.first())
-            .flatten()
+    /// The sequence before the oldest active entry.
+    fn before_first_active<E: 'static>(&self) -> Option<u64> {
+        let first = self.entries::<E>()?.front()?;
+        (self.active_len != 0).then(|| first.sequence.saturating_sub(1))
     }
 
     fn position_after(&self, sequence: u64) -> Option<usize> {
         let offset = sequence.checked_sub(self.oldest_retained)?;
         let position = usize::try_from(offset).ok()?;
         (position < self.active_len).then_some(position)
-    }
-
-    #[cfg(test)]
-    fn set_retention(&mut self, retention: EventRetention) {
-        self.entries.reconfigure(retention);
-        self.retention = retention;
-    }
-}
-
-impl EventEntries {
-    fn new(retention: EventRetention) -> Self {
-        if Self::uses_ring(retention) {
-            Self::Ring(VecDeque::new())
-        } else {
-            Self::Linear(Vec::new())
-        }
-    }
-
-    fn uses_ring(retention: EventRetention) -> bool {
-        matches!(
-            retention,
-            EventRetention::Bounded(capacity) if capacity > LINEAR_BOUNDED_CAPACITY_MAX
-        )
-    }
-
-    #[cfg(test)]
-    fn reconfigure(&mut self, retention: EventRetention) {
-        let wants_ring = Self::uses_ring(retention);
-        if matches!(self, Self::Ring(_)) == wants_ring {
-            return;
-        }
-        *self = match mem::replace(self, Self::Linear(Vec::new())) {
-            Self::Linear(entries) => Self::Ring(VecDeque::from(entries)),
-            Self::Ring(entries) => Self::Linear(entries.into_iter().collect()),
-        };
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        match self {
-            Self::Linear(entries) => entries.len(),
-            Self::Ring(entries) => entries.len(),
-        }
-    }
-
-    fn first(&self) -> Option<&EventEntry> {
-        match self {
-            Self::Linear(entries) => entries.first(),
-            Self::Ring(entries) => entries.front(),
-        }
-    }
-
-    fn get(&self, index: usize) -> Option<&EventEntry> {
-        match self {
-            Self::Linear(entries) => entries.get(index),
-            Self::Ring(entries) => entries.get(index),
-        }
-    }
-
-    fn get_mut(&mut self, index: usize) -> Option<&mut EventEntry> {
-        match self {
-            Self::Linear(entries) => entries.get_mut(index),
-            Self::Ring(entries) => entries.get_mut(index),
-        }
-    }
-
-    fn push(&mut self, entry: EventEntry) {
-        match self {
-            Self::Linear(entries) => entries.push(entry),
-            Self::Ring(entries) => entries.push_back(entry),
-        }
-    }
-
-    fn recycle_oldest(&mut self) {
-        match self {
-            Self::Linear(entries) => {
-                let entry = entries.remove(0);
-                entries.push(entry);
-            }
-            Self::Ring(entries) => entries.rotate_left(1),
-        }
-    }
-
-    fn overwrite_oldest_linear<E: 'static>(&mut self, active_len: usize, sequence: u64, event: E) {
-        let Self::Linear(entries) = self else {
-            unreachable!("small bounded event channels use linear storage");
-        };
-        entries[..active_len].rotate_left(1);
-        let entry = &mut entries[active_len - 1];
-        if let Some(slot) = entry.payload.downcast_mut::<E>() {
-            *slot = event;
-        } else {
-            entry.payload = Box::new(event);
-        }
-        entry.sequence = sequence;
     }
 }
 
@@ -654,15 +547,14 @@ mod tests {
     }
 
     #[test]
-    fn send_rejects_closed_channel_and_recycles_wrong_payload_type() {
+    fn send_rejects_closed_channel() {
         let mut builder = WorldBuilder::new();
         let event_id = builder
             .add_event::<Damage>(EventOptions::manual())
             .expect("register");
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Other(9)).expect("warm pool");
-        storage.send(&event_id, Damage(1)).expect("typed reuse");
+        storage.send(&event_id, Damage(1)).expect("open");
         storage.channels[event_id.index()].closed = true;
         assert!(matches!(
             storage.send(&event_id, Damage(2)),
@@ -735,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_reuse_and_entry_variants_cover_all_layout_paths() {
+    fn a_reader_replaces_a_cached_payload_of_another_type() {
         let mut builder = WorldBuilder::new();
         let event_id = builder
             .add_event::<Damage>(EventOptions::frame(StageOperation::Update))
@@ -750,17 +642,17 @@ mod tests {
         storage.set_channel_state_for_test(event_id.index(), 6, false);
         storage.clear_frame(StageOperation::Update);
         storage
-            .send(&event_id, Other(2))
-            .expect("replace recycled type");
+            .send(&event_id, Damage(2))
+            .expect("replace recycled payload");
 
         let mut reader = storage
-            .create_reader::<Other>(
+            .create_reader::<Damage>(
                 owner.clone(),
                 event_id.clone(),
                 EventReaderStart::OldestRetained,
             )
             .expect("reader");
-        reader.last_payload = Some(Box::new(Damage(9)));
+        reader.last_payload = Some(Box::new(Other(9)));
         let read = storage
             .read_next(&owner, &mut reader)
             .expect("read")
@@ -772,33 +664,7 @@ mod tests {
         assert_eq!(storage.channels[0].oldest_retained, 7);
         storage.set_channel_state_for_test(99, 8, false);
 
-        let mut channel = EventChannel::new(EventRetention::Bounded(2));
-        channel.push_event(0, Damage(1));
-        channel.push_event(1, Damage(2));
-        channel.push_event(2, Other(3));
-        assert!(channel.position_after(u64::MAX).is_none());
-
-        let mut ring = EventEntries::new(EventRetention::Bounded(LINEAR_BOUNDED_CAPACITY_MAX + 1));
-        ring.push(EventEntry {
-            sequence: 0,
-            payload: Box::new(Damage(1)),
-        });
-        assert!(ring.get_mut(0).is_some());
-        ring.recycle_oldest();
-
-        let mut linear = EventEntries::new(EventRetention::Manual);
-        linear.push(EventEntry {
-            sequence: 0,
-            payload: Box::new(Damage(4)),
-        });
-        linear.recycle_oldest();
-    }
-
-    #[test]
-    #[should_panic(expected = "small bounded event channels use linear storage")]
-    fn linear_overwrite_invariant_rejects_ring_storage() {
-        let mut ring = EventEntries::new(EventRetention::Bounded(LINEAR_BOUNDED_CAPACITY_MAX + 1));
-        ring.overwrite_oldest_linear(1, 1, Damage(1));
+        assert!(storage.channels[0].position_after(u64::MAX).is_none());
     }
 
     #[test]
@@ -1009,7 +875,7 @@ mod tests {
         storage.send(&event_id, Damage(3)).expect("three");
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 2);
-        assert_eq!(channel.entries.len(), 2);
+        assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(2));
 
         let mut late = storage
             .create_reader::<Damage>(owner.clone(), event_id, EventReaderStart::OldestRetained)
@@ -1081,9 +947,11 @@ mod tests {
         }
 
         let channel = &storage.channels[event_id.index()];
-        assert!(matches!(&channel.entries, EventEntries::Ring(_)));
         assert_eq!(channel.active_len, capacity);
-        assert_eq!(channel.entries.len(), capacity + 1);
+        assert_eq!(
+            channel.entries::<Damage>().map(VecDeque::len),
+            Some(capacity + 1)
+        );
         let dropped = (total - capacity) as u64;
         assert_eq!(
             storage.read_next(&owner, &mut slow),
@@ -1190,70 +1058,19 @@ mod tests {
         }
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 4);
-        assert_eq!(channel.entries.len(), 4);
+        assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
 
         storage.clear_frame(StageOperation::Update);
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 0);
-        assert_eq!(channel.entries.len(), 4);
+        assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
 
         storage.send(&event_id, Damage(9)).expect("reuse");
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 1);
-        assert_eq!(channel.entries.len(), 4);
-        assert_eq!(
-            channel
-                .entries
-                .first()
-                .and_then(|entry| entry.payload.downcast_ref::<Damage>()),
-            Some(&Damage(9))
-        );
-    }
-
-    #[test]
-    fn entry_storage_adapts_to_retention_without_losing_active_events() {
-        let mut builder = WorldBuilder::new();
-        let event_id = builder
-            .add_event::<Damage>(EventOptions::manual())
-            .expect("register");
-        let mut storage = EventStorage::new(1);
-        storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(1)).expect("first");
-        storage.send(&event_id, Damage(2)).expect("second");
-        assert!(matches!(
-            &storage.channels[event_id.index()].entries,
-            EventEntries::Linear(_)
-        ));
-
-        storage.ensure_channel(
-            event_id.index(),
-            EventRetention::Bounded(LINEAR_BOUNDED_CAPACITY_MAX + 1),
-        );
-        let channel = &storage.channels[event_id.index()];
-        assert!(matches!(&channel.entries, EventEntries::Ring(_)));
-        assert_eq!(channel.active_len, 2);
-        assert_eq!(
-            channel
-                .entries
-                .get(0)
-                .and_then(|entry| entry.payload.downcast_ref::<Damage>()),
-            Some(&Damage(1))
-        );
-
-        storage.ensure_channel(
-            event_id.index(),
-            EventRetention::Bounded(LINEAR_BOUNDED_CAPACITY_MAX),
-        );
-        let channel = &storage.channels[event_id.index()];
-        assert!(matches!(&channel.entries, EventEntries::Linear(_)));
-        assert_eq!(channel.active_len, 2);
-        assert_eq!(
-            channel
-                .entries
-                .get(1)
-                .and_then(|entry| entry.payload.downcast_ref::<Damage>()),
-            Some(&Damage(2))
-        );
+        assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
+        let first = channel.entries::<Damage>().and_then(VecDeque::front);
+        assert_eq!(first.map(|entry| &entry.payload), Some(&Damage(9)));
     }
 
     #[test]
