@@ -1,5 +1,5 @@
 use moirai::component::ComponentOptions;
-use moirai::world::{Bundle, BundleWriter, DynamicBundle, WorldBuilder, WorldError};
+use moirai::world::{Bundle, BundleWriter, DynamicBundle, FlushError, WorldBuilder, WorldError};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -368,4 +368,68 @@ fn rejected_existing_entity_bundle_leaves_the_batch_unchanged() {
             assert!(world.is_alive(reserved));
         }
     }
+}
+
+#[test]
+fn flush_rejects_the_batch_when_a_queued_target_has_died() {
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<Health>(ComponentOptions::sparse())
+        .expect("register");
+    let mut world = builder.build().expect("build");
+    let other = world.spawn().expect("other");
+
+    // Whether the target dies at once or in the batch, and the command that then fails.
+    for (at_once, index, action) in [
+        (true, 3, "insert"),
+        (true, 3, "remove"),
+        (true, 3, "despawn"),
+        (false, 5, "insert"),
+        (false, 5, "remove"),
+        (false, 5, "despawn"),
+    ] {
+        let target = world.spawn().expect("target");
+        let tick = world.change_tick();
+        let mut commands = world.commands().expect("commands");
+        let reserved = commands.spawn().expect("reserve");
+        commands.insert(reserved, Health(1)).expect("queue");
+        commands.insert(other, Health(2)).expect("queue");
+        if !at_once {
+            commands.despawn(target).expect("queue");
+            commands.insert(reserved, Health(3)).expect("queue");
+        }
+        match action {
+            "insert" => commands.insert(target, Health(4)),
+            "remove" => commands.remove::<Health>(target),
+            _ => commands.despawn(target),
+        }
+        .expect("still a valid target");
+        if at_once {
+            world.despawn(target).expect("despawn");
+            // A new entity in the same slot does not stand in for the dead one.
+            world.spawn().expect("reuse");
+        }
+
+        let detail = format!("{action} target is not live in batch");
+        assert_eq!(
+            world.flush(),
+            Err(WorldError::Flush(FlushError::CommandValidation {
+                index,
+                detail
+            }))
+        );
+        assert_eq!(world.change_tick(), tick);
+        assert!(!world.has_pending_commands());
+        assert!(!world.is_alive(reserved));
+        assert_eq!(world.is_alive(target), !at_once);
+        assert_eq!(world.get::<Health>(other), Ok(None));
+    }
+
+    // Another entity's death leaves the batch valid.
+    let bystander = world.spawn().expect("bystander");
+    let mut commands = world.commands().expect("commands");
+    commands.insert(other, Health(5)).expect("queue");
+    world.despawn(bystander).expect("despawn");
+    assert_eq!(world.flush().expect("flush").commands_applied, 1);
+    assert_eq!(world.get::<Health>(other), Ok(Some(&Health(5))));
 }

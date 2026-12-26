@@ -126,6 +126,7 @@ mod tests {
         world
             .allocator_mut()
             .set_generation_for_test(reserved, u32::MAX);
+        world.command_queue_mut().recheck_all();
         assert!(matches!(world.flush(), Err(WorldError::StaleEntity { .. })));
     }
 

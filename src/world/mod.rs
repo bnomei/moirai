@@ -447,6 +447,7 @@ impl World {
         self.ensure_mutable()?;
         self.ensure_live_access(entity)?;
         self.remove_all_components(entity)?;
+        self.command_queue.recheck_all();
         self.allocator
             .free(entity)
             .map_err(|error| self.map_allocator_error(entity, error))?;

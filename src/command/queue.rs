@@ -25,6 +25,8 @@ pub(crate) struct CommandQueue {
     components: Vec<(Option<TypeId>, bool)>,
     directory: TypeDirectory,
     preflight_scratch: PreflightScratch,
+    /// [`Self::checkpoint`] before the first command whose target may have died in the queue.
+    recheck_from: Option<(usize, usize)>,
 }
 
 pub(crate) enum CommandOp {
@@ -79,6 +81,7 @@ impl CommandQueue {
             components: Vec::new(),
             directory: TypeDirectory::default(),
             preflight_scratch: PreflightScratch::default(),
+            recheck_from: None,
         }
     }
 
@@ -96,6 +99,7 @@ impl CommandQueue {
             components,
             directory,
             preflight_scratch: PreflightScratch::default(),
+            recheck_from: None,
         }
     }
 
@@ -105,7 +109,17 @@ impl CommandQueue {
 
     pub fn push(&mut self, op: CommandOp) {
         debug_assert!(!matches!(op, CommandOp::Insert { .. }));
+        if matches!(op, CommandOp::Despawn { .. }) && self.recheck_from.is_none() {
+            self.recheck_from = Some(self.checkpoint());
+        }
         self.ops.push(op);
+    }
+
+    /// Has every queued command checked again, after something else may have freed its target.
+    pub(crate) fn recheck_all(&mut self) {
+        if !self.ops.is_empty() {
+            self.recheck_from = Some((0, 0));
+        }
     }
 
     pub(crate) fn push_insert(&mut self, entity: EntityId, component_index: u32, value: Payload) {
@@ -212,6 +226,7 @@ impl CommandQueue {
     }
 
     pub fn discard(&mut self, allocator: &mut EntityAllocator) -> Result<(), WorldError> {
+        self.recheck_all();
         for op in &self.ops {
             if let CommandOp::SpawnReserved { entity } = op {
                 allocator
@@ -219,6 +234,7 @@ impl CommandQueue {
                     .map_err(|error| map_allocator_error(*entity, error))?;
             }
         }
+        self.recheck_from = None;
         self.ops.clear();
         self.payloads.clear();
         self.trim_empty_scratch_to_budget();
@@ -236,23 +252,36 @@ impl CommandQueue {
         }
     }
 
+    /// Every command was checked when it was queued, so only those since the first despawn can
+    /// have lost their target.
     pub fn preflight(
         &self,
         world: &World,
         scratch: &mut PreflightScratch,
     ) -> Result<(), FlushError> {
         let mut live = LiveSet::new(world, scratch);
-        let mut payloads = self.payloads.iter();
-        for (index, op) in self.ops.iter().enumerate() {
-            if let Err(detail) = op.preflight(&mut live, world, &mut payloads) {
+        let from = self.recheck_from.unwrap_or(self.checkpoint());
+        debug_assert_eq!(self.check(&mut live, (0, 0), from.0), Ok(()));
+        self.check(&mut live, from, self.ops.len())
+    }
+
+    fn check(
+        &self,
+        live: &mut LiveSet<'_>,
+        (first, first_payload): (usize, usize),
+        end: usize,
+    ) -> Result<(), FlushError> {
+        let mut payloads = self.payloads[first_payload..].iter();
+        for (index, op) in self.ops[..end].iter().enumerate().skip(first) {
+            if let Err(detail) = op.preflight(live, &mut payloads) {
                 return Err(FlushError::CommandValidation { index, detail });
             }
         }
-        debug_assert_eq!(payloads.len(), 0);
         Ok(())
     }
 
     pub fn take_ops(&mut self) -> Buffers {
+        self.recheck_from = None;
         (
             core::mem::take(&mut self.ops),
             core::mem::take(&mut self.payloads),
@@ -307,10 +336,10 @@ impl CommandQueue {
 impl CommandOp {
     fn preflight(
         &self,
-        live: &mut LiveSet,
-        world: &World,
+        live: &mut LiveSet<'_>,
         payloads: &mut core::slice::Iter<'_, Payload>,
     ) -> Result<(), String> {
+        let world = live.world;
         match self {
             Self::SpawnReserved { entity } => {
                 if !world.allocator_is_reserved(*entity) {
@@ -612,7 +641,9 @@ mod tests {
         builder.build().expect("build")
     }
 
-    fn preflight(queue: &CommandQueue, world: &World) -> Result<(), FlushError> {
+    fn preflight(queue: &mut CommandQueue, world: &World) -> Result<(), FlushError> {
+        // These queues are filled without the checks of the public commands.
+        queue.recheck_all();
         let mut scratch = PreflightScratch::default();
         queue.preflight(world, &mut scratch)
     }
@@ -654,6 +685,7 @@ mod tests {
             } else {
                 queue.push_insert(reserved, index, Box::new(123_u32));
             }
+            queue.recheck_all();
             assert_eq!(
                 world.flush(),
                 Err(WorldError::Flush(FlushError::CommandValidation {
@@ -695,14 +727,14 @@ mod tests {
         let mut queue = CommandQueue::new();
         queue.push(CommandOp::SpawnReserved { entity: live });
         assert!(matches!(
-            preflight(&queue, &world),
+            preflight(&mut queue, &world),
             Err(FlushError::CommandValidation { .. })
         ));
 
         queue = CommandQueue::new();
         queue.push_insert(stale, 0, Box::new(Health(1)));
         assert!(matches!(
-            preflight(&queue, &world),
+            preflight(&mut queue, &world),
             Err(FlushError::CommandValidation { .. })
         ));
 
@@ -712,7 +744,7 @@ mod tests {
             component_index: 0,
         });
         assert!(matches!(
-            preflight(&queue, &world),
+            preflight(&mut queue, &world),
             Err(FlushError::CommandValidation { .. })
         ));
 
@@ -722,7 +754,7 @@ mod tests {
             component_index: 0,
         });
         assert!(matches!(
-            preflight(&queue, &world),
+            preflight(&mut queue, &world),
             Err(FlushError::CommandValidation { .. })
         ));
     }
@@ -738,7 +770,7 @@ mod tests {
         let mut queue = CommandQueue::new();
         queue.push(CommandOp::SpawnReserved { entity: reserved });
         queue.push(CommandOp::SpawnReserved { entity: reserved });
-        preflight(&queue, &world).expect("valid batch");
+        preflight(&mut queue, &world).expect("valid batch");
     }
 
     #[test]
@@ -749,7 +781,7 @@ mod tests {
         queue.push(CommandOp::Despawn { entity: live });
         queue.push_insert(live, 0, Box::new(Health(1)));
         assert_eq!(
-            preflight(&queue, &world),
+            preflight(&mut queue, &world),
             Err(FlushError::CommandValidation {
                 index: 1,
                 detail: String::from("insert target is not live in batch"),
@@ -760,7 +792,7 @@ mod tests {
         let mut stale_queue = CommandQueue::new();
         stale_queue.push(CommandOp::Despawn { entity: stale });
         assert_eq!(
-            preflight(&stale_queue, &world),
+            preflight(&mut stale_queue, &world),
             Err(FlushError::CommandValidation {
                 index: 0,
                 detail: String::from("despawn target is not live in batch"),
