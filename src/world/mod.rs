@@ -42,7 +42,7 @@ use crate::component::{ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
 use crate::resource::ResourceStore;
-use crate::storage::{ArchetypeStorage, SparseStore, TypedSparseStorage};
+use crate::storage::{ArchetypeStorage, SparseStore, StoreSet, TypedSparseStorage};
 use crate::time::{ChangeTick, ChangeTickError, WorldTick};
 
 use self::guard::RunGuard;
@@ -1025,16 +1025,16 @@ impl World {
     ) -> Result<(), WorldError> {
         let stores = self.allocator.stores(entity);
         for index in stores.indices(self.sparse_stores.len()) {
-            if stores
-                .contains(index)
-                .unwrap_or_else(|| self.sparse_stores[index].contains_entity(entity))
-            {
+            if index < StoreSet::SHARED || self.sparse_stores[index].contains_entity(entity) {
                 emit(self, entity, index)?;
             }
         }
-        for pos in 0..self.archetypes.table_component_indices(entity).len() {
-            let index = self.archetypes.table_component_indices(entity)[pos];
-            emit(self, entity, index as usize)?;
+        if let Some((archetype, _)) = self.archetypes.locate(entity.slot()) {
+            let mut column = 0;
+            while let Some(index) = self.archetypes.component_at(archetype, column) {
+                emit(self, entity, index as usize)?;
+                column += 1;
+            }
         }
         Ok(())
     }

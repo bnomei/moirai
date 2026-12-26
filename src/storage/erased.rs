@@ -224,7 +224,7 @@ pub(crate) struct StoreSet(usize);
 
 impl StoreSet {
     pub const EMPTY: Self = Self(0);
-    const SHARED: usize = usize::BITS as usize - 1;
+    pub const SHARED: usize = usize::BITS as usize - 1;
 
     pub fn insert(&mut self, index: usize) {
         self.0 |= 1 << index.min(Self::SHARED);
@@ -237,19 +237,18 @@ impl StoreSet {
         }
     }
 
-    /// Membership in one store, or `None` when it only has the shared bit.
-    pub fn contains(self, index: usize) -> Option<bool> {
-        (index < Self::SHARED).then_some(self.0 >> (index % usize::BITS as usize) & 1 != 0)
-    }
-
     /// Candidate indices below the store count `len`, in ascending order, without duplicates.
     pub fn indices(self, len: usize) -> impl Iterator<Item = usize> {
-        let mut next = 0;
+        let (mut rest, mut shared) = (self.0, Self::SHARED);
         core::iter::from_fn(move || {
-            let rest = self.0 >> next.min(Self::SHARED);
-            // Past the last single bit, `rest` is the shared bit and names every index.
-            let index = next + rest.trailing_zeros() as usize;
-            next = index + 1;
+            let index = rest.trailing_zeros() as usize;
+            if index < Self::SHARED {
+                rest &= rest - 1;
+                return Some(index);
+            }
+            // Only the shared bit can be left. It names every index from its own on.
+            let index = shared;
+            shared += 1;
             (rest != 0 && index < len).then_some(index)
         })
     }

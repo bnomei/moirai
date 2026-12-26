@@ -485,14 +485,10 @@ impl ArchetypeStorage {
         true
     }
 
-    pub fn table_component_indices(&self, entity: EntityId) -> &[u32] {
-        self.location(entity)
-            .map(|loc| {
-                self.signatures[loc.archetype as usize]
-                    .components
-                    .as_slice()
-            })
-            .unwrap_or_default()
+    /// The component in one column of an archetype, in ascending order.
+    pub(crate) fn component_at(&self, archetype: u32, column: usize) -> Option<u32> {
+        let signature = &self.signatures[archetype as usize];
+        signature.components.get(column).copied()
     }
 
     pub(crate) fn has_component(&self, entity: EntityId, component_index: u32) -> bool {
