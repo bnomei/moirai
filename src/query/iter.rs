@@ -219,8 +219,8 @@ pub(crate) struct Reading<'w, 'c> {
 impl<'w, 'c> Reading<'w, 'c> {
     /// Whether no row can match the change window, which spares an idle query its setup.
     fn empty_window(&self) -> bool {
-        self.plan
-            .empty_temporal_window(self.since, self.captured_now)
+        self.world
+            .window_is_empty(self.plan, self.since, self.captured_now)
     }
 
     /// The sparse store whose rows drive this read.

@@ -92,6 +92,8 @@ pub struct World {
     query_topology_revision: u64,
     query_entity_revision: u64,
     query_component_revisions: Vec<u64>,
+    /// No row of a component was added after its tick here.
+    last_added_ticks: Vec<ChangeTick>,
     query_delta_changes: VecDeque<QueryDeltaChange>,
     query_delta_prune_at: usize,
     query_delta_next_sequence: u64,
@@ -172,6 +174,7 @@ impl World {
             query_topology_revision: 1,
             query_entity_revision: 1,
             query_component_revisions: alloc::vec![1; component_count],
+            last_added_ticks: alloc::vec![ChangeTick::ZERO; component_count],
             query_delta_changes: VecDeque::new(),
             query_delta_prune_at: QUERY_DELTA_PRUNE_MIN,
             query_delta_next_sequence: 0,
@@ -197,6 +200,19 @@ impl World {
         if let Some(revision) = self.query_component_revisions.get_mut(component_index) {
             *revision = revision.saturating_add(1);
         }
+    }
+
+    /// Whether no row can match the plan's change window.
+    pub(crate) fn window_is_empty(
+        &self,
+        plan: &query::plan::ResolvedPlan,
+        since: ChangeTick,
+        now: ChangeTick,
+    ) -> bool {
+        let idle = |&index: &usize| self.last_added_ticks[index] <= since;
+        plan.windowed()
+            && (since >= now
+                || plan.changed_indices.is_empty() && plan.added_indices.iter().all(idle))
     }
 
     pub(crate) fn record_component_query_topology(
@@ -919,8 +935,7 @@ impl World {
         tag: ComponentId,
     ) -> Result<(), WorldError> {
         let tick = self.issue_change_tick()?;
-        let _ = self.insert_tag_index(entity, tag.index(), tick);
-        Ok(())
+        self.commit_insert_tag_index(entity, tag.index() as u32, tick)
     }
 
     pub(crate) fn ensure_mutable(&self) -> Result<(), WorldError> {

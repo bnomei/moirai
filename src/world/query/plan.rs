@@ -141,12 +141,4 @@ impl ResolvedPlan {
     pub(crate) fn windowed(&self) -> bool {
         !(self.added_indices.is_empty() && self.changed_indices.is_empty())
     }
-
-    pub(crate) fn empty_temporal_window(
-        &self,
-        since: crate::time::ChangeTick,
-        now: crate::time::ChangeTick,
-    ) -> bool {
-        since >= now && self.windowed()
-    }
 }

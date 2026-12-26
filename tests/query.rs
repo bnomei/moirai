@@ -1,6 +1,6 @@
 use moirai::component::ComponentOptions;
 use moirai::query::{ExactIdPolicy, QueryCursor, QueryError, QueryPolicy, QuerySpec, QueryWindow};
-use moirai::world::{World, WorldBuilder};
+use moirai::world::{DynamicBundle, World, WorldBuilder};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Position(i32);
@@ -747,6 +747,79 @@ fn query_added_filters_by_tick() {
         .map(|(_, p)| p.0)
         .collect();
     assert_eq!(matches, vec![2]);
+}
+
+#[test]
+fn every_way_to_add_a_component_opens_its_added_window() {
+    for storage in [ComponentOptions::sparse, ComponentOptions::table] {
+        let mut builder = WorldBuilder::new();
+        builder
+            .register_component::<Position>(ComponentOptions::sparse())
+            .unwrap();
+        builder.register_component::<TablePos>(storage()).unwrap();
+        let player = builder
+            .register_component::<Player>(ComponentOptions::tag())
+            .unwrap();
+        let mut world = builder.build().unwrap();
+        let mut values = world
+            .prepare_query1::<Position>(QuerySpec::new().added::<TablePos>(), QueryPolicy::Prepared)
+            .unwrap();
+        let mut tags = world
+            .prepare_query1::<Position>(QuerySpec::new().added::<Player>(), QueryPolicy::Prepared)
+            .unwrap();
+
+        for way in 0..6 {
+            let mut target = world.spawn_bundle((Position(way),)).unwrap();
+            let since = world.change_tick();
+            match way {
+                0 => {
+                    world.insert(target, TablePos(way)).unwrap();
+                    world.insert(target, Player).unwrap();
+                }
+                1 => {
+                    target = world
+                        .spawn_bundle((Player, TablePos(way), Position(way)))
+                        .unwrap();
+                }
+                2 => {
+                    let mut bundle = DynamicBundle::new();
+                    bundle.push(&world, Position(way)).unwrap();
+                    bundle.push(&world, TablePos(way)).unwrap();
+                    bundle.push_tag(&player).unwrap();
+                    target = world.spawn_bundle(bundle).unwrap();
+                }
+                3 => {
+                    world.insert(target, TablePos(way)).unwrap();
+                    world.add_tag(target, &player).unwrap();
+                }
+                4 => {
+                    let mut commands = world.commands().unwrap();
+                    commands.insert(target, TablePos(way)).unwrap();
+                    commands.insert(target, Player).unwrap();
+                    world.flush().unwrap();
+                }
+                _ => {
+                    let mut bundle = DynamicBundle::new();
+                    bundle.push_tag(&player).unwrap();
+                    bundle.push(&world, TablePos(way)).unwrap();
+                    let mut commands = world.commands().unwrap();
+                    commands.insert_bundle(target, bundle).unwrap();
+                    world.flush().unwrap();
+                }
+            }
+            // Neither replacing the value nor other writes may close or reopen the window.
+            let now = world.change_tick();
+            world.insert(target, TablePos(-1)).unwrap();
+            world.insert(target, Position(-1)).unwrap();
+            for query in [&mut values, &mut tags] {
+                for (window, expected) in [(since, vec![target]), (now, Vec::new())] {
+                    let read = query.iter(&mut world, QueryWindow::Since(window)).unwrap();
+                    let found: Vec<_> = read.map(|(id, _)| id).collect();
+                    assert_eq!(found, expected, "way {way}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

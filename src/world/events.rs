@@ -186,10 +186,14 @@ impl World {
         component_index: usize,
         is_new: bool,
     ) -> Result<(), WorldError> {
-        if self.lifecycle_events_suppressed {
+        if !is_new {
             return Ok(());
         }
-        if !is_new {
+        // Suppressed notifications may never follow, but the row exists.
+        if let Some(tick) = self.last_added_ticks.get_mut(component_index) {
+            *tick = self.change_tick;
+        }
+        if self.lifecycle_events_suppressed {
             return Ok(());
         }
         self.notify_component_added(entity, component_index)
@@ -300,6 +304,7 @@ mod tests {
                 .unwrap();
             let mut w = b.build().unwrap();
             let bundle = (0u8, 1u16, 2u32, 3u64);
+            let before = w.change_tick();
             let target = (!adding).then(|| w.spawn_bundle(bundle).unwrap());
             let first = w.lifecycle_event_id(TypeId::of::<u8>(), adding).unwrap();
             let second = w.lifecycle_event_id(TypeId::of::<u16>(), adding).unwrap();
@@ -326,6 +331,12 @@ mod tests {
             let e = w.entity_ids().next().unwrap();
             assert_eq!(w.get::<u8>(e).unwrap(), Some(&0));
             assert_eq!(w.get::<u64>(e).unwrap(), Some(&3));
+            let spec = crate::query::QuerySpec::new().added::<u64>();
+            let mut added = w
+                .prepare_query1::<u8>(spec, crate::query::QueryPolicy::Prepared)
+                .unwrap();
+            let window = crate::query::QueryWindow::Since(before);
+            assert_eq!(added.iter(&mut w, window).unwrap().count(), 1);
             if adding {
                 let mut r = w
                     .on_add_reader::<u16>(EventReaderStart::OldestRetained)

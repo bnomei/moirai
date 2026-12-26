@@ -458,7 +458,7 @@ impl World {
         captured_now: ChangeTick,
         scratch: &'a mut Vec<EntityId>,
     ) -> PreparedCandidates<'a> {
-        if plan.empty_temporal_window(since, captured_now) {
+        if self.window_is_empty(plan, since, captured_now) {
             return PreparedCandidates::Borrowed(&[]);
         }
         let Some(ids) = materialized else {
