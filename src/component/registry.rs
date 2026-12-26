@@ -104,7 +104,7 @@ struct ComponentEntry {
     align: usize,
 }
 
-const MIN_INDEXED_ENTRIES: usize = 16;
+const MIN_INDEXED_ENTRIES: usize = 8;
 const EMPTY: u32 = u32::MAX;
 
 #[inline]
