@@ -64,6 +64,14 @@ pub struct EventReader<E> {
     _marker: PhantomData<E>,
 }
 
+#[cold]
+#[inline(never)]
+fn no_channel(index: usize) -> WorldError {
+    WorldError::UnregisteredEvent {
+        name: alloc::format!("event {index}"),
+    }
+}
+
 impl EventStorage {
     pub fn from_retentions(retentions: impl Iterator<Item = EventRetention>) -> Self {
         Self {
@@ -110,13 +118,17 @@ impl EventStorage {
         event_id: &EventId,
         event: E,
     ) -> Result<(), WorldError> {
-        let index = event_id.index();
-        let channel =
-            self.channels
-                .get_mut(index)
-                .ok_or_else(|| WorldError::UnregisteredEvent {
-                    name: alloc::format!("event {index}"),
-                })?;
+        self.send_at(event_id.index(), event)
+    }
+
+    pub(crate) fn send_at<E: Clone + 'static>(
+        &mut self,
+        index: usize,
+        event: E,
+    ) -> Result<(), WorldError> {
+        let Some(channel) = self.channels.get_mut(index) else {
+            return Err(no_channel(index));
+        };
         if channel.closed {
             return Err(WorldError::EventChannelClosed);
         }

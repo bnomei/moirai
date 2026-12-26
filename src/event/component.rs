@@ -95,9 +95,8 @@ impl ComponentLifecycleRegistry {
         else {
             return Ok(());
         };
-        let event_id = EventId::new(owner.clone(), event_index);
         let component = ComponentId::new(owner.clone(), component_index as u32);
-        storage.send(&event_id, ComponentAdded { entity, component })
+        storage.send_at(event_index as usize, ComponentAdded { entity, component })
     }
 
     pub fn emit_removed(
@@ -114,9 +113,8 @@ impl ComponentLifecycleRegistry {
         else {
             return Ok(());
         };
-        let event_id = EventId::new(owner.clone(), event_index);
         let component = ComponentId::new(owner.clone(), component_index as u32);
-        storage.send(&event_id, ComponentRemoved { entity, component })
+        storage.send_at(event_index as usize, ComponentRemoved { entity, component })
     }
 
     pub fn added_event_id(&self, owner: &WorldOwner, component_index: usize) -> Option<EventId> {
