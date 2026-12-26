@@ -94,12 +94,6 @@ struct Signature {
 }
 
 impl Signature {
-    fn empty() -> Self {
-        Self {
-            components: Vec::new(),
-        }
-    }
-
     fn contains(&self, component_index: u32) -> bool {
         self.components.binary_search(&component_index).is_ok()
     }
@@ -116,20 +110,6 @@ impl Signature {
         } else {
             self.components.binary_search(&component_index).ok()
         }
-    }
-
-    fn with_added(mut self, component_index: u32) -> Self {
-        if let Err(insert_at) = self.components.binary_search(&component_index) {
-            self.components.insert(insert_at, component_index);
-        }
-        self
-    }
-
-    fn with_removed(mut self, component_index: u32) -> Self {
-        if let Ok(remove_at) = self.components.binary_search(&component_index) {
-            self.components.remove(remove_at);
-        }
-        self
     }
 }
 
@@ -502,13 +482,17 @@ impl ArchetypeStorage {
         self.signatures.len()
     }
 
-    pub(crate) fn archetypes_with_component(&self, component_index: u32) -> Vec<usize> {
-        self.signatures
-            .iter()
-            .enumerate()
-            .filter(|(_, signature)| signature.contains(component_index))
-            .map(|(index, _)| index)
-            .collect()
+    /// Appends the archetypes from `first` on that have the component. Returns how many exist.
+    #[inline(never)]
+    pub(crate) fn extend_with_component(
+        &self,
+        component_index: u32,
+        first: usize,
+        list: &mut Vec<usize>,
+    ) -> usize {
+        let count = self.signatures.len();
+        list.extend((first..count).filter(|&at| self.signatures[at].contains(component_index)));
+        count
     }
 
     pub(crate) fn component_population(&self, component_index: u32) -> usize {
@@ -644,23 +628,30 @@ impl ArchetypeStorage {
     #[cold]
     #[inline(never)]
     fn find_edge(&mut self, source: Option<u32>, component: u32, removes: bool) -> Edge {
-        let current = source.map_or_else(Signature::empty, |source| {
-            self.signatures[source as usize].clone()
+        let current = source.map_or(&[][..], |source| {
+            &self.signatures[source as usize].components
         });
-        let column = current.components.partition_point(|&at| at < component) as u32;
-        let wanted = if removes {
-            current.with_removed(component)
-        } else {
-            current.with_added(component)
+        // The caller found the component absent before an addition and present before a removal.
+        let column = current.partition_point(|&at| at < component);
+        let (low, high) = current.split_at(column);
+        let (added, high) = match removes {
+            true => (None, &high[1..]),
+            false => (Some(component), high),
         };
-        let destination = (!wanted.components.is_empty()).then(|| {
-            let found = self.signatures.iter().position(|known| *known == wanted);
-            found.map_or_else(|| self.create_archetype(wanted), |index| index as u32)
-        });
+        let wanted = || low.iter().copied().chain(added).chain(high.iter().copied());
+        let known = |signature: &Signature| signature.components.iter().copied().eq(wanted());
+        let destination = match self.signatures.iter().position(known) {
+            Some(index) => Some(index as u32),
+            None if wanted().next().is_none() => None,
+            None => {
+                let components = wanted().collect();
+                Some(self.create_archetype(Signature { components }))
+            }
+        };
         let edge = Edge {
             component,
             destination,
-            column,
+            column: column as u32,
         };
         match source {
             Some(source) => self.edges[source as usize].push(edge),
@@ -783,8 +774,8 @@ impl ArchetypeStorage {
 
     fn ensure_location_slot(&mut self, entity: EntityId) -> &mut Option<Location> {
         let slot = entity.slot() as usize;
-        while self.locations.len() <= slot {
-            self.locations.push(None);
+        if self.locations.len() <= slot {
+            self.locations.resize(slot + 1, None);
         }
         &mut self.locations[slot]
     }
@@ -827,11 +818,42 @@ mod tests {
     }
 
     #[test]
-    fn signature_add_and_remove_are_sorted_and_idempotent() {
-        let signature = Signature::empty().with_added(3).with_added(1).with_added(3);
-        assert_eq!(signature.components, vec![1, 3]);
-        assert_eq!(signature.clone().with_removed(1).components, vec![3]);
-        assert_eq!(signature.clone().with_removed(2), signature);
+    fn every_order_of_changes_meets_in_the_same_sorted_archetypes() {
+        let factory = Some(table_column_factory::<Health>());
+        let mut storage = ArchetypeStorage::new(vec![factory; 3]);
+        let tick = ChangeTick::from_raw(1);
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (slot, order) in (0..).zip(orders) {
+            for component in order {
+                let value = Health(10 * slot as i32 + component as i32);
+                assert_eq!(
+                    storage.insert_table(entity(slot), component, value, tick),
+                    None
+                );
+            }
+        }
+        // One archetype for each set of components, however it was reached.
+        let mut sets: Vec<_> = storage.signatures.iter().map(|s| &s.components).collect();
+        sets.sort();
+        let expected: [&[u32]; 7] = [&[0], &[0, 1], &[0, 1, 2], &[0, 2], &[1], &[1, 2], &[2]];
+        assert_eq!(sets, expected);
+
+        for (slot, order) in (0..).zip(orders) {
+            for component in order {
+                let value = Health(10 * slot as i32 + component as i32);
+                let removed = storage.remove_table::<Health>(entity(slot), component);
+                assert_eq!(removed, Some(value));
+            }
+            assert_eq!(storage.locate(slot), None);
+        }
+        assert_eq!(storage.signature_count(), expected.len());
     }
 
     #[test]

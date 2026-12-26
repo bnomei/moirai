@@ -112,7 +112,7 @@ impl World {
     pub(crate) fn table_archetypes(&self, component_index: usize) -> Option<&[usize]> {
         self.table_archetype_cache
             .get(component_index)
-            .and_then(|entry| entry.as_deref())
+            .map(|(_, list)| &list[..])
     }
 
     pub(crate) fn query_topology_revision(&self) -> u64 {

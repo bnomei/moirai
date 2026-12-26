@@ -100,8 +100,8 @@ pub struct World {
     query_delta_cursors: Vec<Weak<Cell<u64>>>,
     membership_caches: Vec<crate::world::query::cache::MembershipCacheSlot>,
     result_caches: Vec<crate::world::query::result_cache::ResultCacheSlot>,
-    table_archetype_cache: Vec<Option<alloc::vec::Vec<usize>>>,
-    table_archetype_cache_signature_count: usize,
+    /// By component: how many archetypes its list has seen, and those with the component.
+    table_archetype_cache: Vec<(usize, Vec<usize>)>,
     query_resolve_scratch: RefCell<crate::world::query::plan_cache::QueryResolveScratch>,
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
 }
@@ -180,7 +180,6 @@ impl World {
             membership_caches: Vec::new(),
             result_caches: Vec::new(),
             table_archetype_cache: Vec::new(),
-            table_archetype_cache_signature_count: 0,
             query_resolve_scratch: RefCell::new(
                 crate::world::query::plan_cache::QueryResolveScratch::default(),
             ),
@@ -294,25 +293,18 @@ impl World {
         self.query_delta_prune_at = QUERY_DELTA_PRUNE_MIN.max(2 * self.query_delta_changes.len());
     }
 
-    pub(crate) fn ensure_table_archetypes(&mut self, component_index: usize) -> &[usize] {
-        // Lists include empty tables; only an appended signature can change them.
-        let count = self.archetypes.signature_count();
-        if self.table_archetype_cache_signature_count != count {
-            self.table_archetype_cache.clear();
-            self.table_archetype_cache_signature_count = count;
-        }
+    pub(crate) fn ensure_table_archetypes(&mut self, component_index: usize) {
         if self.table_archetype_cache.len() <= component_index {
             self.table_archetype_cache
-                .resize_with(component_index + 1, || None);
+                .resize(component_index + 1, (0, Vec::new()));
         }
-        let slot = &mut self.table_archetype_cache[component_index];
-        if slot.is_none() {
-            *slot = Some(
-                self.archetypes
-                    .archetypes_with_component(component_index as u32),
-            );
+        // Lists include empty tables, so only appended archetypes can change them.
+        let (seen, list) = &mut self.table_archetype_cache[component_index];
+        if *seen != self.archetypes.signature_count() {
+            *seen = self
+                .archetypes
+                .extend_with_component(component_index as u32, *seen, list);
         }
-        slot.as_deref().expect("table archetype cache initialized")
     }
 
     /// World tick advanced once per compiled schedule pass.
