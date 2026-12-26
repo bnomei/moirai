@@ -13,7 +13,6 @@ use core::hash::{Hash, Hasher};
 use core::mem::{align_of, needs_drop, size_of};
 
 use crate::component::{ComponentOptions, StorageKind};
-use crate::hash::FnvHasher;
 use crate::world::WorldOwner;
 
 /// Dense registry-local component handle scoped to one world owner.
@@ -104,14 +103,30 @@ struct ComponentEntry {
     align: usize,
 }
 
-const MIN_INDEXED_ENTRIES: usize = 8;
 const EMPTY: u32 = u32::MAX;
 
-#[inline]
+/// A type ID already is a hash, so its own bits choose the bucket.
+#[inline(always)]
 fn type_bucket(type_id: TypeId, mask: usize) -> usize {
-    let mut hash = FnvHasher::new();
-    type_id.hash(&mut hash);
-    hash.finish() as usize & mask
+    let mut bits = TypeIdBits(0);
+    type_id.hash(&mut bits);
+    bits.finish() as usize & mask
+}
+
+struct TypeIdBits(u64);
+
+impl Hasher for TypeIdBits {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut word = [0; 8];
+        for (to, &from) in word.iter_mut().zip(bytes) {
+            *to = from;
+        }
+        self.0 ^= u64::from_ne_bytes(word);
+    }
 }
 
 /// Maps component or resource types to their original registration slots.
@@ -120,10 +135,10 @@ fn type_bucket(type_id: TypeId, mask: usize) -> usize {
 pub(crate) struct TypeDirectory(Box<[u32]>);
 
 impl TypeDirectory {
-    /// Builds the index at seal time. Callers scan the registry if it is small,
-    /// has no typed entries, or cannot allocate the buckets.
+    /// Builds the index at seal time. It stays empty if the registry has no typed entries or
+    /// the buckets cannot be allocated.
     pub(crate) fn new(len: usize, type_at: &dyn Fn(usize) -> Option<TypeId>) -> Self {
-        if len < MIN_INDEXED_ENTRIES || len > u32::MAX as usize {
+        if len > u32::MAX as usize {
             return Self::default();
         }
         let typed = (0..len).filter_map(type_at).count();
@@ -147,18 +162,37 @@ impl TypeDirectory {
         Self(slots.into_boxed_slice())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Resolves collisions against the full type ID. `type_at` must use the same
-    /// registration order as the registry that built this directory.
+    /// Resolves a type among `len` entries. `type_at` must use the registration order of the
+    /// registry that built this directory, and return `None` past its end.
+    ///
+    /// The first candidate is nearly always right, and returns before the search saves registers.
+    #[inline(always)]
     pub(crate) fn find(
         &self,
         type_id: TypeId,
+        len: usize,
         type_at: impl Fn(usize) -> Option<TypeId>,
     ) -> Option<usize> {
-        let mask = self.0.len().checked_sub(1)?;
+        if let Some(mask) = self.0.len().checked_sub(1) {
+            let index = self.0[type_bucket(type_id, mask)] as usize;
+            if type_at(index) == Some(type_id) {
+                return Some(index);
+            }
+        }
+        self.search(type_id, len, type_at)
+    }
+
+    /// Resolves collisions against the full type ID, or scans a registry without an index.
+    #[inline(never)]
+    fn search(
+        &self,
+        type_id: TypeId,
+        len: usize,
+        type_at: impl Fn(usize) -> Option<TypeId>,
+    ) -> Option<usize> {
+        let Some(mask) = self.0.len().checked_sub(1) else {
+            return (0..len).find(|&index| type_at(index) == Some(type_id));
+        };
         let mut bucket = type_bucket(type_id, mask);
         loop {
             let candidate = self.0[bucket];
@@ -309,14 +343,8 @@ impl ComponentRegistry {
 
     #[inline]
     pub(crate) fn find_type(&self, type_id: TypeId) -> Option<usize> {
-        if self.directory.is_empty() {
-            return self
-                .entries
-                .iter()
-                .position(|entry| entry.type_id == Some(type_id));
-        }
         self.directory
-            .find(type_id, |index| self.entries[index].type_id)
+            .find(type_id, self.len(), |index| self.type_id_for_index(index))
     }
 
     pub(crate) fn directory(&self) -> &TypeDirectory {

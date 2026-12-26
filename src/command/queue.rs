@@ -132,14 +132,9 @@ impl CommandQueue {
     }
 
     fn component_index(&self, wanted: TypeId) -> Option<usize> {
-        if self.directory.is_empty() {
-            return self
-                .components
-                .iter()
-                .position(|(type_id, _)| *type_id == Some(wanted));
-        }
-        self.directory
-            .find(wanted, |index| self.components[index].0)
+        self.directory.find(wanted, self.components.len(), |index| {
+            self.components.get(index)?.0
+        })
     }
 
     pub(crate) fn enqueue_insert<T: 'static>(

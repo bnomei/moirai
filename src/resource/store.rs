@@ -269,15 +269,14 @@ impl ResourceStore {
         self.entries[self.index_of(type_id)?].as_ref()
     }
 
-    /// Keep both search paths out of line so each typed accessor shares the
-    /// same machine code on targets with limited flash.
+    /// Kept out of line, so that typed accessors share the machine code on targets with
+    /// limited flash.
     #[inline(never)]
     pub fn index_of(&self, type_id: TypeId) -> Option<usize> {
-        if self.directory.is_empty() {
-            return self.registered.iter().position(|id| *id == type_id);
-        }
         self.directory
-            .find(type_id, |index| Some(self.registered[index]))
+            .find(type_id, self.registered.len(), |index| {
+                self.registered.get(index).copied()
+            })
     }
 
     fn is_locked<R: 'static>(&self) -> bool {

@@ -50,13 +50,15 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
             1,
         )
         .unwrap();
-    for i in 1..MIN_INDEXED_ENTRIES - 1 {
+    for i in 1..7 {
         registry
             .register_untyped(&owner, &format!("tag{i}"), ComponentOptions::tag())
             .unwrap();
     }
     let mut registry = registry.seal();
-    assert!(registry.directory.is_empty());
+    assert_eq!(registry.directory.0.len(), 2);
+    assert_eq!(registry.index_of_type(group[0]), Some(0));
+    assert_eq!(registry.index_of_type(group[1]), None);
     registry
         .register_inner(
             &owner,
@@ -70,16 +72,16 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
     let mut registry = registry.seal();
     assert_eq!(registry.directory.0.len(), 4);
     assert_eq!(registry.index_of_type(group[0]), Some(0));
-    assert_eq!(
-        registry.index_of_type(group[1]),
-        Some(MIN_INDEXED_ENTRIES - 1)
-    );
+    assert_eq!(registry.index_of_type(group[1]), Some(7));
     assert_eq!(registry.index_of_type(group[2]), None);
     let marker = registry
         .register_typed::<Marker>(&owner, None, ComponentOptions::tag())
         .unwrap();
-    assert!(registry.directory.is_empty());
-    assert_eq!(marker.index(), MIN_INDEXED_ENTRIES);
+    // Registration drops the directory, and a scan still finds every type.
+    assert_eq!(registry.directory.0.len(), 0);
+    assert_eq!(registry.index_of_type(group[1]), Some(7));
+    assert_eq!(registry.index_of_type(group[2]), None);
+    assert_eq!(marker.index(), 8);
     assert_eq!(registry.seal().id_of::<Marker>(&owner), Some(marker));
 }
 
