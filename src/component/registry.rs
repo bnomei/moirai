@@ -94,13 +94,23 @@ impl RequestedName<'_> {
     }
 }
 
-struct ComponentEntry {
+pub(crate) struct ComponentEntry {
     name: Cow<'static, str>,
     type_id: Option<TypeId>,
     is_tag: bool,
     storage: StorageKind,
     size: usize,
     align: usize,
+}
+
+impl ComponentEntry {
+    pub(crate) fn is_tag(&self) -> bool {
+        self.is_tag
+    }
+
+    pub(crate) fn is_table(&self) -> bool {
+        self.storage == StorageKind::Table
+    }
 }
 
 const EMPTY: u32 = u32::MAX;
@@ -305,13 +315,13 @@ impl ComponentRegistry {
     }
 
     pub(crate) fn entry_is_tag(&self, index: usize) -> bool {
-        self.entries.get(index).is_some_and(|entry| entry.is_tag)
+        self.entries.get(index).is_some_and(ComponentEntry::is_tag)
     }
 
     pub(crate) fn entry_is_table(&self, index: usize) -> bool {
         self.entries
             .get(index)
-            .is_some_and(|entry| entry.storage == StorageKind::Table)
+            .is_some_and(ComponentEntry::is_table)
     }
 
     pub(crate) fn component_name(&self, id: &ComponentId) -> String {
@@ -329,21 +339,30 @@ impl ComponentRegistry {
     /// world lookup can inline `find_type` directly.
     #[inline(never)]
     pub(crate) fn index_of_type(&self, type_id: TypeId) -> Option<usize> {
-        self.find_type(type_id)
+        self.find_type(type_id).map(|(index, _)| index)
     }
 
     #[inline]
-    pub(crate) fn find_type(&self, type_id: TypeId) -> Option<usize> {
-        match self.directory.candidate(type_id) {
-            Some(index) if self.type_id_for_index(index) == Some(type_id) => Some(index),
-            _ => self.search_type(type_id),
+    pub(crate) fn find_type(&self, type_id: TypeId) -> Option<(usize, &ComponentEntry)> {
+        if let Some(index) = self.directory.candidate(type_id) {
+            if let Some(entry) = self.entries.get(index) {
+                if entry.type_id == Some(type_id) {
+                    return Some((index, entry));
+                }
+            }
         }
+        let index = self.search_type(type_id)?;
+        Some((index, &self.entries[index]))
     }
 
     #[inline(never)]
     fn search_type(&self, type_id: TypeId) -> Option<usize> {
         self.directory
             .search(type_id, self.len(), |index| self.entries[index].type_id)
+    }
+
+    pub(crate) fn entry(&self, index: usize) -> &ComponentEntry {
+        &self.entries[index]
     }
 
     pub(crate) fn directory(&self) -> &TypeDirectory {

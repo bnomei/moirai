@@ -38,7 +38,7 @@ use core::any::{type_name, TypeId};
 use core::cell::{Cell, RefCell};
 
 use crate::command::{CommandOp, CommandQueue, ErasedComponentValue};
-use crate::component::{ComponentId, ComponentRegistry, StorageKind};
+use crate::component::{ComponentEntry, ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
 use crate::resource::ResourceStore;
@@ -113,6 +113,18 @@ enum ComponentPlace {
     Tag(usize),
     Table(usize),
     Sparse(usize),
+}
+
+impl ComponentPlace {
+    fn of(index: usize, entry: &ComponentEntry) -> Self {
+        if entry.is_table() {
+            Self::Table(index)
+        } else if entry.is_tag() {
+            Self::Tag(index)
+        } else {
+            Self::Sparse(index)
+        }
+    }
 }
 
 // Error construction stays out of the typed accessors, which exist once per component.
@@ -576,17 +588,8 @@ impl World {
         if !self.allocator.is_alive(entity) {
             return None;
         }
-        Some(self.place_at(self.registry.find_type(type_id)?))
-    }
-
-    fn place_at(&self, index: usize) -> ComponentPlace {
-        if self.registry.entry_is_table(index) {
-            ComponentPlace::Table(index)
-        } else if self.registry.entry_is_tag(index) {
-            ComponentPlace::Tag(index)
-        } else {
-            ComponentPlace::Sparse(index)
-        }
+        let (index, entry) = self.registry.find_type(type_id)?;
+        Some(ComponentPlace::of(index, entry))
     }
 
     #[cold]
@@ -880,7 +883,8 @@ impl World {
         value: T,
         tick: ChangeTick,
     ) -> Result<(), WorldError> {
-        let place = self.place_at(component_index as usize);
+        let index = component_index as usize;
+        let place = ComponentPlace::of(index, self.registry.entry(index));
         self.insert_at(entity, place, value, tick).map(drop)
     }
 
