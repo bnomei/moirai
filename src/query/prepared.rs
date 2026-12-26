@@ -92,23 +92,39 @@ impl<'a> QueryWindow<'a> {
 
 /// Owner-scoped, reusable single-component query with optional materialized membership.
 pub struct PreparedQuery1<T: 'static> {
-    pub(crate) owner: WorldOwner,
-    pub(crate) plan: Rc<ResolvedPlan>,
-    materialization: Materialization,
-    mutation_scratch: Vec<EntityId>,
+    binding: Binding,
     marker: PhantomData<fn() -> T>,
 }
 
 /// Owner-scoped, reusable two-component query with driver reselection and optional materialization.
 pub struct PreparedQuery2<A: 'static, B: 'static> {
-    pub(crate) owner: WorldOwner,
-    pub(crate) plan: Rc<ResolvedPlan>,
-    pub(crate) second_index: usize,
-    pub(crate) second_is_table: bool,
-    driver_revisions: (u64, u64),
+    binding: Binding,
+    second: Second,
+    marker: PhantomData<fn() -> (A, B)>,
+}
+
+/// The parts of a prepared query that do not depend on its component types.
+struct Binding {
+    owner: WorldOwner,
+    plan: Rc<ResolvedPlan>,
+    /// The topology revision that plan and ids have caught up with. Zero precedes them all.
+    caught_up_with: u64,
     materialization: Materialization,
     mutation_scratch: Vec<EntityId>,
-    marker: PhantomData<fn() -> (A, B)>,
+}
+
+/// The second component of a pair, and the revisions of both when their driver was chosen.
+struct Second {
+    index: usize,
+    is_table: bool,
+    driver_revisions: (u64, u64),
+}
+
+/// The change window of one execution.
+struct Run<'c> {
+    since: ChangeTick,
+    captured_now: ChangeTick,
+    cursor: Option<&'c mut QueryCursor>,
 }
 
 enum Materialization {
@@ -322,13 +338,8 @@ impl World {
         policy: QueryPolicy,
     ) -> Result<PreparedQuery1<T>, QueryError> {
         let plan = self.resolve_query1_plan::<T>(&spec)?;
-        validate_exact_ids(self, &plan)?;
-        let materialization = Materialization::build(self, &plan, policy)?;
         Ok(PreparedQuery1 {
-            owner: self.owner_token(),
-            plan,
-            materialization,
-            mutation_scratch: Vec::new(),
+            binding: Binding::new(self, plan, policy)?,
             marker: PhantomData,
         })
     }
@@ -342,39 +353,82 @@ impl World {
         spec: QuerySpec,
         policy: QueryPolicy,
     ) -> Result<PreparedQuery2<A, B>, QueryError> {
-        let (plan, second_index, second_is_table) = self.resolve_query2_plan::<A, B>(&spec)?;
-        validate_exact_ids(self, &plan)?;
-        let materialization = Materialization::build(self, &plan, policy)?;
+        let (plan, index, is_table) = self.resolve_query2_plan::<A, B>(&spec)?;
         Ok(PreparedQuery2 {
-            owner: self.owner_token(),
-            plan,
-            second_index,
-            second_is_table,
-            // Force the cached semantic plan's physical driver to be selected
-            // from the current populations, even if the plan cache was filled
-            // before a cardinality crossover.
-            driver_revisions: (u64::MAX, u64::MAX),
-            materialization,
-            mutation_scratch: Vec::new(),
+            binding: Binding::new(self, plan, policy)?,
+            second: Second {
+                index,
+                is_table,
+                // Force the cached semantic plan's physical driver to be selected
+                // from the current populations, even if the plan cache was filled
+                // before a cardinality crossover.
+                driver_revisions: (u64::MAX, u64::MAX),
+            },
             marker: PhantomData,
         })
     }
 }
 
-impl<T: 'static> PreparedQuery1<T> {
-    /// Read iterator over matches for the chosen [`QueryWindow`].
-    pub fn iter<'w, 'c>(
+impl Binding {
+    fn new(
+        world: &mut World,
+        plan: Rc<ResolvedPlan>,
+        policy: QueryPolicy,
+    ) -> Result<Self, QueryError> {
+        validate_exact_ids(world, &plan)?;
+        Ok(Self {
+            owner: world.owner_token(),
+            materialization: Materialization::build(world, &plan, policy)?,
+            plan,
+            caught_up_with: 0,
+            mutation_scratch: Vec::new(),
+        })
+    }
+
+    /// Catches up with the world and opens the window.
+    fn start<'c>(
+        &mut self,
+        world: &World,
+        window: QueryWindow<'c>,
+        second: Option<&mut Second>,
+    ) -> Result<Run<'c>, QueryError> {
+        if !self.owner.same(world.owner()) {
+            return Err(QueryError::WrongOwner);
+        }
+        // Drivers, listed ids and materialized ids can only go stale with this revision.
+        if self.caught_up_with != world.query_topology_revision() {
+            self.catch_up(world, second)?;
+        }
+        let captured_now = world.change_tick();
+        let (since, cursor) = window.into_parts(world, self.plan.fingerprint)?;
+        Ok(Run {
+            since,
+            captured_now,
+            cursor,
+        })
+    }
+
+    #[inline(never)]
+    fn catch_up(&mut self, world: &World, second: Option<&mut Second>) -> Result<(), QueryError> {
+        if let Some(second) = second {
+            self.choose_driver(world, second);
+        }
+        validate_exact_availability(world, &self.plan)?;
+        self.materialization.refresh(world, &self.plan);
+        self.caught_up_with = world.query_topology_revision();
+        Ok(())
+    }
+
+    /// Inlined, so that the reading is built where the iterator takes it from.
+    #[inline(always)]
+    fn read<'w, 'c>(
         &'w mut self,
         world: &'w mut World,
         window: QueryWindow<'c>,
-    ) -> Result<Query1<'w, 'c, T>, QueryError> {
-        self.validate_world(world)?;
-        validate_exact_availability(world, &self.plan)?;
-        let captured_now = world.change_tick();
-        let (since, cursor) = window.into_parts(world, self.plan.fingerprint)?;
-        self.materialization.refresh(world, &self.plan);
+        second: Option<&mut Second>,
+    ) -> Result<Reading<'w, 'c>, QueryError> {
+        let run = self.start(world, window, second)?;
         let materialized = self.materialization.validated_read_ids(&self.plan);
-
         let table_component = match self.plan.traversal {
             TraversalSource::Table { component_index } if materialized.is_none() => {
                 Some(component_index)
@@ -389,15 +443,59 @@ impl<T: 'static> PreparedQuery1<T> {
                 .table_archetypes(index)
                 .expect("table archetypes prepared")
         });
-        Query1::new(Reading {
+        Ok(Reading {
             world,
             plan: &self.plan,
-            since,
-            captured_now,
-            cursor,
+            since: run.since,
+            captured_now: run.captured_now,
+            cursor: run.cursor,
             materialized,
             table_archetypes,
         })
+    }
+
+    fn choose_driver(&mut self, world: &World, second: &mut Second) {
+        if matches!(self.plan.traversal, TraversalSource::Exact { .. }) {
+            return;
+        }
+
+        let revisions = (
+            world.query_component_topology_revision(self.plan.primary_index),
+            world.query_component_topology_revision(second.index),
+        );
+        if second.driver_revisions == revisions {
+            return;
+        }
+
+        let primary_len =
+            world.query_component_population(self.plan.primary_index, self.plan.primary_is_table);
+        let second_len = world.query_component_population(second.index, second.is_table);
+        let (component_index, is_table) = if second_len < primary_len {
+            (second.index, second.is_table)
+        } else {
+            (self.plan.primary_index, self.plan.primary_is_table)
+        };
+        let traversal = if is_table {
+            TraversalSource::Table { component_index }
+        } else {
+            TraversalSource::Sparse { component_index }
+        };
+
+        if !same_traversal(&self.plan.traversal, &traversal) {
+            Rc::make_mut(&mut self.plan).traversal = traversal;
+        }
+        second.driver_revisions = revisions;
+    }
+}
+
+impl<T: 'static> PreparedQuery1<T> {
+    /// Read iterator over matches for the chosen [`QueryWindow`].
+    pub fn iter<'w, 'c>(
+        &'w mut self,
+        world: &'w mut World,
+        window: QueryWindow<'c>,
+    ) -> Result<Query1<'w, 'c, T>, QueryError> {
+        Query1::new(self.binding.read(world, window, None)?)
     }
 
     /// Mutable traversal with callback-scoped borrows over the chosen window.
@@ -435,31 +533,20 @@ impl<T: 'static> PreparedQuery1<T> {
         window: QueryWindow<'_>,
         f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
-        self.validate_world(world)?;
-        validate_exact_availability(world, &self.plan)?;
-        let captured_now = world.change_tick();
-        let (since, mut cursor) = window.into_parts(world, self.plan.fingerprint)?;
-        self.materialization.refresh(world, &self.plan);
+        let binding = &mut self.binding;
+        let run = binding.start(world, window, None)?;
         world.for_each_mut_resolved(
-            &self.plan,
-            self.materialization.ids(),
-            &mut self.mutation_scratch,
-            since,
-            captured_now,
+            &binding.plan,
+            binding.materialization.ids(),
+            &mut binding.mutation_scratch,
+            run.since,
+            run.captured_now,
             f,
         )?;
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.commit(captured_now);
+        if let Some(cursor) = run.cursor {
+            cursor.commit(run.captured_now);
         }
         Ok(())
-    }
-
-    fn validate_world(&self, world: &World) -> Result<(), QueryError> {
-        if self.owner.same(&world.owner_token()) {
-            Ok(())
-        } else {
-            Err(QueryError::WrongOwner)
-        }
     }
 }
 
@@ -470,41 +557,8 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
         world: &'w mut World,
         window: QueryWindow<'c>,
     ) -> Result<Query2<'w, 'c, A, B>, QueryError> {
-        self.validate_world(world)?;
-        self.refresh_physical_plan(world);
-        validate_exact_availability(world, &self.plan)?;
-        let captured_now = world.change_tick();
-        let (since, cursor) = window.into_parts(world, self.plan.fingerprint)?;
-        self.materialization.refresh(world, &self.plan);
-        let materialized = self.materialization.validated_read_ids(&self.plan);
-
-        let table_component = match self.plan.traversal {
-            TraversalSource::Table { component_index } if materialized.is_none() => {
-                Some(component_index)
-            }
-            _ => None,
-        };
-        if let Some(index) = table_component {
-            world.ensure_table_archetypes(index);
-        }
-        let table_archetypes = table_component.map(|index| {
-            world
-                .table_archetypes(index)
-                .expect("table archetypes prepared")
-        });
-        Query2::new(
-            Reading {
-                world,
-                plan: &self.plan,
-                since,
-                captured_now,
-                cursor,
-                materialized,
-                table_archetypes,
-            },
-            self.second_index,
-            self.second_is_table,
-        )
+        let reading = self.binding.read(world, window, Some(&mut self.second))?;
+        Query2::new(reading, self.second.index, self.second.is_table)
     }
 
     /// Mutable traversal borrowing both components for each match.
@@ -553,24 +607,20 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
         window: QueryWindow<'_>,
         f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
-        self.validate_world(world)?;
-        self.refresh_physical_plan(world);
-        validate_exact_availability(world, &self.plan)?;
-        let captured_now = world.change_tick();
-        let (since, mut cursor) = window.into_parts(world, self.plan.fingerprint)?;
-        self.materialization.refresh(world, &self.plan);
+        let (binding, second) = (&mut self.binding, &mut self.second);
+        let run = binding.start(world, window, Some(second))?;
         world.for_each2_mut_resolved(
-            &self.plan,
-            self.second_index,
-            self.second_is_table,
-            self.materialization.ids(),
-            &mut self.mutation_scratch,
-            since,
-            captured_now,
+            &binding.plan,
+            self.second.index,
+            self.second.is_table,
+            binding.materialization.ids(),
+            &mut binding.mutation_scratch,
+            run.since,
+            run.captured_now,
             f,
         )?;
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.commit(captured_now);
+        if let Some(cursor) = run.cursor {
+            cursor.commit(run.captured_now);
         }
         Ok(())
     }
@@ -581,67 +631,22 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
         window: QueryWindow<'_>,
         f: impl FnMut(EntityId, &mut A, &B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
-        self.validate_world(world)?;
-        self.refresh_physical_plan(world);
-        validate_exact_availability(world, &self.plan)?;
-        let captured_now = world.change_tick();
-        let (since, mut cursor) = window.into_parts(world, self.plan.fingerprint)?;
-        self.materialization.refresh(world, &self.plan);
+        let (binding, second) = (&mut self.binding, &mut self.second);
+        let run = binding.start(world, window, Some(second))?;
         world.for_each2_mut_read_resolved(
-            &self.plan,
-            self.second_index,
-            self.second_is_table,
-            self.materialization.ids(),
-            &mut self.mutation_scratch,
-            since,
-            captured_now,
+            &binding.plan,
+            self.second.index,
+            self.second.is_table,
+            binding.materialization.ids(),
+            &mut binding.mutation_scratch,
+            run.since,
+            run.captured_now,
             f,
         )?;
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.commit(captured_now);
+        if let Some(cursor) = run.cursor {
+            cursor.commit(run.captured_now);
         }
         Ok(())
-    }
-
-    fn validate_world(&self, world: &World) -> Result<(), QueryError> {
-        if self.owner.same(&world.owner_token()) {
-            Ok(())
-        } else {
-            Err(QueryError::WrongOwner)
-        }
-    }
-
-    fn refresh_physical_plan(&mut self, world: &World) {
-        if matches!(self.plan.traversal, TraversalSource::Exact { .. }) {
-            return;
-        }
-
-        let revisions = (
-            world.query_component_topology_revision(self.plan.primary_index),
-            world.query_component_topology_revision(self.second_index),
-        );
-        if self.driver_revisions == revisions {
-            return;
-        }
-
-        let primary_len =
-            world.query_component_population(self.plan.primary_index, self.plan.primary_is_table);
-        let second_len = world.query_component_population(self.second_index, self.second_is_table);
-        let (component_index, is_table) = if second_len < primary_len {
-            (self.second_index, self.second_is_table)
-        } else {
-            (self.plan.primary_index, self.plan.primary_is_table)
-        };
-        let traversal = if is_table {
-            TraversalSource::Table { component_index }
-        } else {
-            TraversalSource::Sparse { component_index }
-        };
-
-        if !same_traversal(&self.plan.traversal, &traversal) {
-            Rc::make_mut(&mut self.plan).traversal = traversal;
-        }
-        self.driver_revisions = revisions;
     }
 }
 
@@ -1027,7 +1032,7 @@ mod tests {
             .map(|(entity, _, _)| entity)
             .collect();
         assert_eq!(ids, alloc::vec![second, first]);
-        let TraversalSource::Exact { ids: exact } = &query.plan.traversal else {
+        let TraversalSource::Exact { ids: exact } = &query.binding.plan.traversal else {
             panic!("expected exact traversal");
         };
         assert_eq!(alloc::format!("{exact:?}"), alloc::format!("{ids:?}"));
@@ -1053,7 +1058,7 @@ mod tests {
                 .expect("prepare sparse/sparse");
             let c_index = world.component_index::<C>().expect("C index");
             assert!(matches!(
-                query.plan.traversal,
+                query.binding.plan.traversal,
                 TraversalSource::Sparse { component_index } if component_index == c_index
             ));
             let mut before =
@@ -1071,7 +1076,7 @@ mod tests {
             );
             let a_index = world.component_index::<A>().expect("A index");
             assert!(matches!(
-                query.plan.traversal,
+                query.binding.plan.traversal,
                 TraversalSource::Sparse { component_index } if component_index == a_index
             ));
             let mut after =
@@ -1105,7 +1110,7 @@ mod tests {
                 .expect("prepare table/table");
             let d_index = world.component_index::<D>().expect("D index");
             assert!(matches!(
-                query.plan.traversal,
+                query.binding.plan.traversal,
                 TraversalSource::Table { component_index } if component_index == d_index
             ));
             let mut before =
@@ -1128,7 +1133,7 @@ mod tests {
             );
             let b_index = world.component_index::<B>().expect("B index");
             assert!(matches!(
-                query.plan.traversal,
+                query.binding.plan.traversal,
                 TraversalSource::Table { component_index } if component_index == b_index
             ));
             let mut after =
@@ -1168,7 +1173,7 @@ mod tests {
                 .expect("prepare sparse/table");
             let b_index = world.component_index::<B>().expect("B index");
             assert!(matches!(
-                query.plan.traversal,
+                query.binding.plan.traversal,
                 TraversalSource::Table { component_index } if component_index == b_index
             ));
             let mut before =
@@ -1187,7 +1192,7 @@ mod tests {
                 .eq([(first, 1, 5)]));
             let a_index = world.component_index::<A>().expect("A index");
             assert!(matches!(
-                query.plan.traversal,
+                query.binding.plan.traversal,
                 TraversalSource::Sparse { component_index } if component_index == a_index
             ));
             let mut after =

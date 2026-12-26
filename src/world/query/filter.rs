@@ -6,7 +6,7 @@ use crate::storage::StoreFilter;
 use crate::time::ChangeTick;
 use crate::world::World;
 
-use super::plan::{ExactIds, ResolvedPlan, Term, TraversalSource};
+use super::plan::{ResolvedPlan, Term, TraversalSource};
 
 /// Change window `(since, now]` for a plan's added/changed filters.
 pub(crate) type Window = (ChangeTick, ChangeTick);
@@ -340,6 +340,8 @@ pub(crate) fn entity_matches(
 
 /// Matches any selected tick in `(since, captured_now]`. Plans may request added
 /// or changed ticks, never both. These ticks are independent of lifecycle channels.
+/// Most windows are read straight from a tick column, so loops keep this out of line.
+#[inline(never)]
 pub(crate) fn entity_matches_temporal(
     world: &World,
     entity: EntityId,
@@ -387,24 +389,13 @@ pub(crate) fn validate_exact_ids(world: &World, plan: &ResolvedPlan) -> Result<(
 }
 
 /// Prepared handles already validated ownership of their immutable ordered list.
-#[inline]
 pub(crate) fn validate_exact_availability(
     world: &World,
     plan: &ResolvedPlan,
 ) -> Result<(), QueryError> {
-    match &plan.traversal {
-        // Liveness and membership only change together with the revision.
-        TraversalSource::Exact { ids }
-            if ids.accepted_at.get() != world.query_topology_revision() =>
-        {
-            accept_exact_ids(world, plan, ids)
-        }
-        _ => Ok(()),
-    }
-}
-
-#[inline(never)]
-fn accept_exact_ids(world: &World, plan: &ResolvedPlan, ids: &ExactIds) -> Result<(), QueryError> {
+    let TraversalSource::Exact { ids } = &plan.traversal else {
+        return Ok(());
+    };
     if plan.exact_id_policy == Some(ExactIdPolicy::ErrorOnUnavailable) {
         let mut settled = Settled::unvouched(plan);
         for &entity in ids.ordered().iter() {
@@ -416,7 +407,6 @@ fn accept_exact_ids(world: &World, plan: &ResolvedPlan, ids: &ExactIds) -> Resul
     if let Some(entity) = ids.repeated_ids().find(|&entity| world.is_alive(entity)) {
         return Err(QueryError::DuplicateExactId { entity });
     }
-    ids.accepted_at.set(world.query_topology_revision());
     Ok(())
 }
 

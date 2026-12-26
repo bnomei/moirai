@@ -3,8 +3,7 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::{Cell, OnceCell};
-use core::{fmt, ops::Deref};
+use core::{cell::OnceCell, fmt, ops::Deref};
 
 use crate::entity::EntityId;
 use crate::query::ExactIdPolicy;
@@ -44,8 +43,6 @@ impl fmt::Debug for ExactInput {
 pub(crate) struct ExactIds {
     ordered: Rc<[EntityId]>,
     second_positions: OnceCell<Box<[usize]>>,
-    /// The topology revision at which the plan last accepted every id. Revisions start at one.
-    pub(super) accepted_at: Cell<u64>,
     build_index: fn(&[EntityId]) -> Box<[usize]>,
 }
 
@@ -111,7 +108,6 @@ impl TraversalSource {
             ids: ExactIds {
                 ordered: input.ordered.as_slice().into(),
                 second_positions: OnceCell::new(),
-                accepted_at: Cell::new(0),
                 build_index: input.build_index,
             },
         }
