@@ -213,29 +213,34 @@ impl FixedAccumulator {
     }
 
     fn substep_plan(total: Duration, config: &FixedConfig) -> (FixedPlan, Duration) {
-        if total < config.delta() {
-            return (
-                FixedPlan {
-                    work: FixedWork::Steps(0),
-                    dropped: None,
-                    coalesced: None,
-                },
-                total,
-            );
+        // Divisions of whole nanoseconds are slow on small targets, and every step that this loop
+        // counts is about to run.
+        let (mut run, mut remainder) = (0, total);
+        while let Some(rest) = remainder.checked_sub(config.delta()) {
+            if run == config.max_substeps() {
+                return Self::overdue_plan(total, config);
+            }
+            (run, remainder) = (run + 1, rest);
         }
+        let plan = FixedPlan {
+            work: FixedWork::Steps(run),
+            dropped: None,
+            coalesced: None,
+        };
+        (plan, remainder)
+    }
+
+    /// Plans a frame with more whole intervals than the substep cap.
+    fn overdue_plan(total: Duration, config: &FixedConfig) -> (FixedPlan, Duration) {
         let delta_nanos = config.delta().as_nanos();
         let total_nanos = total.as_nanos();
         let due = total_nanos / delta_nanos;
-        let run = due.min(config.max_substeps() as u128) as u32;
+        let run = config.max_substeps();
         let ordinary = FixedPlan {
             work: FixedWork::Steps(run),
             dropped: None,
             coalesced: None,
         };
-        if due <= config.max_substeps() as u128 {
-            return (ordinary, duration_from_nanos(total_nanos % delta_nanos));
-        }
-
         match config.debt_policy() {
             FixedDebtPolicy::DropWithDiagnostic => (
                 FixedPlan {
