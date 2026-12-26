@@ -64,11 +64,14 @@ fn collect_rows(
 ) {
     let window = window.filter(|_| plan.windowed());
     match &plan.traversal {
-        TraversalSource::All => out.extend(
-            world
-                .entity_ids()
-                .filter(|&entity| row_matches(world, entity, plan, Settled::NOTHING, window)),
-        ),
+        TraversalSource::All => {
+            let settled = Settled::unvouched(plan);
+            out.extend(
+                world
+                    .entity_ids()
+                    .filter(|&entity| row_matches(world, entity, plan, settled, window)),
+            )
+        }
         &TraversalSource::Sparse { component_index } => {
             if let Some(slots) = world.sparse_dense_slots(component_index) {
                 let open = Settled::open(plan, [component_index; 2], false, window.is_some());
@@ -82,8 +85,9 @@ fn collect_rows(
             }
         }
         TraversalSource::Exact { ids } => {
+            let settled = Settled::unvouched(plan);
             out.extend(ids.ordered().iter().copied().filter(|&entity| {
-                entity_matches_structural(world, entity, plan)
+                entity_matches_structural(world, entity, plan, &settled)
                     && window.map_or(true, |(since, captured_now)| {
                         entity_matches_temporal(world, entity, plan, since, captured_now)
                     })

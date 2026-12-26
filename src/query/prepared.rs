@@ -18,7 +18,9 @@ use crate::world::query::collect::{
     collect_query1_entities, collect_query1_entities_into, collect_query1_structural_members,
     collect_query1_structural_members_into,
 };
-use crate::world::query::filter::{validate_exact_availability, validate_exact_ids};
+use crate::world::query::filter::{
+    entity_matches_structural, validate_exact_availability, validate_exact_ids, Settled,
+};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::{World, WorldOwner};
 
@@ -198,17 +200,18 @@ impl Materialization {
             Self::DeltaMembership(set) => {
                 let revision = world.query_topology_revision();
                 if set.topology_revision != revision {
+                    let settled = Settled::unvouched(plan);
                     if let Some(entity) = world.collect_query_delta_entities(
                         &set.cursor,
                         plan,
                         &mut set.changed,
                         &mut set.changed_reverse,
                     ) {
-                        update_delta_entity(set, world, plan, entity);
+                        update_delta_entity(set, world, plan, &settled, entity);
                     } else {
                         for index in 0..set.changed.len() {
                             let entity = set.changed[index];
-                            update_delta_entity(set, world, plan, entity);
+                            update_delta_entity(set, world, plan, &settled, entity);
                         }
                     }
                     set.topology_revision = revision;
@@ -267,7 +270,13 @@ fn build_reverse(ids: &[EntityId]) -> Vec<Option<NonZeroU32>> {
     reverse
 }
 
-fn update_delta_entity(set: &mut DeltaSet, world: &World, plan: &ResolvedPlan, entity: EntityId) {
+fn update_delta_entity(
+    set: &mut DeltaSet,
+    world: &World,
+    plan: &ResolvedPlan,
+    settled: &Settled,
+    entity: EntityId,
+) {
     let slot = entity.slot() as usize;
     let existing = set
         .reverse
@@ -275,7 +284,7 @@ fn update_delta_entity(set: &mut DeltaSet, world: &World, plan: &ResolvedPlan, e
         .copied()
         .flatten()
         .map(decode_delta_row);
-    let matches = crate::world::query::filter::entity_matches_structural(world, entity, plan);
+    let matches = entity_matches_structural(world, entity, plan, settled);
 
     if let Some(index) = existing {
         if set.ids.get(index) == Some(&entity) && matches {
@@ -736,7 +745,13 @@ mod tests {
         let changed = state.changed.clone();
         assert_eq!(changed, alloc::vec![second, third]);
         for entity in changed {
-            update_delta_entity(&mut state, &world, &plan, entity);
+            update_delta_entity(
+                &mut state,
+                &world,
+                &plan,
+                &Settled::unvouched(&plan),
+                entity,
+            );
         }
         assert_eq!(state.ids, alloc::vec![first, second, third]);
         assert_eq!(
@@ -753,7 +768,13 @@ mod tests {
         );
         assert_eq!(single, Some(first));
         assert!(state.changed.is_empty());
-        update_delta_entity(&mut state, &world, &plan, single.unwrap());
+        update_delta_entity(
+            &mut state,
+            &world,
+            &plan,
+            &Settled::unvouched(&plan),
+            single.unwrap(),
+        );
         assert_eq!(state.ids.len(), 2);
         assert!(state.ids.contains(&second));
         assert!(state.ids.contains(&third));
@@ -781,7 +802,13 @@ mod tests {
         // Changes are deduplicated by slot and retain the newest generation.
         assert_eq!(changed, alloc::vec![replacement, third]);
         for entity in changed {
-            update_delta_entity(&mut state, &world, &plan, entity);
+            update_delta_entity(
+                &mut state,
+                &world,
+                &plan,
+                &Settled::unvouched(&plan),
+                entity,
+            );
         }
         assert_eq!(state.ids, alloc::vec![third, replacement]);
         assert_eq!(
@@ -869,9 +896,23 @@ mod tests {
                 .count(),
             0
         );
+        // Once nothing lags, the log stays bounded, and it empties after the last query is gone.
         drop(lagging);
+        for value in 32..500 {
+            world.insert(entity, A(value)).expect("insert");
+            world.remove::<A>(entity).expect("remove");
+            current
+                .iter(&mut world, QueryWindow::All)
+                .expect("current refresh");
+            assert!(world.query_delta_log_len_for_test() <= 64);
+        }
         drop(current);
-        world.insert(entity, A(32)).expect("insert without readers");
+        for value in 0..33 {
+            world
+                .insert(entity, A(value))
+                .expect("insert without readers");
+            world.remove::<A>(entity).expect("remove without readers");
+        }
         assert_eq!(world.query_delta_log_len_for_test(), 0);
     }
 
@@ -912,6 +953,7 @@ mod tests {
         world.insert(entity, A(2)).expect("insert two");
 
         cursor.set(2);
+        world.prune_query_delta_changes();
         world.remove::<A>(entity).expect("remove two");
         assert_eq!(world.query_delta_sequences_for_test(), alloc::vec![2, 3]);
 
@@ -1308,7 +1350,13 @@ mod tests {
         let mut state = delta_state(&mut world, &plan);
         let before = state.ids.clone();
 
-        update_delta_entity(&mut state, &world, &plan, entity);
+        update_delta_entity(
+            &mut state,
+            &world,
+            &plan,
+            &Settled::unvouched(&plan),
+            entity,
+        );
 
         assert_eq!(state.ids, before);
         assert_eq!(

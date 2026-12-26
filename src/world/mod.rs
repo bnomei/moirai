@@ -54,6 +54,9 @@ pub(crate) struct WorldEvents {
     pub lifecycle: ComponentLifecycleRegistry,
 }
 
+/// Changes the query log keeps before it first looks for ones that every cursor has seen.
+const QUERY_DELTA_PRUNE_MIN: usize = 64;
+
 // The enclosing world supplies the owner, but a lagging reader needs the generation
 // of the edit, not the allocator's current generation for this slot.
 #[derive(Clone, Copy)]
@@ -90,6 +93,7 @@ pub struct World {
     query_entity_revision: u64,
     query_component_revisions: Vec<u64>,
     query_delta_changes: VecDeque<QueryDeltaChange>,
+    query_delta_prune_at: usize,
     query_delta_next_sequence: u64,
     query_delta_cursors: Vec<Weak<Cell<u64>>>,
     membership_caches: Vec<crate::world::query::cache::MembershipCacheSlot>,
@@ -169,6 +173,7 @@ impl World {
             query_entity_revision: 1,
             query_component_revisions: alloc::vec![1; component_count],
             query_delta_changes: VecDeque::new(),
+            query_delta_prune_at: QUERY_DELTA_PRUNE_MIN,
             query_delta_next_sequence: 0,
             query_delta_cursors: Vec::new(),
             membership_caches: Vec::new(),
@@ -198,13 +203,12 @@ impl World {
         &mut self,
         entity: EntityId,
         component_index: usize,
-        prune: bool,
     ) {
         self.bump_component_query_topology(component_index);
         if self.query_delta_cursors.is_empty() {
             return;
         }
-        if prune {
+        if self.query_delta_changes.len() >= self.query_delta_prune_at {
             self.prune_query_delta_changes();
             if self.query_delta_cursors.is_empty() {
                 return;
@@ -254,7 +258,9 @@ impl World {
         self.query_delta_next_sequence -= retained_start;
     }
 
-    fn prune_query_delta_changes(&mut self) {
+    /// Drops changes that every live cursor has seen. Asking all cursors on each change would cost
+    /// more than recording it, so the log first doubles past what they still need.
+    pub(crate) fn prune_query_delta_changes(&mut self) {
         let mut retain_from = self.query_delta_next_sequence;
         self.query_delta_cursors.retain(|cursor| {
             if let Some(cursor) = cursor.upgrade() {
@@ -266,6 +272,7 @@ impl World {
         });
         let consumed = self.query_delta_offset(retain_from);
         self.query_delta_changes.drain(..consumed);
+        self.query_delta_prune_at = QUERY_DELTA_PRUNE_MIN.max(2 * self.query_delta_changes.len());
     }
 
     pub(crate) fn ensure_table_archetypes(&mut self, component_index: usize) -> &[usize] {
@@ -1029,25 +1036,20 @@ impl World {
     fn visit_component_indices(
         &mut self,
         entity: EntityId,
-        mut emit: impl FnMut(&mut Self, EntityId, usize, bool) -> Result<(), WorldError>,
+        mut emit: impl FnMut(&mut Self, EntityId, usize) -> Result<(), WorldError>,
     ) -> Result<(), WorldError> {
-        // Only lifecycle payloads are sent here, with no user callbacks or component
-        // drops between sends. No reader can advance or disappear between indices.
-        let mut first = true;
         let stores = self.allocator.stores(entity);
         for index in stores.indices(self.sparse_stores.len()) {
             if stores
                 .contains(index)
                 .unwrap_or_else(|| self.sparse_stores[index].contains_entity(entity))
             {
-                emit(self, entity, index, first)?;
-                first = false;
+                emit(self, entity, index)?;
             }
         }
         for pos in 0..self.archetypes.table_component_indices(entity).len() {
             let index = self.archetypes.table_component_indices(entity)[pos];
-            emit(self, entity, index as usize, first)?;
-            first = false;
+            emit(self, entity, index as usize)?;
         }
         Ok(())
     }

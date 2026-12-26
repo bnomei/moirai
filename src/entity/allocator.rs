@@ -124,15 +124,12 @@ impl EntityAllocator {
             })
     }
 
+    #[inline]
     pub fn is_alive(&self, id: EntityId) -> bool {
-        if id.owner() != self.owner {
-            return false;
-        }
         let slot = id.slot() as usize;
-        matches!(
-            self.slot_state(slot),
-            Some((SlotState::Live, generation)) if generation == id.generation()
-        )
+        id.owner() == self.owner
+            && self.generations.get(slot) == Some(&id.generation())
+            && self.states.get(slot) == Some(&SlotState::Live)
     }
 
     /// Reconstructs the live handle for a slot taken from component storage.

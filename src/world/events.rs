@@ -192,16 +192,15 @@ impl World {
         if !is_new {
             return Ok(());
         }
-        self.notify_component_added(entity, component_index, true)
+        self.notify_component_added(entity, component_index)
     }
 
     pub(super) fn notify_component_added(
         &mut self,
         entity: crate::entity::EntityId,
         component_index: usize,
-        prune: bool,
     ) -> Result<(), WorldError> {
-        self.record_component_query_topology(entity, component_index, prune);
+        self.record_component_query_topology(entity, component_index);
         match self.events.lifecycle.emit_added(
             &mut self.events.storage,
             &self.owner,
@@ -233,16 +232,15 @@ impl World {
         if self.lifecycle_events_suppressed {
             return Ok(());
         }
-        self.notify_component_removed(entity, component_index, true)
+        self.notify_component_removed(entity, component_index)
     }
 
     pub(super) fn notify_component_removed(
         &mut self,
         entity: crate::entity::EntityId,
         component_index: usize,
-        prune: bool,
     ) -> Result<(), WorldError> {
-        self.record_component_query_topology(entity, component_index, prune);
+        self.record_component_query_topology(entity, component_index);
         match self.events.lifecycle.emit_removed(
             &mut self.events.storage,
             &self.owner,

@@ -169,6 +169,12 @@ impl Settled {
         stores: StoreFilter::ANY,
     };
 
+    /// Decides every term for entities that no driver has vouched for. Worth building once per
+    /// list of entities.
+    pub(crate) fn unvouched(plan: &ResolvedPlan) -> Self {
+        Self::NOTHING.with_stores(plan)
+    }
+
     /// For ids that passed every structural term when they were collected.
     pub(crate) const TERMS: Self = Self {
         terms: true,
@@ -223,12 +229,16 @@ impl Settled {
     }
 }
 
+#[inline(always)]
 pub(crate) fn entity_matches_structural(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
+    settled: &Settled,
 ) -> bool {
-    world.is_alive(entity) && row_matches(world, entity, plan, Settled::NOTHING, None)
+    world.is_alive(entity)
+        && settled.stores.passes(world.allocator.stores(entity))
+        && (settled.terms || polled_row_matches(world, entity, plan, settled, None))
 }
 
 /// Tests unsettled structural terms and the optional change window for a known-live entity.
@@ -270,7 +280,7 @@ pub(crate) fn entity_matches(
     since: ChangeTick,
     captured_now: ChangeTick,
 ) -> bool {
-    entity_matches_structural(world, entity, plan)
+    entity_matches_structural(world, entity, plan, &Settled::NOTHING)
         && entity_matches_temporal(world, entity, plan, since, captured_now)
 }
 
@@ -331,8 +341,9 @@ pub(crate) fn validate_exact_availability(
         return Ok(());
     };
     if plan.exact_id_policy == Some(ExactIdPolicy::ErrorOnUnavailable) {
+        let settled = Settled::unvouched(plan);
         for &entity in ids.ordered().iter() {
-            if !entity_matches_structural(world, entity, plan) {
+            if !entity_matches_structural(world, entity, plan, &settled) {
                 return Err(QueryError::MissingExactId { entity });
             }
         }
@@ -399,7 +410,12 @@ mod tests {
             .spawn()
             .expect("reserve");
         let plan = sparse_plan(0);
-        assert!(!entity_matches_structural(&world, reserved, &plan));
+        assert!(!entity_matches_structural(
+            &world,
+            reserved,
+            &plan,
+            &Settled::NOTHING
+        ));
     }
 
     #[test]
@@ -413,7 +429,12 @@ mod tests {
         let stale = live.with_generation(live.generation().wrapping_add(1));
         let plan = sparse_plan(0);
         assert!(!world.is_alive(stale));
-        assert!(!entity_matches_structural(&world, stale, &plan));
+        assert!(!entity_matches_structural(
+            &world,
+            stale,
+            &plan,
+            &Settled::NOTHING
+        ));
     }
 
     #[test]
@@ -428,14 +449,24 @@ mod tests {
         let plan = sparse_plan(0);
 
         world.despawn(live).expect("despawn");
-        assert!(!entity_matches_structural(&world, live, &plan));
+        assert!(!entity_matches_structural(
+            &world,
+            live,
+            &plan,
+            &Settled::NOTHING
+        ));
 
         let reserved = world
             .commands()
             .expect("commands")
             .spawn()
             .expect("reserve");
-        assert!(!entity_matches_structural(&world, reserved, &plan));
+        assert!(!entity_matches_structural(
+            &world,
+            reserved,
+            &plan,
+            &Settled::NOTHING
+        ));
     }
 
     #[test]
@@ -556,16 +587,31 @@ mod tests {
         assert!(!row_matches(&world, entity, &plan, both, None));
 
         let plan = sparse_plan(marker);
-        assert!(entity_matches_structural(&world, entity, &plan));
+        assert!(entity_matches_structural(
+            &world,
+            entity,
+            &plan,
+            &Settled::NOTHING
+        ));
         let stale = entity.with_generation(entity.generation().wrapping_add(1));
-        assert!(!entity_matches_structural(&world, stale, &plan));
+        assert!(!entity_matches_structural(
+            &world,
+            stale,
+            &plan,
+            &Settled::NOTHING
+        ));
         let reserved = world
             .commands()
             .expect("commands")
             .spawn()
             .expect("reserve");
         assert_eq!(world.allocator.row_entity(entity.slot()), entity);
-        assert!(!entity_matches_structural(&world, reserved, &plan));
+        assert!(!entity_matches_structural(
+            &world,
+            reserved,
+            &plan,
+            &Settled::NOTHING
+        ));
     }
 
     #[test]
