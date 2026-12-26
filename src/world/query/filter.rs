@@ -394,6 +394,11 @@ pub(crate) fn validate_exact_availability(
     let TraversalSource::Exact { ids } = &plan.traversal else {
         return Ok(());
     };
+    // Liveness and membership only change together with the revision.
+    let revision = world.query_topology_revision();
+    if ids.accepted_at.get() == revision {
+        return Ok(());
+    }
     if plan.exact_id_policy == Some(ExactIdPolicy::ErrorOnUnavailable) {
         let mut settled = Settled::unvouched(plan);
         for &entity in ids.ordered().iter() {
@@ -405,6 +410,7 @@ pub(crate) fn validate_exact_availability(
     if let Some(entity) = ids.repeated_ids().find(|&entity| world.is_alive(entity)) {
         return Err(QueryError::DuplicateExactId { entity });
     }
+    ids.accepted_at.set(revision);
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 use moirai::component::ComponentOptions;
 use moirai::query::{ExactIdPolicy, QueryCursor, QueryError, QueryPolicy, QuerySpec, QueryWindow};
 use moirai::world::{DynamicBundle, World, WorldBuilder};
+use moirai::EntityId;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Position(i32);
@@ -481,6 +482,64 @@ fn query_respects_without_list() {
     assert!(
         matches!(query.iter(&mut world, QueryWindow::Since(since)), Err(QueryError::MissingExactId { entity }) if entity == b)
     );
+}
+
+#[test]
+fn strict_exact_ids_are_checked_again_after_each_kind_of_change() {
+    let mut builder = WorldBuilder::new();
+    let silent = |options: ComponentOptions| options.with_lifecycle_events(false);
+    builder
+        .register_component::<Position>(silent(ComponentOptions::sparse()))
+        .unwrap();
+    builder
+        .register_component::<TablePos>(silent(ComponentOptions::table()))
+        .unwrap();
+    builder
+        .register_component::<Player>(silent(ComponentOptions::tag()))
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let [a, b] = [1, 2].map(|i| world.spawn_bundle((Position(i), TablePos(i))).unwrap());
+    let spec = QuerySpec::new()
+        .with::<TablePos>()
+        .without_tag::<Player>()
+        .exact_ids(vec![b, a], ExactIdPolicy::ErrorOnUnavailable);
+    let mut query = world
+        .prepare_query1::<Position>(spec, QueryPolicy::Prepared)
+        .unwrap();
+    let mut expect = |world: &mut World, unavailable: Option<EntityId>| {
+        // Asking again must not change the answer.
+        for _ in 0..2 {
+            match query.iter(world, QueryWindow::All) {
+                Ok(read) => {
+                    assert_eq!(unavailable, None);
+                    assert!(read.map(|(id, _)| id).eq([b, a]));
+                }
+                Err(error) => {
+                    let entity = unavailable.expect("every id is available");
+                    assert_eq!(error, QueryError::MissingExactId { entity });
+                }
+            }
+        }
+    };
+
+    expect(&mut world, None);
+    world.remove::<TablePos>(a).unwrap();
+    expect(&mut world, Some(a));
+    world.insert(a, TablePos(3)).unwrap();
+    expect(&mut world, None);
+    world.commands().unwrap().insert(b, Player).unwrap();
+    expect(&mut world, None);
+    world.flush().unwrap();
+    expect(&mut world, Some(b));
+    world.commands().unwrap().remove::<Player>(b).unwrap();
+    world.flush().unwrap();
+    expect(&mut world, None);
+    world.remove::<Position>(b).unwrap();
+    expect(&mut world, Some(b));
+    world.insert(b, Position(4)).unwrap();
+    expect(&mut world, None);
+    world.despawn(a).unwrap();
+    expect(&mut world, Some(a));
 }
 
 #[test]
