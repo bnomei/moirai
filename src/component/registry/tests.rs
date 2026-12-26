@@ -15,25 +15,17 @@ struct DroppingTag(#[allow(dead_code)] String);
 
 #[test]
 fn sealed_directory_distinguishes_colliding_hits_and_misses() {
-    // With two typed entries the directory has four buckets. Any nine distinct
-    // ZST types supply three sharing a home bucket, on any toolchain.
-    use core::marker::PhantomData as Z;
-    let ids = [
-        TypeId::of::<Z<u8>>(),
-        TypeId::of::<Z<u16>>(),
-        TypeId::of::<Z<u32>>(),
-        TypeId::of::<Z<u64>>(),
-        TypeId::of::<Z<i8>>(),
-        TypeId::of::<Z<i16>>(),
-        TypeId::of::<Z<i32>>(),
-        TypeId::of::<Z<i64>>(),
-        TypeId::of::<Z<bool>>(),
-    ];
-    let group = (0..4)
+    // With two typed entries the directory has eight buckets. Any seventeen distinct
+    // types supply three sharing a home bucket, on any toolchain.
+    macro_rules! array_types {
+        ($($len:literal)*) => { [$(TypeId::of::<[(); $len]>()),*] };
+    }
+    let ids = array_types!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+    let group = (0..8)
         .map(|bucket| {
             ids.iter()
                 .copied()
-                .filter(|&id| type_bucket(id, 3) == bucket)
+                .filter(|&id| type_bucket(id, 7) == bucket)
                 .collect::<Vec<_>>()
         })
         .find(|group| group.len() >= 3)
@@ -56,7 +48,7 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
             .unwrap();
     }
     let mut registry = registry.seal();
-    assert_eq!(registry.directory.0.len(), 2);
+    assert_eq!(registry.directory.0.len(), 4);
     assert_eq!(registry.index_of_type(group[0]), Some(0));
     assert_eq!(registry.index_of_type(group[1]), None);
     registry
@@ -70,7 +62,7 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
         )
         .unwrap();
     let mut registry = registry.seal();
-    assert_eq!(registry.directory.0.len(), 4);
+    assert_eq!(registry.directory.0.len(), 8);
     assert_eq!(registry.index_of_type(group[0]), Some(0));
     assert_eq!(registry.index_of_type(group[1]), Some(7));
     assert_eq!(registry.index_of_type(group[2]), None);
@@ -83,6 +75,16 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
     assert_eq!(registry.index_of_type(group[2]), None);
     assert_eq!(marker.index(), 8);
     assert_eq!(registry.seal().id_of::<Marker>(&owner), Some(marker));
+}
+
+#[test]
+fn registries_too_large_for_the_directory_still_find_their_types() {
+    let wanted = TypeId::of::<Marker>();
+    for len in [usize::from(u16::MAX), usize::from(u16::MAX) + 1] {
+        let type_at = |index: usize| (index == len - 1).then_some(wanted);
+        let directory = TypeDirectory::new(len, &type_at);
+        assert_eq!(directory.search(wanted, len, type_at), Some(len - 1));
+    }
 }
 
 #[rstest]

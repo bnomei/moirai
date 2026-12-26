@@ -113,7 +113,7 @@ impl ComponentEntry {
     }
 }
 
-const EMPTY: u32 = u32::MAX;
+const EMPTY: u16 = u16::MAX;
 
 /// A type ID already is a hash, so its own bits choose the bucket.
 #[inline(always)]
@@ -142,19 +142,18 @@ impl Hasher for TypeIdBits {
 /// Maps component or resource types to their original registration slots.
 /// Untyped tags keep their slots but have no entry in the hash table.
 #[derive(Clone, Default)]
-pub(crate) struct TypeDirectory(Box<[u32]>);
+pub(crate) struct TypeDirectory(Box<[u16]>);
 
 impl TypeDirectory {
-    /// Builds the index at seal time. It stays empty if the registry has no typed entries or
-    /// the buckets cannot be allocated.
+    /// Builds the index at seal time. It stays empty if the registry has no typed entries or more
+    /// entries than a bucket can name, or if the buckets cannot be allocated.
     pub(crate) fn new(len: usize, type_at: &dyn Fn(usize) -> Option<TypeId>) -> Self {
-        if len > u32::MAX as usize {
+        if len > usize::from(u16::MAX) {
             return Self::default();
         }
         let typed = (0..len).filter_map(type_at).count();
-        // The entry allocation already holds many words per entry, so this
-        // count fits in usize. Leave at least one empty bucket to terminate misses.
-        let count = (typed + typed.div_ceil(2)).next_power_of_two();
+        // Colliding types cost a second search on every lookup, so most buckets stay empty.
+        let count = (4 * typed).next_power_of_two();
         let mut slots = Vec::new();
         if typed != 0 && slots.try_reserve_exact(count).is_ok() {
             slots.resize(count, EMPTY);
@@ -165,7 +164,7 @@ impl TypeDirectory {
                     while slots[bucket] != EMPTY {
                         bucket = (bucket + 1) & mask;
                     }
-                    slots[bucket] = ordinal as u32;
+                    slots[bucket] = ordinal as u16;
                 }
             }
         }
