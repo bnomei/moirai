@@ -304,17 +304,19 @@ impl EventChannel {
         }
     }
 
+    #[inline]
     fn enforce_retention(&mut self) {
-        match self.retention {
-            EventRetention::Bounded(capacity) => {
-                while self.active_len > capacity {
-                    self.entries.recycle_oldest();
-                    self.active_len -= 1;
-                }
-                self.refresh_oldest_retained();
-            }
-            EventRetention::Frame(_) | EventRetention::Manual => {}
+        if let EventRetention::Bounded(capacity) = self.retention {
+            self.enforce_capacity(capacity);
         }
+    }
+
+    fn enforce_capacity(&mut self, capacity: usize) {
+        while self.active_len > capacity {
+            self.entries.recycle_oldest();
+            self.active_len -= 1;
+        }
+        self.refresh_oldest_retained();
     }
 
     fn push_event<E: 'static>(&mut self, sequence: u64, event: E) {

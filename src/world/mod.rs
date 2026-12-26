@@ -205,9 +205,14 @@ impl World {
         component_index: usize,
     ) {
         self.bump_component_query_topology(component_index);
-        if self.query_delta_cursors.is_empty() {
-            return;
+        if !self.query_delta_cursors.is_empty() {
+            self.log_query_delta(entity, component_index);
         }
+    }
+
+    /// Kept out of the bookkeeping that every structural change does.
+    #[inline(never)]
+    fn log_query_delta(&mut self, entity: EntityId, component_index: usize) {
         if self.query_delta_changes.len() >= self.query_delta_prune_at {
             self.prune_query_delta_changes();
             if self.query_delta_cursors.is_empty() {
