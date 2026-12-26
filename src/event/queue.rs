@@ -139,17 +139,24 @@ impl EventStorage {
                 return Err(WorldError::EventChannelClosed);
             }
         };
-        if let EventRetention::Frame(operation) = channel.retention {
-            if !channel.queued_for_frame_clear {
-                // Replacing a recycled payload can panic in Drop. Cleanup must still
-                // advance the lag floor for this sequence, even if no entry was added.
-                self.dirty_frame_channels[operation as usize].push(index);
-                channel.queued_for_frame_clear = true;
+        let capacity = match channel.retention {
+            EventRetention::Bounded(capacity) => Some(capacity),
+            EventRetention::Manual => None,
+            EventRetention::Frame(operation) => {
+                if !channel.queued_for_frame_clear {
+                    // Replacing a recycled payload can panic in Drop. Cleanup must still
+                    // advance the lag floor for this sequence, even if no entry was added.
+                    self.dirty_frame_channels[operation as usize].push(index);
+                    channel.queued_for_frame_clear = true;
+                }
+                None
             }
-        }
+        };
         channel.next_sequence = sequence;
-        channel.push_event(sequence, event);
-        channel.enforce_retention();
+        match capacity {
+            Some(capacity) => channel.push_bounded(capacity, sequence, event),
+            None => channel.push_event(sequence, event),
+        }
         Ok(())
     }
 
@@ -316,13 +323,6 @@ impl EventChannel {
         }
     }
 
-    #[inline]
-    fn enforce_retention(&mut self) {
-        if let EventRetention::Bounded(capacity) = self.retention {
-            self.enforce_capacity(capacity);
-        }
-    }
-
     fn enforce_capacity(&mut self, capacity: usize) {
         while self.active_len > capacity {
             self.entries.recycle_oldest();
@@ -331,19 +331,19 @@ impl EventChannel {
         self.refresh_oldest_retained();
     }
 
-    fn push_event<E: 'static>(&mut self, sequence: u64, event: E) {
-        let overwrite_oldest = matches!(
-            self.retention,
-            EventRetention::Bounded(capacity)
-                if capacity != 0
-                    && capacity <= LINEAR_BOUNDED_CAPACITY_MAX
-                    && self.active_len == capacity
-        );
-        if overwrite_oldest {
+    #[inline(never)]
+    fn push_bounded<E: 'static>(&mut self, capacity: usize, sequence: u64, event: E) {
+        if capacity != 0 && capacity <= LINEAR_BOUNDED_CAPACITY_MAX && self.active_len == capacity {
             self.entries
                 .overwrite_oldest_linear(self.active_len, sequence, event);
-            return;
+        } else {
+            self.push_event(sequence, event);
         }
+        self.enforce_capacity(capacity);
+    }
+
+    #[inline(always)]
+    fn push_event<E: 'static>(&mut self, sequence: u64, event: E) {
         if let Some(entry) = self.entries.get_mut(self.active_len) {
             if let Some(slot) = entry.payload.downcast_mut::<E>() {
                 *slot = event;
@@ -351,13 +351,18 @@ impl EventChannel {
                 self.active_len += 1;
                 return;
             }
-            entry.payload = Box::new(event);
+        }
+        self.push_payload(sequence, Box::new(event));
+    }
+
+    /// Kept untyped and out of line. Channels reuse their payloads once they have grown.
+    #[inline(never)]
+    fn push_payload(&mut self, sequence: u64, payload: Box<dyn Any>) {
+        if let Some(entry) = self.entries.get_mut(self.active_len) {
+            entry.payload = payload;
             entry.sequence = sequence;
         } else {
-            self.entries.push(EventEntry {
-                sequence,
-                payload: Box::new(event),
-            });
+            self.entries.push(EventEntry { sequence, payload });
         }
         self.active_len += 1;
     }
