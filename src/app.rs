@@ -245,13 +245,17 @@ impl App {
                 break;
             };
             if compiled.fixed_stage == Some(index) {
-                self.run_fixed_stage(index, fixed_plan.as_ref())?;
+                if let Some((config, work)) = &fixed_plan {
+                    self.run_fixed_stage(index, config, work)?;
+                }
             } else if !compiled.is_finished_startup(index) {
                 self.run_stage(index, delta_seconds)?;
             }
         }
 
-        self.run_final_flush()?;
+        if self.observer.is_some() || self.world.has_pending_commands() {
+            self.run_final_flush()?;
+        }
         let observed = self.observe_with_cleanup(StageOperation::Update, observe);
         self.schedule
             .clear_frame_events(&mut self.world, StageOperation::Update);
@@ -262,11 +266,9 @@ impl App {
     fn run_fixed_stage(
         &mut self,
         stage_index: usize,
-        plan: Option<&(FixedConfig, FixedWork)>,
+        config: &FixedConfig,
+        work: &FixedWork,
     ) -> Result<(), AppError> {
-        let Some((config, work)) = plan else {
-            return Ok(());
-        };
         let (runs, coalesced) = match *work {
             FixedWork::Steps(runs) => (runs, None),
             FixedWork::Coalesced { steps, delta } => (1, Some((steps, delta))),
@@ -726,15 +728,10 @@ struct TerminalUnwindGuard<'a> {
     faulted: &'a mut bool,
     fault: &'a mut Option<AppFault>,
     operation: StageOperation,
-    armed: bool,
 }
 
 impl Drop for TerminalUnwindGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
         *self.faulted = true;
         if self.fault.is_none() {
             *self.fault = Some(AppFault {
@@ -759,16 +756,16 @@ fn with_terminal_unwind_cleanup<R>(
     operation: StageOperation,
     run: impl FnOnce(&mut World, &mut RunContext) -> R,
 ) -> R {
-    let mut guard = TerminalUnwindGuard {
+    let guard = TerminalUnwindGuard {
         world,
         run_context,
         faulted,
         fault,
         operation,
-        armed: true,
     };
     let result = run(&mut *guard.world, &mut *guard.run_context);
-    guard.armed = false;
+    // The guard only cleans up while unwinding.
+    core::mem::forget(guard);
     result
 }
 
