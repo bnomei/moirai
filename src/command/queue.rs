@@ -387,13 +387,28 @@ impl CommandOp {
         }
     }
 
+    /// The component that this command adds, if it adds one to `target`.
+    pub(crate) fn component_added_to(&self, target: EntityId) -> Option<u32> {
+        match *self {
+            Self::Insert {
+                entity,
+                component_index,
+            }
+            | Self::InsertTag {
+                entity,
+                component_index,
+            } if entity == target => Some(component_index),
+            _ => None,
+        }
+    }
+
     pub(crate) fn commit(
-        self,
+        &self,
         world: &mut World,
         tick: ChangeTick,
         payloads: &mut alloc::vec::Drain<'_, Payload>,
     ) -> Result<(), WorldError> {
-        match self {
+        match *self {
             Self::SpawnReserved { entity } => world.commit_reserved_spawn(entity, tick),
             Self::Despawn { entity } => world.commit_despawn(entity),
             Self::Insert {

@@ -230,6 +230,13 @@ impl StoreSet {
         self.0 |= 1 << index.min(Self::SHARED);
     }
 
+    /// Adds a store and returns whether it was absent for certain.
+    pub fn insert_absent(&mut self, index: usize) -> bool {
+        let before = self.0;
+        self.insert(index);
+        self.0 != before
+    }
+
     /// Records a removal. The shared bit stays, as other stores may rely on it.
     pub fn remove(&mut self, index: usize) {
         if index < Self::SHARED {

@@ -269,6 +269,81 @@ fn removal_survives_a_panicking_drop(mut world: World) {
 }
 
 #[test]
+fn a_replaced_value_that_panics_inside_a_deferred_spawn_leaves_the_table_consistent() {
+    for options in [ComponentOptions::table(), ComponentOptions::sparse()] {
+        let mut world = fragile_world(options);
+        let held = Rc::new(());
+        // From here on, the world knows every transition that these components can take.
+        let kept = world
+            .spawn_bundle((Position(1), Fragile(false), Rc::clone(&held)))
+            .unwrap();
+        let other = world.spawn_bundle((Position(0), Fragile(false))).unwrap();
+        world.remove::<Fragile>(other).unwrap();
+        world.insert(other, Rc::clone(&held)).unwrap();
+        world.despawn(other).unwrap();
+
+        let mut commands = world.commands().unwrap();
+        let broken = commands.spawn_bundle((Position(2), Fragile(true))).unwrap();
+        commands.insert(broken, Fragile(false)).unwrap();
+        commands.insert(broken, Rc::clone(&held)).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| world.flush())).is_err());
+        assert_eq!(world.get::<Position>(broken).unwrap(), Some(&Position(2)));
+        assert_eq!(world.get::<Rc<()>>(broken).unwrap(), None);
+
+        let later = world
+            .spawn_bundle((Position(3), Fragile(false), Rc::clone(&held)))
+            .unwrap();
+        world.insert(broken, Rc::clone(&held)).unwrap();
+        let expected = [(kept, 1), (broken, 2), (later, 3)];
+        assert_eq!(positions_joined_with::<Rc<()>>(&mut world), expected);
+        assert_eq!(positions_joined_with::<Fragile>(&mut world), expected);
+    }
+}
+
+#[test]
+fn deferred_spawns_fill_their_table_rows_in_any_order_of_components() {
+    let mut builder = WorldBuilder::new();
+    let table = ComponentOptions::table;
+    builder.register_component::<Position>(table()).unwrap();
+    builder.register_component::<Velocity>(table()).unwrap();
+    builder.register_component::<Mass>(table()).unwrap();
+    builder
+        .register_component::<Fragile>(ComponentOptions::sparse())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+    let mut spawned = Vec::new();
+    // Later rounds know more and more of the transitions that these orders need.
+    for round in 0..3 {
+        let mut commands = world.commands().unwrap();
+        let (a, b, c) = (Position(round), Velocity(10 + round), Mass(20 + round));
+        let ids = [
+            commands.spawn_bundle((a, b)).unwrap(),
+            commands
+                .spawn_bundle((a, Fragile(false), c, b, Position(100 + round)))
+                .unwrap(),
+            commands.spawn_bundle((c, b, a)).unwrap(),
+            commands.spawn_bundle((b, a, c)).unwrap(),
+        ];
+        // The batch goes on with a spawned entity after other commands.
+        commands.insert(ids[0], c).unwrap();
+        world.flush().unwrap();
+        for (at, id) in ids.into_iter().enumerate() {
+            let position = Position(if at == 1 { 100 + round } else { round });
+            assert_eq!(world.get::<Position>(id).unwrap(), Some(&position));
+            assert_eq!(world.get::<Velocity>(id).unwrap(), Some(&b));
+            assert_eq!(world.get::<Mass>(id).unwrap(), Some(&c));
+        }
+        // The first entity gets its last component at the end of the batch.
+        spawned.extend([ids[1], ids[2], ids[3], ids[0]]);
+    }
+    let mut query = world
+        .prepare_query2::<Mass, Position>(QuerySpec::new(), QueryPolicy::Prepared)
+        .unwrap();
+    let rows = query.iter(&mut world, QueryWindow::All).unwrap();
+    assert!(rows.map(|(entity, ..)| entity).eq(spawned));
+}
+
+#[test]
 fn table_query2_mutates_both_components() {
     let mut builder = WorldBuilder::new();
     builder

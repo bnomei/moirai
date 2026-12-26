@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use core::any::{type_name, TypeId};
 use core::cell::{Cell, RefCell};
 
-use crate::command::{CommandQueue, ErasedComponentValue};
+use crate::command::{CommandOp, CommandQueue, ErasedComponentValue};
 use crate::component::{ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
@@ -765,20 +765,33 @@ impl World {
     pub(crate) fn commit_command_ops(&mut self, tick: ChangeTick) -> Result<usize, WorldError> {
         let (mut ops, mut payloads) = self.command_queue.take_ops();
         let count = ops.len();
-        let result = {
-            let mut drained = ops.drain(..);
-            let mut values = payloads.drain(..);
-            let mut result = Ok(count);
-            for op in drained.by_ref() {
-                if let Err(error) = op.commit(self, tick, &mut values) {
-                    result = Err(error);
-                    break;
-                }
+        let mut values = payloads.drain(..);
+        let result = (0..count).try_for_each(|at| {
+            ops[at].commit(self, tick, &mut values)?;
+            if let CommandOp::SpawnReserved { entity } = ops[at] {
+                self.place_spawned(entity, &ops[at + 1..]);
             }
-            result
-        };
+            Ok(())
+        });
+        drop(values);
+        ops.clear();
         self.command_queue.restore_ops((ops, payloads));
-        result
+        result.map(|()| count)
+    }
+
+    /// Appends the row of a new entity to the table that its next commands lead to, so that it
+    /// does not move once per component. Those commands then fill the columns.
+    ///
+    /// Stops before a repeated component. Replacing its value can run a destructor, which must
+    /// find every row complete.
+    fn place_spawned(&mut self, entity: EntityId, next: &[CommandOp]) {
+        let (registry, mut added) = (&self.registry, StoreSet::EMPTY);
+        let path = next
+            .iter()
+            .map_while(|op| op.component_added_to(entity))
+            .take_while(|&index| added.insert_absent(index as usize))
+            .filter(|&index| registry.entry_is_table(index as usize));
+        self.archetypes.place(entity, path);
     }
 
     pub(crate) fn allocator_mut(&mut self) -> &mut EntityAllocator {

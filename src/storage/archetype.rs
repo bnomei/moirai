@@ -660,6 +660,26 @@ impl ArchetypeStorage {
         edge
     }
 
+    /// Appends a row for an entity without table components to the table that adding `path` in
+    /// order leads to, as far as the transitions are known. The caller adds those components next,
+    /// which fills the columns.
+    pub(crate) fn place(&mut self, entity: EntityId, path: impl Iterator<Item = u32>) {
+        if self.root_edges.is_empty() {
+            return;
+        }
+        let mut destination: Option<u32> = None;
+        for component in path {
+            let known = destination.map_or(&self.root_edges, |at| &self.edges[at as usize]);
+            let Some(edge) = known.iter().find(|edge| edge.component == component) else {
+                break;
+            };
+            destination = edge.destination;
+        }
+        if let Some(archetype) = destination {
+            self.append_entity_slot(entity, archetype);
+        }
+    }
+
     fn append_entity_slot(&mut self, entity: EntityId, archetype: u32) -> u32 {
         let index = archetype as usize;
         let slots = &mut self.entity_slots[index];
