@@ -52,7 +52,7 @@ fn sparse_world_vertical_slice() {
 }
 
 #[test]
-fn mutation_on_stale_insert_does_not_change_storage() {
+fn stale_and_unregistered_targets_do_not_change_storage() {
     let mut builder = WorldBuilder::new();
     builder
         .register_component::<Health>(ComponentOptions::sparse())
@@ -66,5 +66,18 @@ fn mutation_on_stale_insert_does_not_change_storage() {
         world.insert(entity, Health(2)),
         Err(WorldError::StaleEntity { entity })
     );
+    assert_eq!(
+        world.remove::<Health>(entity),
+        Err(WorldError::StaleEntity { entity })
+    );
+    // A dead entity is reported before an unknown type.
+    assert_eq!(
+        world.insert(entity, 0_u8),
+        Err(WorldError::StaleEntity { entity })
+    );
+    let live = world.spawn().expect("spawn");
+    let unregistered = WorldError::UnregisteredComponent { name: "u8".into() };
+    assert_eq!(world.insert(live, 0_u8), Err(unregistered.clone()));
+    assert_eq!(world.remove::<u8>(live), Err(unregistered));
     assert_eq!(world.len_sparse::<Health>().expect("len after"), before);
 }

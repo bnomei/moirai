@@ -703,7 +703,7 @@ impl ArchetypeStorage {
     /// Drops the values of a detached row, or hands the only one to `output`. The slot is settled
     /// before a component destructor can unwind.
     fn drop_row(&mut self, entity: EntityId, source: Location, output: Option<&mut dyn Any>) {
-        self.clear_location(entity);
+        self.locations[entity.slot() as usize] = None;
         RowRemoval {
             columns: self.columns[source.archetype as usize].iter_mut(),
             row: source.row() as usize,
@@ -791,12 +791,6 @@ impl ArchetypeStorage {
             self.locations.push(None);
         }
         &mut self.locations[slot]
-    }
-
-    fn clear_location(&mut self, entity: EntityId) {
-        if let Some(slot) = self.locations.get_mut(entity.slot() as usize) {
-            *slot = None;
-        }
     }
 }
 

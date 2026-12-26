@@ -1885,6 +1885,18 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
         };
         let changed = || QuerySpec::new().without::<Slowed>().changed::<TablePos>();
         let added = || QuerySpec::new().added::<Slowed>();
+        let either = || QuerySpec::new().changed::<Slowed>().changed::<TablePos>();
+        let mut listed = Vec::new();
+        for policy in [
+            ExactIdPolicy::SkipUnavailable,
+            ExactIdPolicy::ErrorOnUnavailable,
+        ] {
+            let spec = QuerySpec::new()
+                .changed::<TablePos>()
+                .exact_ids(ids.iter().rev().copied().collect(), policy);
+            let query = world.prepare_query1::<Position>(spec, QueryPolicy::Prepared);
+            listed.push(query.unwrap());
+        }
         let mut filters = Vec::new();
         let mut unslowed = Vec::new();
         let mut windows = Vec::new();
@@ -1907,7 +1919,8 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
                     .unwrap();
                 let driver = world.prepare_query1::<TablePos>(changed(), policy).unwrap();
                 let additions = world.prepare_query1::<Position>(added(), policy).unwrap();
-                windows.push((changes, driver, additions));
+                let eithers = world.prepare_query1::<Position>(either(), policy).unwrap();
+                windows.push((changes, driver, additions, eithers));
             }
         }
 
@@ -1970,9 +1983,24 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
                 assert_eq!(sorted(read.map(|(id, _)| id).collect()), expected);
             }
 
-            touched.retain(|&id| free(&world, id));
             let window = || QueryWindow::Since(since);
-            for (changes, driver, additions) in &mut windows {
+            let expected: Vec<_> = touched.iter().rev().copied().collect();
+            for query in &mut listed {
+                let read = query.iter(&mut world, window()).unwrap();
+                assert_eq!(read.map(|(id, _)| id).collect::<Vec<_>>(), expected);
+                let mut written = Vec::new();
+                query
+                    .for_each_mut(&mut world, window(), |id, _| {
+                        written.push(id);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(written, expected);
+            }
+
+            let moved = sorted(slowed.iter().chain(&touched).copied().collect());
+            touched.retain(|&id| free(&world, id));
+            for (changes, driver, additions, eithers) in &mut windows {
                 let read = changes.iter(&mut world, window()).unwrap();
                 assert_eq!(sorted(read.map(|(id, ..)| id).collect()), touched);
                 let mut polled = Vec::new();
@@ -1980,6 +2008,24 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
                     polled.push(id);
                 }
                 assert_eq!(sorted(polled), touched);
+                let mut written = Vec::new();
+                driver
+                    .for_each_mut(&mut world, window(), |id, _| {
+                        written.push(id);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(sorted(written), touched);
+                let read = eithers.iter(&mut world, window()).unwrap();
+                assert_eq!(sorted(read.map(|(id, _)| id).collect()), moved);
+                let mut written = Vec::new();
+                eithers
+                    .for_each_mut(&mut world, window(), |id, _| {
+                        written.push(id);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(sorted(written), moved);
                 let read = additions.iter(&mut world, window()).unwrap();
                 assert_eq!(sorted(read.map(|(id, _)| id).collect()), slowed);
                 let mut written = Vec::new();

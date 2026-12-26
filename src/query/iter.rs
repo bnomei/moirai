@@ -328,14 +328,11 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     /// stretch of rows at once.
     #[inline(always)]
     fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let Some(Open {
+        let Open {
             settled,
             only_window,
             ticks,
-        }) = &mut self.open
-        else {
-            return self.step();
-        };
+        } = self.open.as_mut()?;
         let mut window = Some(&self.window);
         if !matches!(ticks, WindowTicks::Unknown) {
             self.row = self

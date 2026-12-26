@@ -2201,5 +2201,9 @@ mod tests {
             before + 1
         );
         world.bump_component_query_topology(usize::MAX);
+        let entity = world.spawn().expect("spawn");
+        world
+            .emit_component_added(entity, usize::MAX, true)
+            .expect("nobody listens to an unknown component");
     }
 }
