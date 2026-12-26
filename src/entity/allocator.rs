@@ -205,7 +205,12 @@ impl EntityAllocator {
     /// Sparse stores of a validated entity. Table membership is tracked by archetype location.
     #[inline]
     pub(crate) fn stores(&self, id: EntityId) -> StoreSet {
-        self.stores[id.slot() as usize]
+        self.slot_stores(id.slot())
+    }
+
+    #[inline]
+    pub(crate) fn slot_stores(&self, slot: u32) -> StoreSet {
+        self.stores[slot as usize]
     }
 
     fn recycle_slot(&mut self, slot: usize) -> Result<(), AllocatorError> {

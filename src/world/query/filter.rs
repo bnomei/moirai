@@ -244,14 +244,14 @@ impl Settled {
         self.tables && term.table || covers(self.covered, term)
     }
 
-    /// Whether a live entity passes every structural term.
+    /// Whether the live entity in `slot` passes every structural term.
     #[inline(always)]
-    fn passes(&mut self, world: &World, entity: EntityId, plan: &ResolvedPlan) -> bool {
-        if !self.stores.passes(world.allocator.stores(entity)) {
+    pub(crate) fn passes(&mut self, world: &World, slot: u32, plan: &ResolvedPlan) -> bool {
+        if !self.stores.passes(world.allocator.slot_stores(slot)) {
             return false;
         }
         if !self.tables {
-            let location = world.table_location(entity.slot());
+            let location = world.table_location(slot);
             let archetype = location.map_or(NO_TABLE, |(archetype, _)| archetype);
             if self.last != archetype {
                 self.last = archetype;
@@ -261,7 +261,7 @@ impl Settled {
                 return false;
             }
         }
-        self.masked || stores_pass(world, entity, plan, self.covered)
+        self.masked || stores_pass(world, slot, plan, self.covered)
     }
 }
 
@@ -280,7 +280,8 @@ fn archetype_passes(world: &World, archetype: u32, plan: &ResolvedPlan, covered:
 /// Looks up sparse terms one by one, for stores that the mask has no bit for.
 #[cold]
 #[inline(never)]
-fn stores_pass(world: &World, entity: EntityId, plan: &ResolvedPlan, covered: [u32; 2]) -> bool {
+fn stores_pass(world: &World, slot: u32, plan: &ResolvedPlan, covered: [u32; 2]) -> bool {
+    let entity = world.allocator.row_entity(slot);
     let has = |index| world.sparse_stores[index as usize].contains_entity(entity);
     let mut terms = plan.terms.iter();
     terms.all(|term| term.table || covers(covered, term) || has(term.index) == term.wanted)
@@ -293,7 +294,7 @@ pub(crate) fn entity_matches_structural(
     plan: &ResolvedPlan,
     settled: &mut Settled,
 ) -> bool {
-    world.is_alive(entity) && settled.passes(world, entity, plan)
+    world.is_alive(entity) && settled.passes(world, entity.slot(), plan)
 }
 
 /// Tests unsettled structural terms and the optional change window for a known-live entity.
@@ -306,7 +307,7 @@ pub(crate) fn row_matches(
     settled: &mut Settled,
     window: Option<Window>,
 ) -> bool {
-    settled.passes(world, entity, plan)
+    settled.passes(world, entity.slot(), plan)
         && window.map_or(true, |(since, captured_now)| {
             entity_matches_temporal(world, entity, plan, since, captured_now)
         })

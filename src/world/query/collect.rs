@@ -96,7 +96,7 @@ fn collect_rows(
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn collect_run(
     world: &World,
     plan: &ResolvedPlan,
@@ -112,22 +112,29 @@ fn collect_run(
         if !matches!(ticks, WindowTicks::Unknown) {
             let mut row = world.next_in_window(ticks, rows, 0, window);
             while let Some(&slot) = slots.get(row) {
-                let entity = world.allocator.row_entity(slot);
-                if open.as_mut().map_or(true, |settled| {
-                    row_matches(world, entity, plan, settled, None)
-                }) {
-                    out.push(entity);
+                if open
+                    .as_mut()
+                    .map_or(true, |settled| settled.passes(world, slot, plan))
+                {
+                    out.push(world.allocator.row_entity(slot));
                 }
                 row = world.next_in_window(ticks, rows, row + 1, window);
             }
             return;
         }
     }
-    for entity in slots.iter().map(|&slot| world.allocator.row_entity(slot)) {
-        if open.as_mut().map_or(true, |settled| {
-            row_matches(world, entity, plan, settled, window)
-        }) {
-            out.push(entity);
+    let Some(mut settled) = open else {
+        return out.extend(slots.iter().map(|&slot| world.allocator.row_entity(slot)));
+    };
+    for &slot in slots {
+        // Rows without a match never have their entity put together.
+        if settled.passes(world, slot, plan) {
+            let entity = world.allocator.row_entity(slot);
+            if window.map_or(true, |(since, captured_now)| {
+                entity_matches_temporal(world, entity, plan, since, captured_now)
+            }) {
+                out.push(entity);
+            }
         }
     }
 }
