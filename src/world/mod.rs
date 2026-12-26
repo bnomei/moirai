@@ -106,11 +106,9 @@ pub struct World {
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
 }
 
-/// Storage classification shared by immutable and mutable component lookups.
+/// The storage kind and registry index of a component.
 enum ComponentPlace {
-    /// The entity is not accessible or the type is not registered.
-    Unknown,
-    Tag,
+    Tag(usize),
     Table(usize),
     Sparse(usize),
 }
@@ -467,40 +465,43 @@ impl World {
     ) -> Result<Option<T>, WorldError> {
         self.ensure_idle_structural()?;
         self.ensure_mutable()?;
-        self.ensure_live_access(entity)?;
-        let component_id = self.component_id::<T>()?;
-        component_id.validate_owner(&self.owner)?;
-        if self.is_tag_component(&component_id) {
-            let index = component_id.index();
-            let tick = self.issue_change_tick()?;
-            let added = self.insert_tag_typed(entity, component_id, tick);
-            self.emit_component_added(entity, index, added)?;
-            return Ok(None);
-        }
-        if self.registry.is_table_component(&component_id) {
-            let tick = self.issue_change_tick()?;
-            let replaced =
-                self.archetypes
-                    .insert_table(entity, component_id.index() as u32, value, tick);
-            self.emit_component_added(entity, component_id.index(), replaced.is_none())?;
-            return Ok(replaced);
-        }
-        self.ensure_sparse_kind(&component_id)?;
-        let index = component_id.index();
+        let Some(place) = self.place_of(entity, TypeId::of::<T>()) else {
+            return Err(self.no_place(entity, type_name::<T>()));
+        };
         let tick = self.issue_change_tick()?;
-        let store = self
-            .sparse_stores
-            .get_mut(index)
-            .and_then(|store| store.typed_mut::<T>())
-            .ok_or_else(|| WorldError::WrongStorageKind {
-                name: String::from(type_name::<T>()),
-            })?;
-        let replaced = store.insert_with_tick(entity, value, tick);
-        if replaced.is_none() {
-            self.allocator.note_store(entity, index);
+        self.insert_at(entity, place, value, tick)
+    }
+
+    /// Writes a value or tag once the caller has checked its target and type.
+    fn insert_at<T: 'static>(
+        &mut self,
+        entity: EntityId,
+        place: ComponentPlace,
+        value: T,
+        tick: ChangeTick,
+    ) -> Result<Option<T>, WorldError> {
+        match place {
+            ComponentPlace::Tag(index) => {
+                let added = self.insert_tag_index(entity, index, tick);
+                self.emit_component_added(entity, index, added)?;
+                Ok(None)
+            }
+            ComponentPlace::Table(index) => {
+                let archetypes = &mut self.archetypes;
+                let replaced = archetypes.insert_table(entity, index as u32, value, tick);
+                self.emit_component_added(entity, index, replaced.is_none())?;
+                Ok(replaced)
+            }
+            ComponentPlace::Sparse(index) => {
+                let store = self.typed_sparse_store_mut::<T>(index)?;
+                let replaced = store.insert_with_tick(entity, value, tick);
+                if replaced.is_none() {
+                    self.allocator.note_store(entity, index);
+                    self.emit_component_added(entity, index, true)?;
+                }
+                Ok(replaced)
+            }
         }
-        self.emit_component_added(entity, index, replaced.is_none())?;
-        Ok(replaced)
     }
 
     /// Add tag `tag` to `entity`.
@@ -559,27 +560,36 @@ impl World {
     /// lookups of the same type.
     pub fn get<T: 'static>(&self, entity: EntityId) -> Result<Option<&T>, WorldError> {
         match self.place_of(entity, TypeId::of::<T>()) {
-            ComponentPlace::Tag => Ok(None),
-            ComponentPlace::Table(index) => Ok(self.archetypes.get_table(entity, index as u32)),
-            ComponentPlace::Sparse(index) => self
+            Some(ComponentPlace::Tag(_)) => Ok(None),
+            Some(ComponentPlace::Table(index)) => {
+                Ok(self.archetypes.get_table(entity, index as u32))
+            }
+            Some(ComponentPlace::Sparse(index)) => self
                 .typed_sparse_store::<T>(index)
                 .map(|store| store.get(entity))
                 .ok_or_else(|| wrong_storage(type_name::<T>())),
-            ComponentPlace::Unknown => Err(self.no_place(entity, type_name::<T>())),
+            None => Err(self.no_place(entity, type_name::<T>())),
         }
     }
 
+    /// Where `type_id` lives, or nothing if the entity is not live or the type not registered.
+    ///
     /// Keep the lookup out of each typed accessor to limit code size on small targets.
     #[inline(never)]
-    fn place_of(&self, entity: EntityId, type_id: TypeId) -> ComponentPlace {
+    fn place_of(&self, entity: EntityId, type_id: TypeId) -> Option<ComponentPlace> {
         if !self.allocator.is_alive(entity) {
-            return ComponentPlace::Unknown;
+            return None;
         }
-        match self.registry.find_type(type_id) {
-            None => ComponentPlace::Unknown,
-            Some(index) if self.registry.entry_is_table(index) => ComponentPlace::Table(index),
-            Some(index) if self.registry.entry_is_tag(index) => ComponentPlace::Tag,
-            Some(index) => ComponentPlace::Sparse(index),
+        Some(self.place_at(self.registry.find_type(type_id)?))
+    }
+
+    fn place_at(&self, index: usize) -> ComponentPlace {
+        if self.registry.entry_is_table(index) {
+            ComponentPlace::Table(index)
+        } else if self.registry.entry_is_tag(index) {
+            ComponentPlace::Tag(index)
+        } else {
+            ComponentPlace::Sparse(index)
         }
     }
 
@@ -600,12 +610,12 @@ impl World {
     pub fn get_mut<T: 'static>(&mut self, entity: EntityId) -> Result<Option<&mut T>, WorldError> {
         self.ensure_mutable()?;
         let entry = match self.place_of(entity, TypeId::of::<T>()) {
-            ComponentPlace::Unknown => return Err(self.no_place(entity, type_name::<T>())),
-            ComponentPlace::Tag => return Err(wrong_storage(type_name::<T>())),
-            ComponentPlace::Table(index) => self
+            None => return Err(self.no_place(entity, type_name::<T>())),
+            Some(ComponentPlace::Tag(_)) => return Err(wrong_storage(type_name::<T>())),
+            Some(ComponentPlace::Table(index)) => self
                 .archetypes
                 .table_value_and_changed_mut(entity, index as u32),
-            ComponentPlace::Sparse(index) => self
+            Some(ComponentPlace::Sparse(index)) => self
                 .sparse_stores
                 .get_mut(index)
                 .and_then(|store| store.typed_mut::<T>())
@@ -625,26 +635,27 @@ impl World {
     pub fn remove<T: 'static>(&mut self, entity: EntityId) -> Result<Option<T>, WorldError> {
         self.ensure_idle_structural()?;
         self.ensure_mutable()?;
-        self.ensure_live_access(entity)?;
-        let component_id = self.component_id::<T>()?;
-        component_id.validate_owner(&self.owner)?;
-        let index = component_id.index();
-        if self.is_tag_component(&component_id) {
-            let removed = self.remove_tag_index(entity, index);
-            self.emit_component_removed_if(removed, entity, index)?;
-            return Ok(None);
+        let Some(place) = self.place_of(entity, TypeId::of::<T>()) else {
+            return Err(self.no_place(entity, type_name::<T>()));
+        };
+        match place {
+            ComponentPlace::Tag(index) => {
+                let removed = self.remove_tag_index(entity, index);
+                self.emit_component_removed_if(removed, entity, index)?;
+                Ok(None)
+            }
+            ComponentPlace::Table(index) => {
+                let removed = self.archetypes.remove_table(entity, index as u32);
+                self.emit_component_removed_if(removed.is_some(), entity, index)?;
+                Ok(removed)
+            }
+            ComponentPlace::Sparse(index) => {
+                let removed = self.typed_sparse_store_mut::<T>(index)?.remove(entity);
+                self.allocator.forget_store(entity, index);
+                self.emit_component_removed_if(removed.is_some(), entity, index)?;
+                Ok(removed)
+            }
         }
-        if self.registry.is_table_component(&component_id) {
-            let removed = self
-                .archetypes
-                .remove_table(entity, component_id.index() as u32);
-            self.emit_component_removed_if(removed.is_some(), entity, index)?;
-            return Ok(removed);
-        }
-        let removed = self.sparse_store_mut::<T>(component_id)?.remove(entity);
-        self.allocator.forget_store(entity, index);
-        self.emit_component_removed_if(removed.is_some(), entity, index)?;
-        Ok(removed)
     }
 
     /// Number of entities storing sparse component `T`.
@@ -794,7 +805,9 @@ impl World {
     }
 
     pub(crate) fn component_index<T: 'static>(&self) -> Result<usize, WorldError> {
-        Ok(self.component_id::<T>()?.index())
+        self.registry
+            .index_of_type(TypeId::of::<T>())
+            .ok_or_else(|| unregistered(type_name::<T>()))
     }
 
     pub(crate) fn is_tag_component(&self, component_id: &ComponentId) -> bool {
@@ -858,30 +871,8 @@ impl World {
         value: T,
         tick: ChangeTick,
     ) -> Result<(), WorldError> {
-        let component_id = ComponentId::new(self.owner.clone(), component_index);
-        let index = component_index as usize;
-        let is_new = if self.is_tag_component(&component_id) {
-            self.insert_tag_index(entity, index, tick)
-        } else if self.registry.is_table_component(&component_id) {
-            self.archetypes
-                .insert_table(entity, component_index, value, tick)
-                .is_none()
-        } else {
-            let store = self
-                .sparse_stores
-                .get_mut(index)
-                .and_then(|store| store.typed_mut::<T>())
-                .ok_or_else(|| WorldError::WrongStorageKind {
-                    name: format!("component {component_index}"),
-                })?;
-            let is_new = store.insert_with_tick(entity, value, tick).is_none();
-            if is_new {
-                self.allocator.note_store(entity, index);
-            }
-            is_new
-        };
-        self.emit_component_added(entity, index, is_new)?;
-        Ok(())
+        let place = self.place_at(component_index as usize);
+        self.insert_at(entity, place, value, tick).map(drop)
     }
 
     pub(crate) fn commit_insert_tag_index(
@@ -965,17 +956,14 @@ impl World {
             })
     }
 
-    fn sparse_store_mut<T: 'static>(
+    fn typed_sparse_store_mut<T: 'static>(
         &mut self,
-        component_id: ComponentId,
+        index: usize,
     ) -> Result<&mut TypedSparseStorage<T>, WorldError> {
-        self.ensure_sparse_kind(&component_id)?;
         self.sparse_stores
-            .get_mut(component_id.index())
+            .get_mut(index)
             .and_then(|store| store.typed_mut::<T>())
-            .ok_or_else(|| WorldError::WrongStorageKind {
-                name: String::from(type_name::<T>()),
-            })
+            .ok_or_else(|| wrong_storage(type_name::<T>()))
     }
 
     fn tag_store(&self, index: usize) -> &crate::storage::TagSparseStorage {
@@ -990,15 +978,6 @@ impl World {
             .get_mut(index)
             .and_then(|store| store.tag_mut())
             .expect("tag store exists for tag component")
-    }
-
-    fn insert_tag_typed(
-        &mut self,
-        entity: EntityId,
-        component_id: ComponentId,
-        tick: ChangeTick,
-    ) -> bool {
-        self.insert_tag_index(entity, component_id.index(), tick)
     }
 
     fn insert_tag_index(&mut self, entity: EntityId, index: usize, tick: ChangeTick) -> bool {
@@ -1925,7 +1904,7 @@ mod tests {
             Err(WorldError::WrongStorageKind { .. })
         ));
         assert!(matches!(
-            world.sparse_store_mut::<TableComp>(marker_id),
+            world.typed_sparse_store_mut::<TableComp>(marker_id.index()),
             Err(WorldError::WrongStorageKind { .. })
         ));
     }

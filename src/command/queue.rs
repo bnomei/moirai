@@ -131,21 +131,15 @@ impl CommandQueue {
             .unwrap_or(false)
     }
 
-    /// Probe the first few registrations directly before paying for a hash lookup.
-    /// Without a directory the scan must cover the entire schema.
     fn component_index(&self, wanted: TypeId) -> Option<usize> {
-        let compared = if self.directory.is_empty() {
-            self.components.len()
-        } else {
-            4
-        };
-        self.components[..compared]
-            .iter()
-            .position(|(type_id, _)| *type_id == Some(wanted))
-            .or_else(|| {
-                self.directory
-                    .find(wanted, |index| self.components[index].0)
-            })
+        if self.directory.is_empty() {
+            return self
+                .components
+                .iter()
+                .position(|(type_id, _)| *type_id == Some(wanted));
+        }
+        self.directory
+            .find(wanted, |index| self.components[index].0)
     }
 
     pub(crate) fn enqueue_insert<T: 'static>(
