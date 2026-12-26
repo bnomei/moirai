@@ -124,9 +124,9 @@ impl<T> SparseSet<T> {
     }
 
     pub fn get_mut_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> Option<&mut T> {
-        let dense_idx = self.dense_index(entity)?;
-        self.changed[dense_idx] = tick.raw();
-        self.data.get_mut(dense_idx)
+        let (value, changed) = self.slot_mut(entity.slot())?;
+        *changed = tick.raw();
+        Some(value)
     }
 
     pub fn contains_slot(&self, entity: EntityId) -> bool {

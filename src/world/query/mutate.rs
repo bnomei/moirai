@@ -581,11 +581,8 @@ impl World {
             owner,
         );
         let mut rows = core::iter::once((first, first_tick)).chain(rest.iter().map(|&entity| {
-            let tick = self
-                .change_tick
-                .issue()
-                .expect("preflight covered every row");
-            (entity, tick)
+            // Preflight covered every row.
+            (entity, self.change_tick.issue_preflighted())
         }));
         if is_table {
             return self.archetypes.visit_cells::<true, _, _>(
@@ -634,11 +631,8 @@ impl World {
             owner,
         );
         let mut rows = core::iter::once((first, first_tick)).chain(rest.iter().map(|&entity| {
-            let tick = self
-                .change_tick
-                .issue()
-                .expect("preflight covered every row");
-            (entity, tick)
+            // Preflight covered every row.
+            (entity, self.change_tick.issue_preflighted())
         }));
 
         match (primary_is_table, second_is_table) {
@@ -751,11 +745,9 @@ impl World {
         let mut visit = |entity, a: &mut A, b: &B| f(entity, a, b, &mut effects);
         let mut first_tick = Some(first_tick);
         let mut rows = entities.iter().map(|&entity| {
-            let tick = first_tick.take().unwrap_or_else(|| {
-                self.change_tick
-                    .issue()
-                    .expect("preflight covered every row")
-            });
+            // Preflight covered every row.
+            let tick = first_tick.take();
+            let tick = tick.unwrap_or_else(|| self.change_tick.issue_preflighted());
             (entity, tick)
         });
 
