@@ -44,6 +44,8 @@ pub(crate) struct CompiledSchedule {
     pub systems: Vec<CompiledSystem>,
     pub update_stage_order: Vec<usize>,
     pub render_stage_order: Vec<usize>,
+    pub startup_stage: Option<usize>,
+    pub fixed_stage: Option<usize>,
     pub fixed_config: Option<FixedConfig>,
     pub fixed_accumulator: FixedAccumulator,
     pub startup_complete: bool,
@@ -61,8 +63,9 @@ impl CompiledSchedule {
         }
     }
 
-    pub fn stage_label(&self, stage_index: usize) -> &str {
-        &self.stages[stage_index].descriptor.label
+    /// Whether this is the Startup stage after its one successful run.
+    pub fn is_finished_startup(&self, stage_index: usize) -> bool {
+        self.startup_complete && self.startup_stage == Some(stage_index)
     }
 
     pub fn stage_operation(&self, stage_index: usize) -> StageOperation {
@@ -118,6 +121,8 @@ mod tests {
             systems: Vec::new(),
             update_stage_order: vec![0],
             render_stage_order: Vec::new(),
+            startup_stage: None,
+            fixed_stage: None,
             fixed_config: None,
             fixed_accumulator: FixedAccumulator::new(),
             startup_complete: false,

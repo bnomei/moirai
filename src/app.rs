@@ -13,7 +13,6 @@ use core::time::Duration;
 
 use crate::diagnostics::{DiagnosticEvent, Observer};
 use crate::operation::StageOperation;
-use crate::schedule::stage;
 pub use crate::schedule::BuildError;
 use crate::schedule::RunOutcome;
 use crate::schedule::{
@@ -237,22 +236,18 @@ impl App {
         self.world.commit_world_tick(next_tick);
 
         self.run_context.fixed_step = None;
-        if let Some(plan) = plan {
-            for &index in plan.execution_order.iter() {
-                if plan.fixed_stage == Some(index) {
-                    self.run_fixed_stage(index, fixed_plan.as_ref())?;
-                } else {
-                    self.run_stage(index, delta_seconds)?;
-                }
-            }
-        } else {
-            for position in 0..self.schedule.update_stage_indices().len() {
-                let index = self.schedule.update_stage_indices()[position];
-                if self.schedule.stage_label_at(index) == stage::FIXED_UPDATE {
-                    self.run_fixed_stage(index, fixed_plan.as_ref())?;
-                } else {
-                    self.run_stage(index, delta_seconds)?;
-                }
+        for position in 0.. {
+            let compiled = &self.schedule.compiled;
+            let order = plan.map_or(&compiled.update_stage_order[..], |plan| {
+                &plan.execution_order
+            });
+            let Some(&index) = order.get(position) else {
+                break;
+            };
+            if compiled.fixed_stage == Some(index) {
+                self.run_fixed_stage(index, fixed_plan.as_ref())?;
+            } else if !compiled.is_finished_startup(index) {
+                self.run_stage(index, delta_seconds)?;
             }
         }
 
@@ -272,32 +267,26 @@ impl App {
         let Some((config, work)) = plan else {
             return Ok(());
         };
-        match *work {
-            FixedWork::Steps(substeps) => {
-                for _ in 0..substeps {
-                    let step = self.schedule.fixed_accumulator_mut().next_step(config);
-                    self.world.set_fixed_step(Some(step));
-                    self.run_context.fixed_step = Some(step);
-                    let result = self.run_stage(stage_index, seconds_from_duration(step.delta));
-                    self.world.set_fixed_step(None);
-                    self.run_context.fixed_step = None;
-                    result?;
+        let (runs, coalesced) = match *work {
+            FixedWork::Steps(runs) => (runs, None),
+            FixedWork::Coalesced { steps, delta } => (1, Some((steps, delta))),
+        };
+        for _ in 0..runs {
+            let accumulator = self.schedule.fixed_accumulator_mut();
+            let step = match coalesced {
+                None => accumulator.next_step(config),
+                Some((steps, delta)) => {
+                    let steps = u64::try_from(steps)
+                        .expect("fixed-step preflight accepts coalesced step count");
+                    accumulator.next_coalesced(steps, delta)
                 }
-            }
-            FixedWork::Coalesced { steps, delta } => {
-                let steps = u64::try_from(steps)
-                    .expect("fixed-step preflight accepts coalesced step count");
-                let step = self
-                    .schedule
-                    .fixed_accumulator_mut()
-                    .next_coalesced(steps, delta);
-                self.world.set_fixed_step(Some(step));
-                self.run_context.fixed_step = Some(step);
-                let result = self.run_stage(stage_index, seconds_from_duration(delta));
-                self.world.set_fixed_step(None);
-                self.run_context.fixed_step = None;
-                result?;
-            }
+            };
+            self.world.set_fixed_step(Some(step));
+            self.run_context.fixed_step = Some(step);
+            let result = self.run_stage(stage_index, seconds_from_duration(step.delta));
+            self.world.set_fixed_step(None);
+            self.run_context.fixed_step = None;
+            result?;
         }
         Ok(())
     }
@@ -1154,7 +1143,7 @@ mod tests {
             crate::schedule::stage_flush_mode_for_test(app.schedule(), stage::RENDER),
             Some(FlushMode::Final)
         );
-        assert_eq!(app.schedule().update_stage_indices().len(), 3);
+        assert_eq!(app.schedule().compiled.update_stage_order.len(), 3);
         assert!(app.schedule().stage_id(stage::UPDATE).is_some());
         assert!(app.schedule().stage_id("Input").is_none());
     }
@@ -1217,7 +1206,7 @@ mod tests {
         for (index, label) in expected.iter().enumerate() {
             assert_eq!(app.schedule().stage_index(label), Some(index));
         }
-        assert_eq!(app.schedule().update_stage_indices().len(), 7);
+        assert_eq!(app.schedule().compiled.update_stage_order.len(), 7);
         assert!(app.schedule().stage_id(stage::UPDATE).is_none());
         for label in [
             stage::STARTUP,
@@ -1287,7 +1276,7 @@ mod tests {
         assert!(app.schedule().stage_id(stage::FIXED_UPDATE).is_none());
         assert!(app.schedule().stage_id(stage::UPDATE).is_none());
         assert!(app.schedule().stage_id(stage::RENDER).is_none());
-        assert!(app.schedule().update_stage_indices().is_empty());
+        assert!(app.schedule().compiled.update_stage_order.is_empty());
     }
 
     #[test]
@@ -1328,7 +1317,7 @@ mod tests {
             .build()
             .expect("app");
         assert_eq!(app.schedule().stage_index("Input"), Some(0));
-        assert_eq!(app.schedule().update_stage_indices().len(), 1);
+        assert_eq!(app.schedule().compiled.update_stage_order.len(), 1);
     }
 
     #[test]

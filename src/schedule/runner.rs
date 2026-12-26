@@ -7,7 +7,6 @@ use crate::diagnostics::{DiagnosticEvent, Observer};
 use crate::operation::StageOperation;
 use crate::schedule::compiled::{CompiledSchedule, CompiledSystem};
 use crate::schedule::condition::Condition;
-use crate::schedule::stage;
 use crate::schedule::system::FlushMode;
 use crate::schedule::RunContext;
 use crate::world::World;
@@ -79,14 +78,6 @@ fn run_stage_inner(
     observer: &mut Option<Box<dyn Observer>>,
 ) -> Result<(), RunOutcome> {
     let stage_label = schedule.stages[stage_index].descriptor.label.as_str();
-    // Startup runs at most once per schedule lifetime on the first Update pass.
-    if operation == StageOperation::Update
-        && stage_label == stage::STARTUP
-        && schedule.startup_complete
-    {
-        return Ok(());
-    }
-
     let set_range = schedule.stages[stage_index].set_range.clone();
     context.clear_set_cache(set_range.clone());
     emit(observer, || DiagnosticEvent::StageStart {
@@ -171,7 +162,7 @@ fn run_stage_inner(
         }
     }
 
-    if operation == StageOperation::Update && stage_label == stage::STARTUP {
+    if schedule.startup_stage == Some(stage_index) {
         schedule.startup_complete = true;
     }
 
@@ -250,7 +241,7 @@ mod tests {
     use crate::operation::StageOperation;
     use crate::schedule::compiled::{CompiledSchedule, CompiledSystem};
     use crate::schedule::owner::{ExecutionLease, ScheduleOwner};
-    use crate::schedule::stage::StageDescriptor;
+    use crate::schedule::stage::{self, StageDescriptor};
     use crate::schedule::system::{FlushMode, SystemId};
     use crate::schedule::RunContext;
     use crate::time::{ChangeTick, FixedAccumulator};
@@ -290,6 +281,8 @@ mod tests {
             }],
             update_stage_order: vec![0],
             render_stage_order: Vec::new(),
+            startup_stage: None,
+            fixed_stage: None,
             fixed_config: None,
             fixed_accumulator: FixedAccumulator::new(),
             startup_complete: false,

@@ -173,7 +173,6 @@ impl Schedule {
         stages: impl IntoIterator<Item = StageId>,
     ) -> Result<UpdatePlan, ScheduleError> {
         let mut selected = Vec::new();
-        let mut fixed_stage = None;
         for id in stages {
             id.validate_owner(&self.compiled.owner)?;
             let index = id.index();
@@ -185,23 +184,17 @@ impl Schedule {
             if stage.descriptor.operation != StageOperation::Update {
                 return Err(ScheduleError::NonUpdateStageInPlan);
             }
-            if stage.descriptor.label == stage::STARTUP {
+            if self.compiled.startup_stage == Some(index) {
                 return Err(ScheduleError::StartupStageInPlan);
             }
             if selected.contains(&index) {
                 return Err(ScheduleError::DuplicateStageInPlan);
             }
-            if stage.descriptor.label == stage::FIXED_UPDATE {
-                fixed_stage = Some(index);
-            }
             selected.push(index);
         }
 
-        let startup = self
-            .update_stage_indices()
-            .iter()
-            .copied()
-            .find(|&index| self.stage_label_at(index) == stage::STARTUP);
+        let startup = self.compiled.startup_stage;
+        let fixed_stage = self.compiled.fixed_stage;
         // Stage indices are assigned in compiled registration order. Keep the
         // caller's order separately for Debug, which excludes automatic Startup.
         let mut execution_order: Box<[_]> = selected.iter().copied().chain(startup).collect();
@@ -209,8 +202,8 @@ impl Schedule {
         Ok(UpdatePlan {
             owner: self.compiled.owner.clone(),
             stages: selected,
+            fixed_stage: fixed_stage.filter(|index| execution_order.contains(index)),
             execution_order,
-            fixed_stage,
         })
     }
 
@@ -276,20 +269,12 @@ impl Schedule {
         &mut self.compiled.fixed_accumulator
     }
 
-    pub(crate) fn update_stage_indices(&self) -> &[usize] {
-        &self.compiled.update_stage_order
-    }
-
     pub(crate) fn validate_update_plan(&self, plan: &UpdatePlan) -> Result<(), ScheduleError> {
         plan.validate_owner(&self.compiled.owner)
     }
 
     pub(crate) fn set_count(&self) -> usize {
         self.compiled.set_conditions.len()
-    }
-
-    pub(crate) fn stage_label_at(&self, stage_index: usize) -> &str {
-        self.compiled.stage_label(stage_index)
     }
 
     #[cfg(test)]

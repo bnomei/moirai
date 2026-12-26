@@ -306,15 +306,10 @@ impl ScheduleBuilder {
             validate_builtin_stage_operation(&descriptor.label, descriptor.operation)?;
         }
 
-        let fixed_stage = self
-            .stages
-            .iter()
-            .position(|stage| {
-                stage.label == stage::FIXED_UPDATE && stage.operation == StageOperation::Update
-            })
-            .map(StageOrdinal);
+        let labeled = |label| self.stages.iter().position(|stage| stage.label == label);
+        let (startup_stage, fixed_stage) = (labeled(stage::STARTUP), labeled(stage::FIXED_UPDATE));
         if self.fixed_config.is_none()
-            && fixed_stage.is_some_and(|fixed| self.systems.iter().any(|s| s.stage == fixed))
+            && fixed_stage.is_some_and(|fixed| self.systems.iter().any(|s| s.stage.0 == fixed))
         {
             return Err(BuildError::FixedUpdateWithoutConfig);
         }
@@ -503,6 +498,8 @@ impl ScheduleBuilder {
                 systems: compiled_systems,
                 update_stage_order,
                 render_stage_order,
+                startup_stage,
+                fixed_stage,
                 fixed_config: self.fixed_config,
                 fixed_accumulator: FixedAccumulator::new(),
                 startup_complete: false,
