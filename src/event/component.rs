@@ -81,6 +81,8 @@ impl ComponentLifecycleRegistry {
         Ok(())
     }
 
+    /// Inlined with its counterpart, so that [`EventStorage::send_at`] is the shared call.
+    #[inline(always)]
     pub fn emit_added(
         &self,
         storage: &mut EventStorage,
@@ -99,6 +101,7 @@ impl ComponentLifecycleRegistry {
         storage.send_at(event_index as usize, ComponentAdded { entity, component })
     }
 
+    #[inline(always)]
     pub fn emit_removed(
         &self,
         storage: &mut EventStorage,

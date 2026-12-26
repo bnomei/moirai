@@ -12,11 +12,15 @@ impl FnvHasher {
     }
 }
 
+// All inlined, so that a loop over many ids keeps the state in a register. Each step waits for the
+// one before, which takes several times as long through memory.
 impl Hasher for FnvHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
 
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         for byte in bytes {
             self.0 ^= *byte as u64;
@@ -24,6 +28,7 @@ impl Hasher for FnvHasher {
         }
     }
 
+    #[inline(always)]
     fn write_u32(&mut self, i: u32) {
         #[cfg(target_endian = "little")]
         if i <= u16::MAX.into() {
@@ -36,11 +41,13 @@ impl Hasher for FnvHasher {
         self.write(&i.to_ne_bytes());
     }
 
+    #[inline(always)]
     fn write_u64(&mut self, i: u64) {
         self.0 ^= i;
         self.0 = self.0.wrapping_mul(Self::PRIME);
     }
 
+    #[inline(always)]
     fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64);
     }

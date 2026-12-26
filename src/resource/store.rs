@@ -273,9 +273,17 @@ impl ResourceStore {
     /// limited flash.
     #[inline(never)]
     pub fn index_of(&self, type_id: TypeId) -> Option<usize> {
+        match self.directory.candidate(type_id) {
+            Some(index) if self.registered.get(index) == Some(&type_id) => Some(index),
+            _ => self.search(type_id),
+        }
+    }
+
+    #[inline(never)]
+    fn search(&self, type_id: TypeId) -> Option<usize> {
         self.directory
-            .find(type_id, self.registered.len(), |index| {
-                self.registered.get(index).copied()
+            .search(type_id, self.registered.len(), |index| {
+                Some(self.registered[index])
             })
     }
 

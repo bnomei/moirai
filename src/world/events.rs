@@ -199,6 +199,8 @@ impl World {
         self.notify_component_added(entity, component_index)
     }
 
+    /// Inlined into its two callers, which otherwise pass everything through a second call.
+    #[inline(always)]
     pub(super) fn notify_component_added(
         &mut self,
         entity: crate::entity::EntityId,
@@ -239,6 +241,7 @@ impl World {
         self.notify_component_removed(entity, component_index)
     }
 
+    #[inline(always)]
     pub(super) fn notify_component_removed(
         &mut self,
         entity: crate::entity::EntityId,

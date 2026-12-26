@@ -146,9 +146,13 @@ impl CommandQueue {
     }
 
     fn component_index(&self, wanted: TypeId) -> Option<usize> {
-        self.directory.find(wanted, self.components.len(), |index| {
-            self.components.get(index)?.0
-        })
+        let type_at = |index: usize| self.components.get(index)?.0;
+        match self.directory.candidate(wanted) {
+            Some(index) if type_at(index) == Some(wanted) => Some(index),
+            _ => self
+                .directory
+                .search(wanted, self.components.len(), type_at),
+        }
     }
 
     pub(crate) fn enqueue_insert<T: 'static>(

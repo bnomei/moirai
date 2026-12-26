@@ -162,29 +162,20 @@ impl TypeDirectory {
         Self(slots.into_boxed_slice())
     }
 
-    /// Resolves a type among `len` entries. `type_at` must use the registration order of the
-    /// registry that built this directory, and return `None` past its end.
-    ///
-    /// The first candidate is nearly always right, and returns before the search saves registers.
+    /// The first entry to compare with `type_id`, nearly always the right one. It can also belong
+    /// to another type or lie past the end of the registry.
     #[inline(always)]
-    pub(crate) fn find(
-        &self,
-        type_id: TypeId,
-        len: usize,
-        type_at: impl Fn(usize) -> Option<TypeId>,
-    ) -> Option<usize> {
-        if let Some(mask) = self.0.len().checked_sub(1) {
-            let index = self.0[type_bucket(type_id, mask)] as usize;
-            if type_at(index) == Some(type_id) {
-                return Some(index);
-            }
-        }
-        self.search(type_id, len, type_at)
+    pub(crate) fn candidate(&self, type_id: TypeId) -> Option<usize> {
+        let mask = self.0.len().checked_sub(1)?;
+        Some(self.0[type_bucket(type_id, mask)] as usize)
     }
 
     /// Resolves collisions against the full type ID, or scans a registry without an index.
-    #[inline(never)]
-    fn search(
+    /// `type_at` must use the registration order of the registry that built this directory.
+    ///
+    /// Registries test the candidate first and keep this call out of line. It needs registers
+    /// that the usual hit would otherwise save for nothing.
+    pub(crate) fn search(
         &self,
         type_id: TypeId,
         len: usize,
@@ -343,8 +334,16 @@ impl ComponentRegistry {
 
     #[inline]
     pub(crate) fn find_type(&self, type_id: TypeId) -> Option<usize> {
+        match self.directory.candidate(type_id) {
+            Some(index) if self.type_id_for_index(index) == Some(type_id) => Some(index),
+            _ => self.search_type(type_id),
+        }
+    }
+
+    #[inline(never)]
+    fn search_type(&self, type_id: TypeId) -> Option<usize> {
         self.directory
-            .find(type_id, self.len(), |index| self.type_id_for_index(index))
+            .search(type_id, self.len(), |index| self.entries[index].type_id)
     }
 
     pub(crate) fn directory(&self) -> &TypeDirectory {
