@@ -92,22 +92,6 @@ impl From<FlushError> for WorldError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::component::RegistrationError;
-
-    #[test]
-    fn registration_error_converts_into_world_error() {
-        let error: WorldError = RegistrationError::InvalidTag {
-            name: String::from("tag"),
-            detail: String::from("detail"),
-        }
-        .into();
-        assert!(matches!(error, WorldError::Registration(_)));
-    }
-}
-
 /// Event reader consumption failure from [`crate::world::World::read_event`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -231,3 +215,19 @@ impl core::fmt::Display for EventReadError {
 
 #[cfg(feature = "std")]
 impl std::error::Error for EventReadError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::RegistrationError;
+
+    #[test]
+    fn registration_error_converts_into_world_error() {
+        let error: WorldError = RegistrationError::InvalidTag {
+            name: String::from("tag"),
+            detail: String::from("detail"),
+        }
+        .into();
+        assert!(matches!(error, WorldError::Registration(_)));
+    }
+}
