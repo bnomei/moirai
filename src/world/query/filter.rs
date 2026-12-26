@@ -154,32 +154,40 @@ pub(crate) struct Settled {
     covered: [u32; 2],
     /// Rows come from archetypes that already satisfy every table term.
     tables: bool,
-    /// No term is left to look up once `stores` passes.
-    terms: bool,
+    /// `stores` decides every sparse term.
+    masked: bool,
     /// Sparse terms, decided together from the entity's store set.
     stores: StoreFilter,
+    /// The archetype of the last row, or `NO_TABLE`, and whether it satisfies the table terms.
+    /// Rows of one archetype tend to follow each other.
+    last: u32,
+    admitted: bool,
 }
 
+/// Stands for the archetype of an entity without table components.
+const NO_TABLE: u32 = u32::MAX;
+
 impl Settled {
-    /// For entities that no driver has vouched for.
-    pub(crate) const NOTHING: Self = Self {
+    const NOTHING: Self = Self {
         covered: [u32::MAX; 2],
         tables: false,
-        terms: false,
+        masked: false,
         stores: StoreFilter::ANY,
+        last: NO_TABLE,
+        admitted: true,
     };
-
-    /// Decides every term for entities that no driver has vouched for. Worth building once per
-    /// list of entities.
-    pub(crate) fn unvouched(plan: &ResolvedPlan) -> Self {
-        Self::NOTHING.with_stores(plan)
-    }
 
     /// For ids that passed every structural term when they were collected.
     pub(crate) const TERMS: Self = Self {
-        terms: true,
+        tables: true,
+        masked: true,
         ..Self::NOTHING
     };
+
+    /// Decides every term, for entities that no driver has vouched for. Build it once per list.
+    pub(crate) fn unvouched(plan: &ResolvedPlan) -> Self {
+        Self::NOTHING.with_stores(plan)
+    }
 
     /// Remaining predicate state, or `None` when only covered component fetches remain.
     /// `tables` requires prefiltered archetypes; `temporal` enables the plan's change-window checks.
@@ -202,9 +210,8 @@ impl Settled {
     }
 
     /// Whether a row inside the change window matches.
-    #[inline(always)]
     pub(crate) fn only_window(&self) -> bool {
-        self.terms && self.stores.is_any()
+        self.tables && self.masked && self.stores.is_any()
     }
 
     /// Kept out of [`Self::open`], so its answer never passes through memory. An iterator that
@@ -216,17 +223,67 @@ impl Settled {
 
     #[inline(never)]
     fn with_stores(mut self, plan: &ResolvedPlan) -> Self {
-        self.terms = true;
+        let mut open_tables = false;
+        self.masked = true;
         for term in &plan.terms {
-            self.terms &= self.settles(term)
-                || !term.table && self.stores.add(term.index as usize, term.wanted);
+            if self.settles(term) {
+                continue;
+            }
+            if term.table {
+                open_tables = true;
+                self.admitted &= !term.wanted;
+            } else {
+                self.masked &= self.stores.add(term.index as usize, term.wanted);
+            }
         }
+        self.tables = !open_tables;
         self
     }
 
     fn settles(&self, term: &Term) -> bool {
-        self.tables && term.table || term.wanted && self.covered.contains(&term.index)
+        self.tables && term.table || covers(self.covered, term)
     }
+
+    /// Whether a live entity passes every structural term.
+    #[inline(always)]
+    fn passes(&mut self, world: &World, entity: EntityId, plan: &ResolvedPlan) -> bool {
+        if !self.stores.passes(world.allocator.stores(entity)) {
+            return false;
+        }
+        if !self.tables {
+            let location = world.table_location(entity.slot());
+            let archetype = location.map_or(NO_TABLE, |(archetype, _)| archetype);
+            if self.last != archetype {
+                self.last = archetype;
+                self.admitted = archetype_passes(world, archetype, plan, self.covered);
+            }
+            if !self.admitted {
+                return false;
+            }
+        }
+        self.masked || stores_pass(world, entity, plan, self.covered)
+    }
+}
+
+fn covers(covered: [u32; 2], term: &Term) -> bool {
+    term.wanted && covered.contains(&term.index)
+}
+
+#[inline(never)]
+fn archetype_passes(world: &World, archetype: u32, plan: &ResolvedPlan, covered: [u32; 2]) -> bool {
+    let has =
+        |index| archetype != NO_TABLE && world.archetypes.column_of(archetype, index).is_some();
+    let mut terms = plan.terms.iter();
+    terms.all(|term| !term.table || covers(covered, term) || has(term.index) == term.wanted)
+}
+
+/// Looks up sparse terms one by one, for stores that the mask has no bit for.
+#[cold]
+#[inline(never)]
+fn stores_pass(world: &World, entity: EntityId, plan: &ResolvedPlan, covered: [u32; 2]) -> bool {
+    let has = |index| world.sparse_stores[index as usize].contains_entity(entity);
+    let mut terms = plan.terms.iter();
+    terms.all(|term| term.table || covers(covered, term) || has(term.index) == term.wanted)
 }
 
 #[inline(always)]
@@ -234,11 +291,9 @@ pub(crate) fn entity_matches_structural(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
-    settled: &Settled,
+    settled: &mut Settled,
 ) -> bool {
-    world.is_alive(entity)
-        && settled.stores.passes(world.allocator.stores(entity))
-        && (settled.terms || polled_row_matches(world, entity, plan, settled, None))
+    world.is_alive(entity) && settled.passes(world, entity, plan)
 }
 
 /// Tests unsettled structural terms and the optional change window for a known-live entity.
@@ -248,13 +303,10 @@ pub(crate) fn row_matches(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
-    settled: Settled,
+    settled: &mut Settled,
     window: Option<Window>,
 ) -> bool {
-    let mut terms = plan.terms.iter();
-    settled.stores.passes(world.allocator.stores(entity))
-        && (settled.terms
-            || terms.all(|term| settled.settles(term) || world.entity_satisfies(entity, term)))
+    settled.passes(world, entity, plan)
         && window.map_or(true, |(since, captured_now)| {
             entity_matches_temporal(world, entity, plan, since, captured_now)
         })
@@ -267,20 +319,21 @@ pub(crate) fn polled_row_matches(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
-    settled: &Settled,
+    settled: &mut Settled,
     window: Option<&Window>,
 ) -> bool {
-    row_matches(world, entity, plan, *settled, window.copied())
+    row_matches(world, entity, plan, settled, window.copied())
 }
 
 pub(crate) fn entity_matches(
     world: &World,
     entity: EntityId,
     plan: &ResolvedPlan,
+    settled: &mut Settled,
     since: ChangeTick,
     captured_now: ChangeTick,
 ) -> bool {
-    entity_matches_structural(world, entity, plan, &Settled::NOTHING)
+    entity_matches_structural(world, entity, plan, settled)
         && entity_matches_temporal(world, entity, plan, since, captured_now)
 }
 
@@ -341,9 +394,9 @@ pub(crate) fn validate_exact_availability(
         return Ok(());
     };
     if plan.exact_id_policy == Some(ExactIdPolicy::ErrorOnUnavailable) {
-        let settled = Settled::unvouched(plan);
+        let mut settled = Settled::unvouched(plan);
         for &entity in ids.ordered().iter() {
-            if !entity_matches_structural(world, entity, plan, &settled) {
+            if !entity_matches_structural(world, entity, plan, &mut settled) {
                 return Err(QueryError::MissingExactId { entity });
             }
         }
@@ -414,7 +467,7 @@ mod tests {
             &world,
             reserved,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
     }
 
@@ -433,7 +486,7 @@ mod tests {
             &world,
             stale,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
     }
 
@@ -453,7 +506,7 @@ mod tests {
             &world,
             live,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
 
         let reserved = world
@@ -465,7 +518,7 @@ mod tests {
             &world,
             reserved,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
     }
 
@@ -488,7 +541,14 @@ mod tests {
         plan.changed_indices = alloc::vec![0];
         let since = ChangeTick::from_raw(10);
         let captured_now = ChangeTick::from_raw(20);
-        assert!(!entity_matches(&world, entity, &plan, since, captured_now));
+        assert!(!entity_matches(
+            &world,
+            entity,
+            &plan,
+            &mut Settled::unvouched(&plan),
+            since,
+            captured_now
+        ));
 
         plan.added_indices = alloc::vec![0];
         plan.changed_indices.clear();
@@ -496,6 +556,7 @@ mod tests {
             &world,
             entity,
             &plan,
+            &mut Settled::unvouched(&plan),
             ChangeTick::from_raw(100),
             ChangeTick::from_raw(200),
         ));
@@ -549,18 +610,13 @@ mod tests {
             table: false,
             wanted,
         };
-        let both = Settled {
-            covered: [marker as u32, other as u32],
-            tables: false,
-            terms: false,
-            stores: StoreFilter::ANY,
+        // Nothing masked, as for stores past the last bit.
+        let covering = |covered: [usize; 2]| Settled {
+            covered: covered.map(|index| index as u32),
+            ..Settled::NOTHING
         };
-        let marker_only = Settled {
-            covered: [marker as u32; 2],
-            tables: false,
-            terms: false,
-            stores: StoreFilter::ANY,
-        };
+        let both = [marker, other];
+        let marker_only = [marker; 2];
         let mut plan = sparse_plan(marker);
         assert!(Settled::open(&plan, [marker; 2], false, true).is_none());
         plan.terms.push(term(other, true));
@@ -569,36 +625,66 @@ mod tests {
         plan.terms.push(term(required_tag.index(), true));
         plan.terms.push(term(blocked_tag.index(), false));
 
-        assert!(row_matches(&world, entity, &plan, both, None));
-        assert!(!row_matches(&world, entity, &plan, marker_only, None));
+        assert!(row_matches(
+            &world,
+            entity,
+            &plan,
+            &mut covering(both),
+            None
+        ));
+        assert!(!row_matches(
+            &world,
+            entity,
+            &plan,
+            &mut covering(marker_only),
+            None
+        ));
         world
             .remove_tag(entity, &required_tag)
             .expect("remove required");
-        assert!(!row_matches(&world, entity, &plan, both, None));
+        assert!(!row_matches(
+            &world,
+            entity,
+            &plan,
+            &mut covering(both),
+            None
+        ));
         world
             .add_tag(entity, &required_tag)
             .expect("restore required");
         world.add_tag(entity, &blocked_tag).expect("blocked tag");
         let window = Some((ChangeTick::ZERO, world.change_tick()));
-        assert!(!row_matches(&world, entity, &plan, both, window));
+        assert!(!row_matches(
+            &world,
+            entity,
+            &plan,
+            &mut covering(both),
+            window
+        ));
         world.remove_tag(entity, &blocked_tag).expect("unblock");
         plan.terms.push(term(other, false));
         world.insert(entity, Other).expect("other");
-        assert!(!row_matches(&world, entity, &plan, both, None));
+        assert!(!row_matches(
+            &world,
+            entity,
+            &plan,
+            &mut covering(both),
+            None
+        ));
 
         let plan = sparse_plan(marker);
         assert!(entity_matches_structural(
             &world,
             entity,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
         let stale = entity.with_generation(entity.generation().wrapping_add(1));
         assert!(!entity_matches_structural(
             &world,
             stale,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
         let reserved = world
             .commands()
@@ -610,7 +696,7 @@ mod tests {
             &world,
             reserved,
             &plan,
-            &Settled::NOTHING
+            &mut Settled::unvouched(&plan)
         ));
     }
 

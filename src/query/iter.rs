@@ -182,6 +182,8 @@ impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) 
 /// Kept together so that a walk with nothing to test does not have to fill them in.
 struct Open<'w> {
     settled: Settled,
+    /// Whether a row inside the change window matches.
+    only_window: bool,
     ticks: WindowTicks<'w>,
 }
 
@@ -277,6 +279,7 @@ impl<'w, 'c> Reading<'w, 'c> {
         let columns = columns(&self, empty);
         let archetypes = self.table_archetypes.filter(|_| !empty);
         let open = open.map(|settled| Open {
+            only_window: settled.only_window(),
             settled,
             ticks: world.window_ticks(plan, rows, None),
         });
@@ -325,7 +328,12 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     /// stretch of rows at once.
     #[inline(always)]
     fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let Some(Open { settled, ticks }) = &self.open else {
+        let Some(Open {
+            settled,
+            only_window,
+            ticks,
+        }) = &mut self.open
+        else {
             return self.step();
         };
         let mut window = Some(&self.window);
@@ -338,7 +346,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         let row = self.row;
         let entity = self.rows.entity(self.world, row)?;
         let passes = self.rows.is_live(self.world, entity)
-            && (window.is_none() && settled.only_window()
+            && (window.is_none() && *only_window
                 || polled_row_matches(self.world, entity, self.plan, settled, window));
         self.row = row + 1;
         if !passes {

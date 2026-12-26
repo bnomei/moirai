@@ -200,18 +200,18 @@ impl Materialization {
             Self::DeltaMembership(set) => {
                 let revision = world.query_topology_revision();
                 if set.topology_revision != revision {
-                    let settled = Settled::unvouched(plan);
+                    let mut settled = Settled::unvouched(plan);
                     if let Some(entity) = world.collect_query_delta_entities(
                         &set.cursor,
                         plan,
                         &mut set.changed,
                         &mut set.changed_reverse,
                     ) {
-                        update_delta_entity(set, world, plan, &settled, entity);
+                        update_delta_entity(set, world, plan, &mut settled, entity);
                     } else {
                         for index in 0..set.changed.len() {
                             let entity = set.changed[index];
-                            update_delta_entity(set, world, plan, &settled, entity);
+                            update_delta_entity(set, world, plan, &mut settled, entity);
                         }
                     }
                     set.topology_revision = revision;
@@ -274,7 +274,7 @@ fn update_delta_entity(
     set: &mut DeltaSet,
     world: &World,
     plan: &ResolvedPlan,
-    settled: &Settled,
+    settled: &mut Settled,
     entity: EntityId,
 ) {
     let slot = entity.slot() as usize;
@@ -749,7 +749,7 @@ mod tests {
                 &mut state,
                 &world,
                 &plan,
-                &Settled::unvouched(&plan),
+                &mut Settled::unvouched(&plan),
                 entity,
             );
         }
@@ -772,7 +772,7 @@ mod tests {
             &mut state,
             &world,
             &plan,
-            &Settled::unvouched(&plan),
+            &mut Settled::unvouched(&plan),
             single.unwrap(),
         );
         assert_eq!(state.ids.len(), 2);
@@ -806,7 +806,7 @@ mod tests {
                 &mut state,
                 &world,
                 &plan,
-                &Settled::unvouched(&plan),
+                &mut Settled::unvouched(&plan),
                 entity,
             );
         }
@@ -1354,7 +1354,7 @@ mod tests {
             &mut state,
             &world,
             &plan,
-            &Settled::unvouched(&plan),
+            &mut Settled::unvouched(&plan),
             entity,
         );
 

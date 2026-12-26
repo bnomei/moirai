@@ -65,11 +65,11 @@ fn collect_rows(
     let window = window.filter(|_| plan.windowed());
     match &plan.traversal {
         TraversalSource::All => {
-            let settled = Settled::unvouched(plan);
+            let mut settled = Settled::unvouched(plan);
             out.extend(
                 world
                     .entity_ids()
-                    .filter(|&entity| row_matches(world, entity, plan, settled, window)),
+                    .filter(|&entity| row_matches(world, entity, plan, &mut settled, window)),
             )
         }
         &TraversalSource::Sparse { component_index } => {
@@ -85,9 +85,9 @@ fn collect_rows(
             }
         }
         TraversalSource::Exact { ids } => {
-            let settled = Settled::unvouched(plan);
+            let mut settled = Settled::unvouched(plan);
             out.extend(ids.ordered().iter().copied().filter(|&entity| {
-                entity_matches_structural(world, entity, plan, &settled)
+                entity_matches_structural(world, entity, plan, &mut settled)
                     && window.map_or(true, |(since, captured_now)| {
                         entity_matches_temporal(world, entity, plan, since, captured_now)
                     })
@@ -102,7 +102,7 @@ fn collect_run(
     plan: &ResolvedPlan,
     archetype: Option<usize>,
     slots: &[u32],
-    open: Option<Settled>,
+    mut open: Option<Settled>,
     window: Option<Window>,
     out: &mut Vec<EntityId>,
 ) {
@@ -113,7 +113,7 @@ fn collect_run(
             let mut row = world.next_in_window(ticks, rows, 0, window);
             while let Some(&slot) = slots.get(row) {
                 let entity = world.allocator.row_entity(slot);
-                if open.map_or(true, |settled| {
+                if open.as_mut().map_or(true, |settled| {
                     row_matches(world, entity, plan, settled, None)
                 }) {
                     out.push(entity);
@@ -124,7 +124,7 @@ fn collect_run(
         }
     }
     for entity in slots.iter().map(|&slot| world.allocator.row_entity(slot)) {
-        if open.map_or(true, |settled| {
+        if open.as_mut().map_or(true, |settled| {
             row_matches(world, entity, plan, settled, window)
         }) {
             out.push(entity);

@@ -175,10 +175,11 @@ impl World {
             self.resolve_cached_entities(&params, &plan, since, captured_now)?
         } else if let Some(cache) = params.membership_cache {
             let members: Vec<EntityId> = self.refresh_membership_cache(cache, &plan)?.to_vec();
+            let mut settled = Settled::unvouched(&plan);
             members
                 .into_iter()
                 .filter(|&entity| {
-                    entity_matches(self, entity, &plan, since, captured_now)
+                    entity_matches(self, entity, &plan, &mut settled, since, captured_now)
                         && self.entity_has_query2_second(entity, second_index, second_is_table)
                 })
                 .collect()
@@ -499,9 +500,12 @@ impl World {
     ) -> Result<Vec<EntityId>, QueryError> {
         if let Some(cache) = params.membership_cache {
             let members: Vec<EntityId> = self.refresh_membership_cache(cache, plan)?.to_vec();
+            let mut settled = Settled::unvouched(plan);
             return Ok(members
                 .into_iter()
-                .filter(|&entity| entity_matches(self, entity, plan, since, captured_now))
+                .filter(|&entity| {
+                    entity_matches(self, entity, plan, &mut settled, since, captured_now)
+                })
                 .collect());
         }
         if let Some(cache) = params.result_cache {

@@ -680,21 +680,6 @@ impl World {
             .unwrap_or(false)
     }
 
-    pub(crate) fn entity_satisfies(&self, entity: EntityId, term: &query::plan::Term) -> bool {
-        let present = if term.table {
-            self.archetypes.has_component(entity, term.index)
-        } else {
-            let index = term.index as usize;
-            let known = self.allocator.stores(entity).contains(index);
-            known.unwrap_or_else(|| {
-                self.sparse_stores
-                    .get(index)
-                    .is_some_and(|store| store.contains_entity(entity))
-            })
-        };
-        present == term.wanted
-    }
-
     pub(crate) fn entity_has_tag(&self, entity: EntityId, index: usize) -> bool {
         self.sparse_stores
             .get(index)

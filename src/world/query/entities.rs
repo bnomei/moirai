@@ -3,7 +3,7 @@
 use crate::query::{QueryEntities, QueryError, QueryIds, QueryParams, QuerySpec};
 use crate::world::World;
 
-use super::filter::{entity_matches, validate_exact_ids};
+use super::filter::{entity_matches, validate_exact_ids, Settled};
 
 impl World {
     pub(crate) fn entity_query_fingerprint(&mut self, spec: &QuerySpec) -> Result<u64, QueryError> {
@@ -26,7 +26,10 @@ impl World {
                 .to_vec()
         } else if let Some(cache) = params.membership_cache {
             let mut ids = self.refresh_membership_cache(cache, &plan)?.to_vec();
-            ids.retain(|&entity| entity_matches(self, entity, &plan, since, captured_now));
+            let mut settled = Settled::unvouched(&plan);
+            ids.retain(|&entity| {
+                entity_matches(self, entity, &plan, &mut settled, since, captured_now)
+            });
             ids
         } else {
             super::collect::collect_query1_entities(self, &plan, since, captured_now)

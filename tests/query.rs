@@ -1793,12 +1793,15 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
             .register_component::<Player>(ComponentOptions::tag())
             .unwrap();
         let mut world = builder.build().unwrap();
-        let mut ids = Vec::new();
+        let (mut ids, mut bare) = (Vec::new(), Vec::new());
         for index in 0..24 {
             let id = world
                 .spawn_bundle((Position(index), TablePos(index)))
                 .unwrap();
             ids.push(id);
+            if index % 3 == 0 {
+                bare.push(world.spawn_bundle((Position(index),)).unwrap());
+            }
         }
 
         let filtered = || {
@@ -1810,6 +1813,7 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
         let changed = || QuerySpec::new().without::<Slowed>().changed::<TablePos>();
         let added = || QuerySpec::new().added::<Slowed>();
         let mut filters = Vec::new();
+        let mut unslowed = Vec::new();
         let mut windows = Vec::new();
         for policy in [
             QueryPolicy::Prepared,
@@ -1822,6 +1826,8 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
                     .prepare_query2::<Position, TablePos>(filtered(), policy)
                     .unwrap(),
             );
+            let spec = QuerySpec::new().without::<Slowed>();
+            unslowed.push(world.prepare_query1::<Position>(spec, policy).unwrap());
             if policy != QueryPolicy::Result {
                 let changes = world
                     .prepare_query2::<Position, TablePos>(changed(), policy)
@@ -1882,6 +1888,13 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
                     })
                     .unwrap();
                 assert_eq!(sorted(written), expected);
+            }
+
+            let all = ids.iter().chain(&bare).copied();
+            let expected = sorted(all.filter(|&id| free(&world, id)).collect());
+            for query in &mut unslowed {
+                let read = query.iter(&mut world, QueryWindow::All).unwrap();
+                assert_eq!(sorted(read.map(|(id, _)| id).collect()), expected);
             }
 
             touched.retain(|&id| free(&world, id));
