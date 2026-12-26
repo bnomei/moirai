@@ -224,6 +224,11 @@ impl Settled {
         self.tables && self.masked && self.stores.is_any()
     }
 
+    /// The mask, if it decides every open term.
+    pub(crate) fn only_stores(&self) -> Option<StoreFilter> {
+        (self.tables && self.masked).then_some(self.stores)
+    }
+
     /// Kept out of [`Self::open`], so its answer never passes through memory. An iterator that
     /// copies it from there right away would stall.
     #[inline(never)]

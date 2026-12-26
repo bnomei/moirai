@@ -126,6 +126,14 @@ fn collect_run(
     let Some(mut settled) = open else {
         return out.extend(slots.iter().map(|&slot| world.allocator.row_entity(slot)));
     };
+    if let (Some(stores), None) = (settled.only_stores(), window) {
+        for &slot in slots {
+            if stores.passes(world.allocator.slot_stores(slot)) {
+                out.push(world.allocator.row_entity(slot));
+            }
+        }
+        return;
+    }
     for &slot in slots {
         // Rows without a match never have their entity put together.
         if settled.passes(world, slot, plan) {
