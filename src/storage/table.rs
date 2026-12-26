@@ -19,7 +19,6 @@ pub(crate) trait ErasedTableColumn: Any {
     fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn get_value(&self, row: usize) -> Option<&dyn Any>;
     fn mark_changed(&mut self, row: usize, tick: ChangeTick);
     fn added_tick(&self, row: usize) -> Option<ChangeTick>;
     fn changed_tick(&self, row: usize) -> Option<ChangeTick>;
@@ -148,10 +147,6 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
         self
     }
 
-    fn get_value(&self, row: usize) -> Option<&dyn Any> {
-        self.data.get(row).map(|value| value as &dyn Any)
-    }
-
     fn mark_changed(&mut self, row: usize, tick: ChangeTick) {
         self.changed[row] = tick.raw();
     }
@@ -191,13 +186,7 @@ mod tests {
         let mut column = TypedTableColumn::<Score>::new();
         let tick = ChangeTick::from_raw(3);
         assert!(column.replace_value(4, Score(7), tick).is_none());
-        assert_eq!(column.data.len(), 1);
-        assert_eq!(
-            column
-                .get_value(0)
-                .and_then(|value| value.downcast_ref::<Score>()),
-            Some(&Score(7))
-        );
+        assert_eq!(column.values(), [Score(7)]);
     }
 
     #[test]

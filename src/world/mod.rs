@@ -1066,16 +1066,25 @@ impl World {
         }
     }
 
+    #[inline]
     fn ensure_live_access(&self, entity: EntityId) -> Result<(), WorldError> {
-        if !self.owns_entity(entity) {
-            return Err(WorldError::EntityOwnerMismatch { entity });
-        }
         if self.allocator.is_alive(entity) {
             Ok(())
-        } else if self.allocator.is_reserved(entity) {
-            Err(WorldError::EntityNotLive { entity })
         } else {
-            Err(WorldError::StaleEntity { entity })
+            Err(self.not_live(entity))
+        }
+    }
+
+    /// Why an entity that is not live cannot be accessed.
+    #[cold]
+    #[inline(never)]
+    fn not_live(&self, entity: EntityId) -> WorldError {
+        if !self.owns_entity(entity) {
+            WorldError::EntityOwnerMismatch { entity }
+        } else if self.allocator.is_reserved(entity) {
+            WorldError::EntityNotLive { entity }
+        } else {
+            WorldError::StaleEntity { entity }
         }
     }
 

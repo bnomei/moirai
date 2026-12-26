@@ -1,6 +1,7 @@
 //! Reads of one component type across many entities.
 
 use core::any::type_name;
+use core::cell::Cell;
 use core::marker::PhantomData;
 
 use super::{World, WorldError};
@@ -21,7 +22,11 @@ pub struct ComponentReader<'w, T: 'static> {
 
 enum Storage<'w, T: 'static> {
     Sparse(&'w TypedSparseStorage<T>),
-    Table(u32),
+    Table {
+        index: u32,
+        /// Archetype and column of the last value read. Neighboring entities tend to share them.
+        last: Cell<(u32, u32)>,
+    },
     Tag,
 }
 
@@ -49,7 +54,10 @@ impl World {
         let storage = if self.registry.entry_is_tag(index) {
             Storage::Tag
         } else if self.registry.entry_is_table(index) {
-            Storage::Table(index as u32)
+            Storage::Table {
+                index: index as u32,
+                last: Cell::new((u32::MAX, 0)),
+            }
         } else {
             Storage::Sparse(
                 self.typed_sparse_store::<T>(index)
@@ -74,11 +82,22 @@ impl<'w, T: 'static> ComponentReader<'w, T> {
     #[inline]
     pub fn get(&self, entity: EntityId) -> Result<Option<&'w T>, WorldError> {
         self.world.ensure_live_access(entity)?;
-        Ok(match self.storage {
+        Ok(match &self.storage {
             Storage::Sparse(store) => store.get(entity),
-            Storage::Table(index) => self.world.archetypes.get_table(entity, index),
+            Storage::Table { index, last } => self.table_value(entity, *index, last),
             Storage::Tag => None,
         })
+    }
+
+    /// Kept out of [`Self::get`], so that sparse reads stay small enough to inline.
+    #[inline(never)]
+    fn table_value(&self, entity: EntityId, index: u32, last: &Cell<(u32, u32)>) -> Option<&'w T> {
+        let archetypes = &self.world.archetypes;
+        let (archetype, row) = archetypes.locate(entity.slot())?;
+        if last.get().0 != archetype {
+            last.set((archetype, archetypes.column_of(archetype, index)?));
+        }
+        archetypes.value_at(last.get(), row)
     }
 }
 
@@ -91,6 +110,7 @@ mod tests {
     struct Sparse(u32);
     #[derive(Debug, PartialEq)]
     struct Table(u32);
+    struct Wide(u32);
     struct Missing;
     struct Tag;
 
@@ -103,6 +123,9 @@ mod tests {
         builder
             .register_component::<Table>(ComponentOptions::table())
             .expect("table");
+        builder
+            .register_component::<Wide>(ComponentOptions::table())
+            .expect("wide");
         let tag = builder
             .register_component::<Tag>(ComponentOptions::tag())
             .unwrap();
@@ -112,6 +135,9 @@ mod tests {
         world.insert(both, Sparse(1)).expect("sparse value");
         world.insert(both, Table(2)).expect("table value");
         let empty = world.spawn().expect("empty");
+        // Two more table layouts, one of them without the component.
+        let wide = world.spawn_bundle((Wide(3), Table(4))).expect("wide");
+        let other = world.spawn_bundle((Wide(5),)).expect("other");
         let dead = world.spawn().expect("dead");
         world.despawn(dead).expect("despawn");
         let reserved = world.commands().unwrap().spawn().unwrap();
@@ -125,6 +151,15 @@ mod tests {
         assert_eq!(table.get(both), Ok(Some(&Table(2))));
         assert_eq!(sparse.get(empty), Ok(None));
         assert_eq!(table.get(empty), Ok(None));
+        let wides = world.reader::<Wide>().expect("wide reader");
+        for id in [both, wide, other, wide, empty, both, other, both, wide] {
+            assert_eq!(table.get(id), world.get::<Table>(id));
+            assert_eq!(
+                wides.get(id).unwrap().map(|value| value.0),
+                world.get::<Wide>(id).unwrap().map(|value| value.0)
+            );
+        }
+        assert_eq!(table.get(wide), Ok(Some(&Table(4))));
         let tags = world.reader::<Tag>().unwrap();
         assert!(tags.get(both).unwrap().is_none());
         assert!(tags.get(empty).unwrap().is_none());

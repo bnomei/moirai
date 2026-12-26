@@ -253,13 +253,23 @@ impl ArchetypeStorage {
     }
 
     pub fn get_table<T: 'static>(&self, entity: EntityId, component_index: u32) -> Option<&T> {
-        let location = self.location(entity)?;
-        let archetype = location.archetype as usize;
-        let column = self.signatures[archetype].position(component_index)?;
-        let row = location.row() as usize;
-        self.columns[archetype][column]
-            .get_value(row)?
-            .downcast_ref::<T>()
+        let (archetype, row) = self.locate(entity.slot())?;
+        let column = self.column_of(archetype, component_index)?;
+        self.value_at((archetype, column), row)
+    }
+
+    pub(crate) fn column_of(&self, archetype: u32, component_index: u32) -> Option<u32> {
+        let column = self.signatures[archetype as usize].position(component_index)?;
+        Some(column as u32)
+    }
+
+    /// The value in a row of the given archetype and column, if the column holds `T`.
+    pub(crate) fn value_at<T: 'static>(&self, at: (u32, u32), row: usize) -> Option<&T> {
+        self.columns[at.0 as usize][at.1 as usize]
+            .as_any()
+            .downcast_ref::<TypedTableColumn<T>>()?
+            .values()
+            .get(row)
     }
 
     pub(crate) fn table_values<T: 'static>(&self, archetype: usize, index: u32) -> Option<&[T]> {
