@@ -20,12 +20,6 @@ use crate::storage::{table_column_factory, ArchetypeStorage, SparseStore, TableC
 use crate::world::{World, WorldError, WorldEvents, WorldOwner};
 
 type ResourceRegistrar = fn(&mut ResourceStore);
-type StateInstaller = Box<dyn FnOnce(&mut World) -> Result<(), WorldError>>;
-
-enum ResourceSeeder {
-    Value(Box<dyn Any>),
-    DeferredState(StateInstaller),
-}
 
 enum ComponentFactory {
     Sparse(fn() -> SparseStore),
@@ -34,7 +28,7 @@ enum ComponentFactory {
 
 struct ResourceSeed {
     type_id: TypeId,
-    seed: ResourceSeeder,
+    value: Box<dyn Any>,
 }
 
 fn map_lifecycle_registration_error(error: EventRegistrationError) -> RegistrationError {
@@ -161,7 +155,7 @@ impl WorldBuilder {
     ///
     /// Repeated seeds for the same resource type are last-call-wins.
     pub fn insert_resource<R: 'static>(&mut self, value: R) -> &mut Self {
-        self.replace_resource_seed::<R>(ResourceSeeder::Value(Box::new(value)));
+        self.replace_resource_seed::<R>(Box::new(value));
         self
     }
 
@@ -169,13 +163,7 @@ impl WorldBuilder {
     ///
     /// Repeated seeds for the same state type are last-call-wins.
     pub fn insert_state<S: Eq + 'static>(&mut self, initial: S) -> &mut Self {
-        self.replace_resource_seed::<State<S>>(ResourceSeeder::DeferredState(Box::new(
-            move |world| {
-                world.insert_resource(State::new(initial))?;
-                Ok(())
-            },
-        )));
-        self
+        self.insert_resource(State::new(initial))
     }
 
     /// Register manual or frame-scoped event channel `E`.
@@ -221,18 +209,13 @@ impl WorldBuilder {
             events,
         );
         for seed in self.resource_seeds {
-            match seed.seed {
-                ResourceSeeder::DeferredState(install) => install(&mut world)?,
-                ResourceSeeder::Value(value) => {
-                    // Registrars ran first; no scope or mutation can precede seeding.
-                    let index = world
-                        .resources
-                        .index_of(seed.type_id)
-                        .expect("registered seed");
-                    let tick = world.issue_change_tick()?;
-                    world.resources.seed_vacant_at(index, value, tick);
-                }
-            }
+            // Registrars ran first; no scope or mutation can precede seeding.
+            let index = world
+                .resources
+                .index_of(seed.type_id)
+                .expect("registered seed");
+            let tick = world.issue_change_tick()?;
+            world.resources.seed_vacant_at(index, seed.value, tick);
         }
         Ok(world)
     }
@@ -286,17 +269,17 @@ impl WorldBuilder {
         slots.push(Some(factory));
     }
 
-    fn replace_resource_seed<R: 'static>(&mut self, seed: ResourceSeeder) {
+    fn replace_resource_seed<R: 'static>(&mut self, value: Box<dyn Any>) {
         let type_id = TypeId::of::<R>();
         if let Some(existing) = self
             .resource_seeds
             .iter_mut()
             .find(|existing| existing.type_id == type_id)
         {
-            existing.seed = seed;
+            existing.value = value;
         } else {
             self.register_resource::<R>();
-            self.resource_seeds.push(ResourceSeed { type_id, seed });
+            self.resource_seeds.push(ResourceSeed { type_id, value });
         }
     }
 }
