@@ -67,7 +67,9 @@ impl World {
         };
         Ok(Reading {
             world,
-            plan: &world.resolved_plan_cache[&plan.fingerprint],
+            plan: world
+                .cached_plan(plan.fingerprint)
+                .expect("plan was just resolved"),
             since,
             captured_now,
             cursor: params.cursor,

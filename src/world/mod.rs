@@ -104,6 +104,8 @@ pub struct World {
     table_archetype_cache: Vec<(usize, Vec<usize>)>,
     query_resolve_scratch: RefCell<crate::world::query::plan_cache::QueryResolveScratch>,
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
+    /// The last plans with exact ids, oldest first.
+    exact_plans: VecDeque<Rc<crate::world::query::plan::ResolvedPlan>>,
 }
 
 /// The storage kind and registry index of a component.
@@ -184,6 +186,7 @@ impl World {
                 crate::world::query::plan_cache::QueryResolveScratch::default(),
             ),
             resolved_plan_cache: BTreeMap::new(),
+            exact_plans: VecDeque::new(),
         }
     }
 
