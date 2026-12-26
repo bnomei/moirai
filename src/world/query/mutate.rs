@@ -325,7 +325,7 @@ impl World {
         // The row count is unknown here, but no world holds more than u32::MAX entities.
         !self.mutation_poisoned
             && self.change_tick.can_advance_n(u32::MAX as usize)
-            && Settled::open(plan, queried, tables, true).is_none()
+            && Settled::nothing_open(plan, queried, tables)
     }
 
     /// Checks the registry's component type against `T`, which may have widened since preparation.

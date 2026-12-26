@@ -209,6 +209,16 @@ impl Settled {
         Some(settled.with_stores(plan))
     }
 
+    /// Whether every driver row with the `covered` components matches, in any window.
+    pub(crate) fn nothing_open(plan: &ResolvedPlan, covered: [usize; 2], tables: bool) -> bool {
+        let settled = Self {
+            covered: covered.map(|index| index as u32),
+            tables,
+            ..Self::NOTHING
+        };
+        !plan.windowed() && settled.settles_all(plan)
+    }
+
     /// Whether a row inside the change window matches.
     pub(crate) fn only_window(&self) -> bool {
         self.tables && self.masked && self.stores.is_any()
