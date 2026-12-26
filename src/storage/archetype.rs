@@ -518,13 +518,26 @@ impl ArchetypeStorage {
             .sum()
     }
 
-    /// Row slots of archetypes satisfying all table terms; sparse terms are checked elsewhere.
-    pub(crate) fn runs<'a>(&'a self, terms: &'a [Term]) -> impl Iterator<Item = &'a [u32]> {
+    /// Archetypes satisfying all table terms, with their row slots; sparse terms are checked
+    /// elsewhere.
+    pub(crate) fn runs<'a>(
+        &'a self,
+        terms: &'a [Term],
+    ) -> impl Iterator<Item = (usize, &'a [u32])> {
         self.signatures
             .iter()
             .zip(&self.entity_slots)
-            .filter(move |(signature, _)| signature.satisfies(terms))
-            .map(|(_, slots)| slots.as_slice())
+            .enumerate()
+            .filter(move |(_, (signature, _))| signature.satisfies(terms))
+            .map(|(archetype, (_, slots))| (archetype, slots.as_slice()))
+    }
+
+    /// Added or changed ticks of one column, by row, or none when the table lacks it.
+    pub(crate) fn run_ticks(&self, archetype: usize, component: u32, added: bool) -> &[u64] {
+        match self.signatures[archetype].position(component) {
+            Some(column) => self.columns[archetype][column].ticks(added),
+            None => &[],
+        }
     }
 
     /// [`Self::runs`] with the columns of each archetype.

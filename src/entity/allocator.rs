@@ -24,8 +24,7 @@ pub(crate) struct EntityAllocator {
     owner: u32,
     generations: Vec<u32>,
     states: Vec<SlotState>,
-    /// Conservative sparse-store membership for each slot, including tags. Bits survive
-    /// component removal and are cleared only when the slot is recycled or retired.
+    /// Sparse-store membership for each slot, including tags.
     stores: Vec<StoreSet>,
     free: Vec<u32>,
     next: u32,
@@ -192,16 +191,22 @@ impl EntityAllocator {
         (slot, INITIAL_GENERATION)
     }
 
-    /// Records a candidate sparse store for a validated entity in this allocator.
+    /// Records a new row in a sparse store for a validated entity in this allocator.
     ///
     /// Every new sparse value or tag must be recorded before lifecycle notification or any
-    /// user destructor can unwind. Removal need not clear the bit: membership is conservative.
+    /// user destructor can unwind.
     pub(crate) fn note_store(&mut self, id: EntityId, index: usize) {
         self.stores[id.slot() as usize].insert(index);
     }
 
-    /// Candidate sparse stores for a validated entity; callers must check actual membership.
-    /// Table membership is tracked separately by archetype location.
+    /// Records that a sparse store no longer has a row for a validated entity. Queries trust
+    /// this, so it must happen before the removed value's destructor can unwind.
+    pub(crate) fn forget_store(&mut self, id: EntityId, index: usize) {
+        self.stores[id.slot() as usize].remove(index);
+    }
+
+    /// Sparse stores of a validated entity. Table membership is tracked by archetype location.
+    #[inline]
     pub(crate) fn stores(&self, id: EntityId) -> StoreSet {
         self.stores[id.slot() as usize]
     }

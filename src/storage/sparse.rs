@@ -76,6 +76,13 @@ impl<T> SparseSet<T> {
         (index != NO_ROW).then_some(index as usize)
     }
 
+    /// The row of every slot, past the end for absent ones, and the added or changed tick of
+    /// every row.
+    pub(crate) fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
+        let ticks = if added { &self.added } else { &self.changed };
+        (&self.sparse, ticks)
+    }
+
     pub fn added_tick(&self, index: usize) -> Option<ChangeTick> {
         self.added.get(index).copied().map(ChangeTick::from_raw)
     }

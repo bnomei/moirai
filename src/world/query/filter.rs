@@ -2,6 +2,7 @@
 
 use crate::entity::EntityId;
 use crate::query::{ExactIdPolicy, QueryError};
+use crate::storage::StoreFilter;
 use crate::time::ChangeTick;
 use crate::world::World;
 
@@ -10,15 +11,153 @@ use super::plan::{ResolvedPlan, Term, TraversalSource};
 /// Change window `(since, now]` for a plan's added/changed filters.
 pub(crate) type Window = (ChangeTick, ChangeTick);
 
-/// Structural checks guaranteed by the driver, materialized membership, or subsequent fetches.
+/// Candidates of one run, in the order they are visited.
+#[derive(Clone, Copy)]
+pub(crate) enum Rows<'w> {
+    /// Rows of one table or sparse store, whose entities are live.
+    Slots(&'w [u32]),
+    /// Materialized ids, known to be live.
+    Live(&'w [EntityId]),
+    /// Ids from the caller.
+    Exact(&'w [EntityId]),
+}
+
+#[inline(always)]
+fn inside(tick: u64, (since, captured_now): &Window) -> bool {
+    tick > since.raw() && tick <= captured_now.raw()
+}
+
+/// Where a run finds the tick that decides its plan's change window.
+#[derive(Clone, Copy)]
+pub(crate) enum WindowTicks<'w> {
+    /// Each row needs the full temporal test, if any.
+    Unknown,
+    /// By row of the run.
+    Run(&'w [u64]),
+    /// By row of a sparse store, which the entity slot leads to.
+    Sparse(&'w [u32], &'w [u64]),
+    /// In the added or changed column of a component, in the table of the entity's archetype.
+    Table { index: u32, added: bool },
+}
+
+impl World {
+    /// Finds the ticks for the only added/changed filter of a plan. `archetype` is the table whose
+    /// rows are visited, if any.
+    pub(crate) fn window_ticks(
+        &self,
+        plan: &ResolvedPlan,
+        rows: Rows<'_>,
+        archetype: Option<usize>,
+    ) -> WindowTicks<'_> {
+        let (index, added) = match (&plan.added_indices[..], &plan.changed_indices[..]) {
+            (&[index], []) => (index, true),
+            ([], &[index]) => (index, false),
+            _ => return WindowTicks::Unknown,
+        };
+        if matches!(rows, Rows::Exact(_)) {
+            return WindowTicks::Unknown;
+        }
+        let component = index as u32;
+        match (self.registry.entry_is_table(index), archetype) {
+            (true, Some(at)) => WindowTicks::Run(self.archetypes.run_ticks(at, component, added)),
+            (true, None) => WindowTicks::Table {
+                index: component,
+                added,
+            },
+            (false, _) => {
+                let (by_slot, ticks) = self.sparse_stores[index].ticks(added);
+                let drives = matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index);
+                if drives && matches!(rows, Rows::Slots(_)) {
+                    WindowTicks::Run(ticks)
+                } else {
+                    WindowTicks::Sparse(by_slot, ticks)
+                }
+            }
+        }
+    }
+
+    /// The first row at or after `from` whose tick lies in the window, or the end of the run.
+    /// Changed rows tend to come in stretches, so the first is tested without a call.
+    #[inline(always)]
+    pub(crate) fn next_in_window(
+        &self,
+        ticks: WindowTicks<'_>,
+        rows: Rows<'_>,
+        from: usize,
+        window: &Window,
+    ) -> usize {
+        match ticks {
+            WindowTicks::Run(run) if run.get(from).is_some_and(|&tick| inside(tick, window)) => {
+                from
+            }
+            _ => self.search_window(ticks, rows, from, window),
+        }
+    }
+
+    #[inline(never)]
+    fn search_window(
+        &self,
+        ticks: WindowTicks<'_>,
+        rows: Rows<'_>,
+        from: usize,
+        window: &Window,
+    ) -> usize {
+        let inside = |&tick: &u64| inside(tick, window);
+        let (skipped, len) = match ticks {
+            WindowTicks::Unknown => (Some(0), 0),
+            WindowTicks::Run(ticks) => (ticks[from..].iter().position(inside), ticks.len()),
+            WindowTicks::Sparse(by_slot, ticks) => rows.find(from, |slot| {
+                // An absent row is past the end of the ticks.
+                let row = by_slot.get(slot as usize);
+                row.and_then(|&row| ticks.get(row as usize))
+                    .is_some_and(inside)
+            }),
+            WindowTicks::Table { index, added } => {
+                let mut run = (u32::MAX, &[][..]);
+                rows.find(from, |slot| {
+                    let Some((archetype, row)) = self.table_location(slot) else {
+                        return false;
+                    };
+                    if archetype != run.0 {
+                        let ticks = self.archetypes.run_ticks(archetype as usize, index, added);
+                        run = (archetype, ticks);
+                    }
+                    run.1.get(row).is_some_and(inside)
+                })
+            }
+        };
+        skipped.map_or(len, |skipped| from + skipped)
+    }
+}
+
+impl Rows<'_> {
+    /// Rows skipped from `from` to the first slot that passes, and the length of the run.
+    #[inline(always)]
+    fn find(self, from: usize, mut passes: impl FnMut(u32) -> bool) -> (Option<usize>, usize) {
+        match self {
+            Self::Slots(slots) => (
+                slots[from..].iter().position(|&slot| passes(slot)),
+                slots.len(),
+            ),
+            Self::Live(ids) | Self::Exact(ids) => (
+                ids[from..].iter().position(|id| passes(id.slot())),
+                ids.len(),
+            ),
+        }
+    }
+}
+
+/// How the structural terms of a plan are decided for the rows of one traversal.
 #[derive(Clone, Copy)]
 pub(crate) struct Settled {
     /// Required components present on every row, or fetched right after the filter.
     covered: [u32; 2],
     /// Rows come from archetypes that already satisfy every table term.
     tables: bool,
-    /// Every structural term is settled, so only the change window is left.
+    /// No term is left to look up once `stores` passes.
     terms: bool,
+    /// Sparse terms, decided together from the entity's store set.
+    stores: StoreFilter,
 }
 
 impl Settled {
@@ -27,6 +166,7 @@ impl Settled {
         covered: [u32::MAX; 2],
         tables: false,
         terms: false,
+        stores: StoreFilter::ANY,
     };
 
     /// For ids that passed every structural term when they were collected.
@@ -47,10 +187,18 @@ impl Settled {
         let settled = Self {
             covered: covered.map(|index| index as u32),
             tables,
-            terms: false,
+            ..Self::NOTHING
         };
-        let windowed = temporal && plan.windowed();
-        (windowed || !settled.settles_all(plan)).then_some(settled)
+        if settled.settles_all(plan) {
+            return (temporal && plan.windowed()).then_some(Self::TERMS);
+        }
+        Some(settled.with_stores(plan))
+    }
+
+    /// Whether a row inside the change window matches.
+    #[inline(always)]
+    pub(crate) fn only_window(&self) -> bool {
+        self.terms && self.stores.is_any()
     }
 
     /// Kept out of [`Self::open`], so its answer never passes through memory. An iterator that
@@ -60,7 +208,17 @@ impl Settled {
         plan.terms.iter().all(|term| self.settles(term))
     }
 
-    fn settles(self, term: &Term) -> bool {
+    #[inline(never)]
+    fn with_stores(mut self, plan: &ResolvedPlan) -> Self {
+        self.terms = true;
+        for term in &plan.terms {
+            self.terms &= self.settles(term)
+                || !term.table && self.stores.add(term.index as usize, term.wanted);
+        }
+        self
+    }
+
+    fn settles(&self, term: &Term) -> bool {
         self.tables && term.table || term.wanted && self.covered.contains(&term.index)
     }
 }
@@ -84,8 +242,9 @@ pub(crate) fn row_matches(
     window: Option<Window>,
 ) -> bool {
     let mut terms = plan.terms.iter();
-    (settled.terms
-        || terms.all(|term| settled.settles(term) || world.entity_satisfies(entity, term)))
+    settled.stores.passes(world.allocator.stores(entity))
+        && (settled.terms
+            || terms.all(|term| settled.settles(term) || world.entity_satisfies(entity, term)))
         && window.map_or(true, |(since, captured_now)| {
             entity_matches_temporal(world, entity, plan, since, captured_now)
         })
@@ -99,9 +258,9 @@ pub(crate) fn polled_row_matches(
     entity: EntityId,
     plan: &ResolvedPlan,
     settled: &Settled,
-    window: &Window,
+    window: Option<&Window>,
 ) -> bool {
-    row_matches(world, entity, plan, *settled, Some(*window))
+    row_matches(world, entity, plan, *settled, window.copied())
 }
 
 pub(crate) fn entity_matches(
@@ -185,10 +344,7 @@ pub(crate) fn validate_exact_availability(
 }
 
 fn tick_in_window(tick: Option<ChangeTick>, since: ChangeTick, captured_now: ChangeTick) -> bool {
-    let Some(tick) = tick else {
-        return false;
-    };
-    tick > since && tick <= captured_now
+    tick.is_some_and(|tick| inside(tick.raw(), &(since, captured_now)))
 }
 
 #[cfg(test)]
@@ -366,11 +522,13 @@ mod tests {
             covered: [marker as u32, other as u32],
             tables: false,
             terms: false,
+            stores: StoreFilter::ANY,
         };
         let marker_only = Settled {
             covered: [marker as u32; 2],
             tables: false,
             terms: false,
+            stores: StoreFilter::ANY,
         };
         let mut plan = sparse_plan(marker);
         assert!(Settled::open(&plan, [marker; 2], false, true).is_none());

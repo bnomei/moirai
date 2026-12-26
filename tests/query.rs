@@ -1765,3 +1765,195 @@ fn delta_membership_refreshes_after_topology_change() {
         0
     );
 }
+
+#[test]
+fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
+    struct Slowed(#[allow(dead_code)] i32);
+    struct Late(#[allow(dead_code)] i32);
+
+    // Padding moves the last components past the stores that are tracked one by one.
+    for (padding, table) in [(0, false), (0, true), (70, false), (70, true)] {
+        let storage = || match table {
+            true => ComponentOptions::table(),
+            false => ComponentOptions::sparse(),
+        };
+        let mut builder = WorldBuilder::new();
+        builder
+            .register_component::<Position>(ComponentOptions::sparse())
+            .unwrap();
+        for index in 0..padding {
+            builder.register_tag(&format!("padding {index}")).unwrap();
+        }
+        builder.register_component::<TablePos>(storage()).unwrap();
+        builder.register_component::<Slowed>(storage()).unwrap();
+        builder
+            .register_component::<Late>(ComponentOptions::sparse())
+            .unwrap();
+        let player = builder
+            .register_component::<Player>(ComponentOptions::tag())
+            .unwrap();
+        let mut world = builder.build().unwrap();
+        let mut ids = Vec::new();
+        for index in 0..24 {
+            let id = world
+                .spawn_bundle((Position(index), TablePos(index)))
+                .unwrap();
+            ids.push(id);
+        }
+
+        let filtered = || {
+            QuerySpec::new()
+                .without::<Slowed>()
+                .with::<Late>()
+                .with_tag::<Player>()
+        };
+        let changed = || QuerySpec::new().without::<Slowed>().changed::<TablePos>();
+        let added = || QuerySpec::new().added::<Slowed>();
+        let mut filters = Vec::new();
+        let mut windows = Vec::new();
+        for policy in [
+            QueryPolicy::Prepared,
+            QueryPolicy::Membership,
+            QueryPolicy::DeltaMembership,
+            QueryPolicy::Result,
+        ] {
+            filters.push(
+                world
+                    .prepare_query2::<Position, TablePos>(filtered(), policy)
+                    .unwrap(),
+            );
+            if policy != QueryPolicy::Result {
+                let changes = world
+                    .prepare_query2::<Position, TablePos>(changed(), policy)
+                    .unwrap();
+                let driver = world.prepare_query1::<TablePos>(changed(), policy).unwrap();
+                let additions = world.prepare_query1::<Position>(added(), policy).unwrap();
+                windows.push((changes, driver, additions));
+            }
+        }
+
+        for step in 0..60_usize {
+            let since = world.change_tick();
+            let mut touched = Vec::new();
+            let mut slowed = Vec::new();
+            for (index, &id) in ids.iter().enumerate() {
+                match (index * 7 + step * 5) % 11 {
+                    0 if world.get::<Slowed>(id).unwrap().is_none() => {
+                        world.insert(id, Slowed(1)).unwrap();
+                        slowed.push(id);
+                    }
+                    0 => drop(world.remove::<Slowed>(id).unwrap()),
+                    1 => drop(world.insert(id, Late(1)).unwrap()),
+                    2 => drop(world.remove::<Late>(id).unwrap()),
+                    3 => drop(world.add_tag(id, &player).unwrap()),
+                    4 => {
+                        world.commands().unwrap().remove::<Player>(id).unwrap();
+                        world.flush().unwrap();
+                    }
+                    5 => {
+                        world.get_mut::<TablePos>(id).unwrap().unwrap().0 += 1;
+                        touched.push(id);
+                    }
+                    _ => {}
+                }
+            }
+            let sorted = |mut found: Vec<_>| {
+                found.sort();
+                found
+            };
+            let free = |world: &World, id| world.get::<Slowed>(id).unwrap().is_none();
+            let expected: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    free(&world, id)
+                        && world.get::<Late>(id).unwrap().is_some()
+                        && world.has_tag(id, &player).unwrap()
+                })
+                .collect();
+            for query in &mut filters {
+                let read = query.iter(&mut world, QueryWindow::All).unwrap();
+                assert_eq!(sorted(read.map(|(id, ..)| id).collect()), expected);
+                let mut written = Vec::new();
+                query
+                    .for_each_mut_read(&mut world, QueryWindow::All, |id, _, _| {
+                        written.push(id);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(sorted(written), expected);
+            }
+
+            touched.retain(|&id| free(&world, id));
+            let window = || QueryWindow::Since(since);
+            for (changes, driver, additions) in &mut windows {
+                let read = changes.iter(&mut world, window()).unwrap();
+                assert_eq!(sorted(read.map(|(id, ..)| id).collect()), touched);
+                let mut polled = Vec::new();
+                for (id, _) in driver.iter(&mut world, window()).unwrap() {
+                    polled.push(id);
+                }
+                assert_eq!(sorted(polled), touched);
+                let read = additions.iter(&mut world, window()).unwrap();
+                assert_eq!(sorted(read.map(|(id, _)| id).collect()), slowed);
+                let mut written = Vec::new();
+                additions
+                    .for_each_mut(&mut world, window(), |id, _| {
+                        written.push(id);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(sorted(written), slowed);
+            }
+        }
+    }
+}
+
+#[test]
+fn filters_match_storage_after_a_destructor_panics() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    struct Bomb(bool);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            assert!(!core::mem::take(&mut self.0), "bomb");
+        }
+    }
+
+    for deferred in [false, true] {
+        let mut builder = WorldBuilder::new();
+        builder
+            .register_component::<Bomb>(ComponentOptions::sparse())
+            .unwrap();
+        builder
+            .register_component::<Position>(ComponentOptions::sparse())
+            .unwrap();
+        let mut world = builder.build().unwrap();
+        let id = world.spawn_bundle((Bomb(true), Position(1))).unwrap();
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            if deferred {
+                world.commands().unwrap().remove::<Bomb>(id).unwrap();
+                world.flush().unwrap();
+            } else {
+                world.despawn(id).unwrap();
+            }
+        }));
+        assert!(failed.is_err());
+        assert!(world.get::<Bomb>(id).unwrap().is_none());
+
+        for policy in [QueryPolicy::Prepared, QueryPolicy::Membership] {
+            for (spec, found) in [
+                (QuerySpec::new().without::<Bomb>(), 1),
+                (QuerySpec::new().with::<Bomb>(), 0),
+            ] {
+                let mut query = world.prepare_query1::<Position>(spec, policy).unwrap();
+                assert_eq!(
+                    query.iter(&mut world, QueryWindow::All).unwrap().count(),
+                    found
+                );
+            }
+        }
+        world.despawn(id).unwrap();
+        assert_eq!(world.entity_ids().count(), 0);
+    }
+}

@@ -18,7 +18,7 @@ use crate::hash::FnvHasher;
 use crate::query::{QueryCursor, QueryError};
 use crate::storage::TypedSparseStorage;
 use crate::time::ChangeTick;
-use crate::world::query::filter::{polled_row_matches, Settled, Window};
+use crate::world::query::filter::{polled_row_matches, Rows, Settled, Window, WindowTicks};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::World;
 
@@ -30,17 +30,6 @@ pub struct Query1<'w, 'c, T: 'static> {
 /// Lazy read iterator over two component types and their resolved query plan.
 pub struct Query2<'w, 'c, A: 'static, B: 'static> {
     walk: Walk<'w, 'c, (Column<'w, A>, Column<'w, B>)>,
-}
-
-/// Candidates of the current run, in the order they are yielded.
-#[derive(Clone, Copy)]
-enum Rows<'w> {
-    /// Rows of one table or sparse store, whose entities are live.
-    Slots(&'w [u32]),
-    /// Materialized ids, known to be live.
-    Live(&'w [EntityId]),
-    /// Ids from the caller.
-    Exact(&'w [EntityId]),
 }
 
 impl Rows<'_> {
@@ -189,6 +178,13 @@ impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) 
     }
 }
 
+/// The tests left for each candidate, and the ticks that can rule out rows of the current run first.
+/// Kept together so that a walk with nothing to test does not have to fill them in.
+struct Open<'w> {
+    settled: Settled,
+    ticks: WindowTicks<'w>,
+}
+
 /// A traversal in progress: the current run of candidates and the tables still to visit.
 struct Walk<'w, 'c, C> {
     world: &'w World,
@@ -196,7 +192,7 @@ struct Walk<'w, 'c, C> {
     window: Window,
     cursor: Option<&'c mut QueryCursor>,
     /// What each candidate still has to pass, if anything.
-    open: Option<Settled>,
+    open: Option<Open<'w>>,
     rows: Rows<'w>,
     row: usize,
     archetypes: &'w [usize],
@@ -280,6 +276,10 @@ impl<'w, 'c> Reading<'w, 'c> {
         };
         let columns = columns(&self, empty);
         let archetypes = self.table_archetypes.filter(|_| !empty);
+        let open = open.map(|settled| Open {
+            settled,
+            ticks: world.window_ticks(plan, rows, None),
+        });
         Ok(Walk {
             world,
             plan,
@@ -301,25 +301,47 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         if self.bound.is_some_and(|bound| bound != C::type_key()) {
             self.rows = Rows::Live(&[]);
             self.row = 0;
+            self.open = None;
             self.archetypes = &[];
             self.bound = None;
         }
     }
 
-    #[inline(always)]
-    fn passes(&self, entity: EntityId) -> bool {
-        self.open.as_ref().map_or(true, |settled| {
-            polled_row_matches(self.world, entity, self.plan, settled, &self.window)
-        })
-    }
-
-    /// Tests the next candidate of the current run, or returns `None` at its end.
+    /// Reads the next candidate of the current run, or returns `None` at its end. Candidates still
+    /// have to pass `open`, and rows without every component yield nothing.
     #[inline(always)]
     fn step(&mut self) -> Option<Option<(EntityId, C::Item)>> {
         let row = self.row;
         let entity = self.rows.entity(self.world, row)?;
         self.row = row + 1;
-        if !self.rows.is_live(self.world, entity) || !self.passes(entity) {
+        if !self.rows.is_live(self.world, entity) {
+            return Some(None);
+        }
+        let item = self.columns.get(self.world, row, entity.slot());
+        Some(item.map(|item| (entity, item)))
+    }
+
+    /// [`Self::step`] to a candidate that passes `open`. Known ticks decide the change window for a
+    /// stretch of rows at once.
+    #[inline(always)]
+    fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
+        let Some(Open { settled, ticks }) = &self.open else {
+            return self.step();
+        };
+        let mut window = Some(&self.window);
+        if !matches!(ticks, WindowTicks::Unknown) {
+            self.row = self
+                .world
+                .next_in_window(*ticks, self.rows, self.row, &self.window);
+            window = None;
+        }
+        let row = self.row;
+        let entity = self.rows.entity(self.world, row)?;
+        let passes = self.rows.is_live(self.world, entity)
+            && (window.is_none() && settled.only_window()
+                || polled_row_matches(self.world, entity, self.plan, settled, window));
+        self.row = row + 1;
+        if !passes {
             return Some(None);
         }
         let item = self.columns.get(self.world, row, entity.slot());
@@ -339,6 +361,11 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
             self.archetypes = rest;
             self.rows = Rows::Slots(slots);
             self.row = 0;
+            if let Some(open) = &mut self.open {
+                open.ticks = self
+                    .world
+                    .window_ticks(self.plan, self.rows, Some(archetype));
+            }
             self.columns.enter(self.world, archetype);
             return true;
         }
@@ -348,23 +375,33 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         false
     }
 
-    /// Most candidates match, so the first is tested without entering a loop: the setup that a
-    /// loop moves ahead of itself would cost more than the test.
+    /// Most candidates match when nothing is left to test, so the first is read without entering a
+    /// loop: the setup that a loop moves ahead of itself would cost more than the read.
     #[inline(always)]
     fn next(&mut self) -> Option<(EntityId, C::Item)> {
         self.stop_if_widened();
-        match self.step() {
-            Some(Some(found)) => Some(found),
-            _ => self.search(),
+        if self.open.is_none() {
+            if let Some(Some(found)) = self.step() {
+                return Some(found);
+            }
         }
+        self.search()
     }
 
     #[inline(never)]
     fn search(&mut self) -> Option<(EntityId, C::Item)> {
         loop {
-            while let Some(tested) = self.step() {
-                if tested.is_some() {
-                    return tested;
+            if self.open.is_some() {
+                while let Some(tested) = self.step_open() {
+                    if tested.is_some() {
+                        return tested;
+                    }
+                }
+            } else {
+                while let Some(tested) = self.step() {
+                    if tested.is_some() {
+                        return tested;
+                    }
                 }
             }
             if !self.next_run() {
@@ -396,7 +433,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
     ) -> Acc {
         if self.open.is_some() {
-            while let Some(tested) = self.step() {
+            while let Some(tested) = self.step_open() {
                 if let Some((entity, item)) = tested {
                     acc = f(acc, entity, item);
                 }

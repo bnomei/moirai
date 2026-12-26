@@ -11,7 +11,8 @@ use crate::time::ChangeTick;
 use crate::world::World;
 
 use super::filter::{
-    entity_matches_structural, entity_matches_temporal, row_matches, Settled, Window,
+    entity_matches_structural, entity_matches_temporal, row_matches, Rows, Settled, Window,
+    WindowTicks,
 };
 use super::plan::{ResolvedPlan, TraversalSource};
 
@@ -61,6 +62,7 @@ fn collect_rows(
     window: Option<Window>,
     out: &mut Vec<EntityId>,
 ) {
+    let window = window.filter(|_| plan.windowed());
     match &plan.traversal {
         TraversalSource::All => out.extend(
             world
@@ -70,13 +72,13 @@ fn collect_rows(
         &TraversalSource::Sparse { component_index } => {
             if let Some(slots) = world.sparse_dense_slots(component_index) {
                 let open = Settled::open(plan, [component_index; 2], false, window.is_some());
-                collect_run(world, plan, slots, open, window, out);
+                collect_run(world, plan, None, slots, open, window, out);
             }
         }
         &TraversalSource::Table { component_index } => {
             let open = Settled::open(plan, [component_index; 2], true, window.is_some());
-            for slots in world.archetypes.runs(&plan.terms) {
-                collect_run(world, plan, slots, open, window, out);
+            for (archetype, slots) in world.archetypes.runs(&plan.terms) {
+                collect_run(world, plan, Some(archetype), slots, open, window, out);
             }
         }
         TraversalSource::Exact { ids } => {
@@ -94,11 +96,29 @@ fn collect_rows(
 fn collect_run(
     world: &World,
     plan: &ResolvedPlan,
+    archetype: Option<usize>,
     slots: &[u32],
     open: Option<Settled>,
     window: Option<Window>,
     out: &mut Vec<EntityId>,
 ) {
+    if let Some(window) = &window {
+        let rows = Rows::Slots(slots);
+        let ticks = world.window_ticks(plan, rows, archetype);
+        if !matches!(ticks, WindowTicks::Unknown) {
+            let mut row = world.next_in_window(ticks, rows, 0, window);
+            while let Some(&slot) = slots.get(row) {
+                let entity = world.allocator.row_entity(slot);
+                if open.map_or(true, |settled| {
+                    row_matches(world, entity, plan, settled, None)
+                }) {
+                    out.push(entity);
+                }
+                row = world.next_in_window(ticks, rows, row + 1, window);
+            }
+            return;
+        }
+    }
     for entity in slots.iter().map(|&slot| world.allocator.row_entity(slot)) {
         if open.map_or(true, |settled| {
             row_matches(world, entity, plan, settled, window)

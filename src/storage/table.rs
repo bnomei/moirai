@@ -23,6 +23,8 @@ pub(crate) trait ErasedTableColumn: Any {
     fn mark_changed(&mut self, row: usize, tick: ChangeTick);
     fn added_tick(&self, row: usize) -> Option<ChangeTick>;
     fn changed_tick(&self, row: usize) -> Option<ChangeTick>;
+    /// The added or changed tick of every row.
+    fn ticks(&self, added: bool) -> &[u64];
 }
 
 /// Dense component column inside one archetype table.
@@ -160,6 +162,14 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
 
     fn changed_tick(&self, row: usize) -> Option<ChangeTick> {
         self.changed.get(row).copied().map(ChangeTick::from_raw)
+    }
+
+    fn ticks(&self, added: bool) -> &[u64] {
+        if added {
+            &self.added
+        } else {
+            &self.changed
+        }
     }
 }
 

@@ -20,7 +20,9 @@ use crate::world::World;
 use super::collect::{
     collect_query1_entities, collect_query1_entities_into, collect_query2_entities,
 };
-use super::filter::{entity_matches, entity_matches_temporal, validate_exact_ids, Settled};
+use super::filter::{
+    entity_matches, entity_matches_temporal, validate_exact_ids, Rows, Settled, WindowTicks,
+};
 use super::plan::{ResolvedPlan, TraversalSource};
 
 const CHECKED: &str = "the caller checked every type";
@@ -474,11 +476,17 @@ impl World {
             return PreparedCandidates::Borrowed(ids);
         }
         scratch.clear();
-        scratch.extend(
-            ids.iter()
-                .copied()
-                .filter(|&entity| entity_matches_temporal(self, entity, plan, since, captured_now)),
-        );
+        let (rows, window) = (Rows::Live(ids), (since, captured_now));
+        let ticks = self.window_ticks(plan, rows, None);
+        let mut row = self.next_in_window(ticks, rows, 0, &window);
+        while let Some(&entity) = ids.get(row) {
+            if !matches!(ticks, WindowTicks::Unknown)
+                || entity_matches_temporal(self, entity, plan, since, captured_now)
+            {
+                scratch.push(entity);
+            }
+            row = self.next_in_window(ticks, rows, row + 1, &window);
+        }
         PreparedCandidates::Scratch(scratch)
     }
 

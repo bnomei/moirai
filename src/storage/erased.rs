@@ -20,6 +20,8 @@ pub(crate) trait ErasedSparseStorage {
     fn added_tick(&self, entity: EntityId) -> Option<ChangeTick>;
     fn changed_tick(&self, entity: EntityId) -> Option<ChangeTick>;
     fn dense_slots(&self) -> &[u32];
+    /// The dense row of every slot, and the added or changed tick of every dense row.
+    fn ticks(&self, added: bool) -> (&[u32], &[u64]);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -109,6 +111,10 @@ impl<T: 'static> ErasedSparseStorage for TypedSparseStorage<T> {
         self.set.dense_slots()
     }
 
+    fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
+        self.set.ticks(added)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -194,6 +200,12 @@ impl ErasedSparseStorage for TagSparseStorage {
         TagSparseStorage::dense_slots(self)
     }
 
+    fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
+        self.set
+            .as_deref()
+            .map_or((&[], &[]), |set| set.ticks(added))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -203,11 +215,10 @@ impl ErasedSparseStorage for TagSparseStorage {
     }
 }
 
-/// Conservative candidate sparse-store indices for one entity slot, including tags.
-/// Low indices have individual bits; all indices at or above the final bit share that bit.
-/// Insertions must be recorded, but removals leave bits set until allocator slot recycling.
-/// Candidates can therefore include absent components and unrelated high-index stores;
-/// callers must consult actual store membership before emitting lifecycle notifications.
+/// Sparse stores, including tags, that hold a row for one entity slot.
+/// Low indices have individual bits, which match store membership exactly: every insertion and
+/// removal is recorded. All indices at or above the final bit share that bit, which stays set
+/// until the slot is recycled and names stores that may hold a row.
 #[derive(Clone, Copy)]
 pub(crate) struct StoreSet(usize);
 
@@ -217,6 +228,18 @@ impl StoreSet {
 
     pub fn insert(&mut self, index: usize) {
         self.0 |= 1 << index.min(Self::SHARED);
+    }
+
+    /// Records a removal. The shared bit stays, as other stores may rely on it.
+    pub fn remove(&mut self, index: usize) {
+        if index < Self::SHARED {
+            self.0 &= !(1 << index);
+        }
+    }
+
+    /// Membership in one store, or `None` when it only has the shared bit.
+    pub fn contains(self, index: usize) -> Option<bool> {
+        (index < Self::SHARED).then_some(self.0 >> (index % usize::BITS as usize) & 1 != 0)
     }
 
     /// Candidate indices below the store count `len`, in ascending order, without duplicates.
@@ -229,6 +252,37 @@ impl StoreSet {
             next = index + 1;
             (rest != 0 && index < len).then_some(index)
         })
+    }
+}
+
+/// Sparse membership that a query requires or excludes, tested with one comparison per entity.
+#[derive(Clone, Copy)]
+pub(crate) struct StoreFilter {
+    mask: usize,
+    wanted: usize,
+}
+
+impl StoreFilter {
+    pub const ANY: Self = Self { mask: 0, wanted: 0 };
+
+    /// Adds one store. Returns `false` when it has no bit of its own to test.
+    pub fn add(&mut self, index: usize, wanted: bool) -> bool {
+        if index >= StoreSet::SHARED {
+            return false;
+        }
+        self.mask |= 1 << index;
+        self.wanted |= usize::from(wanted) << index;
+        true
+    }
+
+    #[inline(always)]
+    pub fn is_any(&self) -> bool {
+        self.mask == 0
+    }
+
+    #[inline(always)]
+    pub fn passes(self, stores: StoreSet) -> bool {
+        stores.0 & self.mask == self.wanted
     }
 }
 
@@ -338,6 +392,14 @@ impl SparseStore {
             Self::Empty => &[],
         }
     }
+
+    pub(crate) fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
+        match self {
+            Self::Tag(store) => store.ticks(added),
+            Self::Erased(store) => store.ticks(added),
+            Self::Empty => (&[], &[]),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +450,7 @@ mod tests {
         assert!(store.as_erased_mut().is_none());
         assert!(store.sparse_added_tick(entity(0)).is_none());
         assert!(store.sparse_changed_tick(entity(0)).is_none());
+        assert_eq!(store.ticks(false), (&[][..], &[][..]));
     }
 
     #[test]
@@ -454,6 +517,7 @@ mod tests {
         }
         assert!(store.as_erased_mut().is_none());
         assert_eq!(store.dense_slots(), &[2]);
+        assert_eq!(store.ticks(true).1, &[tick.raw()]);
         store.remove_entity(entity(2));
         assert_eq!(store.len(), 0);
         assert!(!store.tag().expect("tag view").contains(entity(2)));

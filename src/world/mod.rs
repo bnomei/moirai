@@ -614,6 +614,7 @@ impl World {
             return Ok(removed);
         }
         let removed = self.sparse_store_mut::<T>(component_id)?.remove(entity);
+        self.allocator.forget_store(entity, index);
         self.emit_component_removed_if(removed.is_some(), entity, index)?;
         Ok(removed)
     }
@@ -676,9 +677,13 @@ impl World {
         let present = if term.table {
             self.archetypes.has_component(entity, term.index)
         } else {
-            self.sparse_stores
-                .get(term.index as usize)
-                .is_some_and(|store| store.contains_entity(entity))
+            let index = term.index as usize;
+            let known = self.allocator.stores(entity).contains(index);
+            known.unwrap_or_else(|| {
+                self.sparse_stores
+                    .get(index)
+                    .is_some_and(|store| store.contains_entity(entity))
+            })
         };
         present == term.wanted
     }
@@ -695,16 +700,10 @@ impl World {
         entity: EntityId,
         index: usize,
     ) -> Option<ChangeTick> {
-        let component_id = ComponentId::new(self.owner.clone(), index as u32);
-        if self.is_tag_component(&component_id) {
-            return self.tag_store(index).added_tick(entity);
-        }
-        if self.registry.is_table_component(&component_id) {
+        if self.registry.entry_is_table(index) {
             return self.archetypes.table_added_tick(entity, index as u32);
         }
-        self.sparse_stores
-            .get(index)
-            .and_then(|store| store.sparse_added_tick(entity))
+        self.sparse_stores.get(index)?.sparse_added_tick(entity)
     }
 
     pub(crate) fn component_changed_tick(
@@ -712,16 +711,10 @@ impl World {
         entity: EntityId,
         index: usize,
     ) -> Option<ChangeTick> {
-        let component_id = ComponentId::new(self.owner.clone(), index as u32);
-        if self.is_tag_component(&component_id) {
-            return self.tag_store(index).changed_tick(entity);
-        }
-        if self.registry.is_table_component(&component_id) {
+        if self.registry.entry_is_table(index) {
             return self.archetypes.table_changed_tick(entity, index as u32);
         }
-        self.sparse_stores
-            .get(index)
-            .and_then(|store| store.sparse_changed_tick(entity))
+        self.sparse_stores.get(index)?.sparse_changed_tick(entity)
     }
 
     pub(crate) fn sparse_store_by_index<T: 'static>(
@@ -906,6 +899,7 @@ impl World {
         if self.registry.entry_is_table(index) {
             self.archetypes.remove_table_index(entity, component_index);
         } else {
+            self.allocator.forget_store(entity, index);
             self.sparse_stores[index].remove_entity(entity);
         }
         Ok(())
@@ -1001,11 +995,12 @@ impl World {
     }
 
     fn remove_tag_index(&mut self, entity: EntityId, index: usize) -> bool {
+        self.allocator.forget_store(entity, index);
         self.tag_store_mut(index).remove(entity)
     }
 
     /// Removes storage rows before the caller frees the entity's allocator slot.
-    /// Candidate sparse-store bits may be stale, so removal must tolerate absent rows.
+    /// The shared sparse-store bit may be stale, so removal must tolerate absent rows.
     /// Unless suppressed for bundle rollback, notifications precede all drops. A sparse
     /// destructor panic stops subsequent stores, whereas archetype removal finishes its
     /// remaining columns with a drop guard.
@@ -1018,6 +1013,7 @@ impl World {
             .stores(entity)
             .indices(self.sparse_stores.len())
         {
+            self.allocator.forget_store(entity, index);
             self.sparse_stores[index].remove_entity(entity);
         }
         debug_assert!(!self
@@ -1029,7 +1025,7 @@ impl World {
     }
 
     // Lifecycle emission updates event channels and query revisions, never membership.
-    // Sparse candidates are conservative; only present rows emit. Archetype signatures are exact.
+    // Only present rows emit, and only the shared store bit leaves that open.
     fn visit_component_indices(
         &mut self,
         entity: EntityId,
@@ -1038,12 +1034,12 @@ impl World {
         // Only lifecycle payloads are sent here, with no user callbacks or component
         // drops between sends. No reader can advance or disappear between indices.
         let mut first = true;
-        for index in self
-            .allocator
-            .stores(entity)
-            .indices(self.sparse_stores.len())
-        {
-            if self.sparse_stores[index].contains_entity(entity) {
+        let stores = self.allocator.stores(entity);
+        for index in stores.indices(self.sparse_stores.len()) {
+            if stores
+                .contains(index)
+                .unwrap_or_else(|| self.sparse_stores[index].contains_entity(entity))
+            {
                 emit(self, entity, index, first)?;
                 first = false;
             }
