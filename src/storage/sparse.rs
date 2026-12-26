@@ -93,11 +93,13 @@ impl<T> SparseSet<T> {
 
     pub fn insert_with_tick(&mut self, entity: EntityId, value: T, tick: ChangeTick) -> Option<T> {
         let slot = entity.slot() as usize;
-        self.ensure_sparse(slot);
+        if self.sparse.len() <= slot {
+            grow_to(&mut self.sparse, slot);
+        }
         let raw = tick.raw();
-        let index = self.sparse[slot];
-        if index != NO_ROW {
-            let dense_idx = index as usize;
+        let row = &mut self.sparse[slot];
+        if *row != NO_ROW {
+            let dense_idx = *row as usize;
             self.changed[dense_idx] = raw;
             return Some(core::mem::replace(&mut self.data[dense_idx], value));
         }
@@ -107,7 +109,7 @@ impl<T> SparseSet<T> {
         self.data.push(value);
         self.added.push(raw);
         self.changed.push(raw);
-        self.sparse[slot] = dense_idx as u32;
+        *row = dense_idx as u32;
         None
     }
 
@@ -137,27 +139,22 @@ impl<T> SparseSet<T> {
     /// Detaches a slot's value and repairs dense membership and ticks before returning it.
     /// Dropping the returned value may unwind without leaving the set partly removed.
     pub fn remove(&mut self, entity: EntityId) -> Option<T> {
-        let slot = entity.slot() as usize;
-        let dense_idx = self.dense_index(entity)?;
-        let last_idx = self.dense.len() - 1;
-        self.sparse[slot] = NO_ROW;
-
-        if dense_idx == last_idx {
-            self.dense.pop();
+        let row = self.sparse.get_mut(entity.slot() as usize)?;
+        if *row == NO_ROW {
+            return None;
+        }
+        let dense_idx = core::mem::replace(row, NO_ROW) as usize;
+        let last_slot = self.dense.pop()?;
+        if dense_idx == self.dense.len() {
             self.added.pop();
             self.changed.pop();
             return self.data.pop();
         }
-
-        let last_slot = self.dense[last_idx];
         self.dense[dense_idx] = last_slot;
-        self.dense.pop();
-
-        let value = self.data.swap_remove(dense_idx);
-        let _ = self.added.swap_remove(dense_idx);
-        let _ = self.changed.swap_remove(dense_idx);
         self.sparse[last_slot as usize] = dense_idx as u32;
-        Some(value)
+        self.added.swap_remove(dense_idx);
+        self.changed.swap_remove(dense_idx);
+        Some(self.data.swap_remove(dense_idx))
     }
 
     pub fn iter(&self) -> SparseIter<'_, T> {
@@ -166,12 +163,15 @@ impl<T> SparseSet<T> {
             set: self,
         }
     }
+}
 
-    fn ensure_sparse(&mut self, slot: usize) {
-        if self.sparse.len() <= slot {
-            self.sparse.resize(slot + 1, NO_ROW);
-        }
-    }
+/// Slots come one after another, so this adds some more at once. Filling all that is allocated
+/// would hold up the frame in which a large index doubles.
+#[cold]
+#[inline(never)]
+fn grow_to(sparse: &mut Vec<u32>, slot: usize) {
+    sparse.reserve(slot + 1 - sparse.len());
+    sparse.resize(sparse.capacity().min(slot + 64), NO_ROW);
 }
 
 impl<'a, T> Iterator for SparseIter<'a, T> {
