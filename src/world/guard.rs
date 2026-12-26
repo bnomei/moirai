@@ -9,39 +9,12 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::TypeId;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum EventAccess {
-    SingleEmit(TypeId, EventId),
-    Lists {
-        emitted: Vec<EventId>,
-        consumed: Vec<EventId>,
-    },
-}
-
-impl Default for EventAccess {
-    fn default() -> Self {
-        Self::new(Vec::new(), Vec::new())
-    }
-}
-
-impl EventAccess {
-    pub fn new(emitted: Vec<EventId>, consumed: Vec<EventId>) -> Self {
-        Self::Lists { emitted, consumed }
-    }
-
-    pub fn can_emit(&self, event_id: &EventId) -> bool {
-        match self {
-            Self::SingleEmit(_, id) => id == event_id,
-            Self::Lists { emitted, .. } => emitted.contains(event_id),
-        }
-    }
-
-    pub fn can_consume(&self, event_id: &EventId) -> bool {
-        match self {
-            Self::SingleEmit(..) => false,
-            Self::Lists { consumed, .. } => consumed.contains(event_id),
-        }
-    }
+/// Channels a system declared. Emitted ones keep their event type, so a send finds its channel
+/// without searching the registry.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EventAccess {
+    pub emitted: Vec<(TypeId, EventId)>,
+    pub consumed: Vec<EventId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,7 +27,8 @@ pub(crate) enum RunGuard {
 }
 
 impl RunGuard {
-    pub(crate) fn single_emit(&self, ty: TypeId, owner: &super::WorldOwner) -> Option<&EventId> {
+    /// The declared channel for events of type `ty` in the world that `owner` names.
+    pub(crate) fn declared_emit(&self, ty: TypeId, owner: &super::WorldOwner) -> Option<&EventId> {
         let Self::Running {
             event_access: Some(access),
             ..
@@ -62,10 +36,8 @@ impl RunGuard {
         else {
             return None;
         };
-        match access.as_ref() {
-            EventAccess::SingleEmit(key, id) if *key == ty && id.has_owner(owner) => Some(id),
-            _ => None,
-        }
+        let (_, id) = access.emitted.iter().find(|(key, _)| *key == ty)?;
+        id.has_owner(owner).then_some(id)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -88,7 +60,7 @@ impl RunGuard {
             Self::Running {
                 event_access: Some(access),
                 ..
-            } => access.can_emit(event_id),
+            } => access.emitted.iter().any(|(_, id)| id == event_id),
         }
     }
 
@@ -101,7 +73,7 @@ impl RunGuard {
             Self::Running {
                 event_access: Some(access),
                 ..
-            } => access.can_consume(event_id),
+            } => access.consumed.contains(event_id),
         }
     }
 }

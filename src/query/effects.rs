@@ -136,7 +136,7 @@ impl<'w> QueryEffects<'w> {
     /// Emits a declared event when the active run guard permits that event id.
     pub fn send<E: Clone + 'static>(&mut self, event: E) -> Result<(), QueryError> {
         let resolved;
-        let id = if let Some(id) = self.run_guard.single_emit(TypeId::of::<E>(), &self.owner) {
+        let id = if let Some(id) = self.run_guard.declared_emit(TypeId::of::<E>(), &self.owner) {
             id
         } else {
             resolved = self

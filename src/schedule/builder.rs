@@ -666,25 +666,15 @@ fn validate_event_roles(
         .into_iter()
         .zip(systems)
         .map(|(roles, system)| {
-            if let [role] = roles.as_slice() {
+            let mut access = crate::world::guard::EventAccess::default();
+            for (role, declared) in roles.into_iter().zip(&system.event_roles) {
                 if role.kind == EventRoleKind::Emits {
-                    return crate::world::guard::EventAccess::SingleEmit(
-                        system.event_roles[0].type_id,
-                        role.event_id.clone(),
-                    );
+                    access.emitted.push((declared.type_id, role.event_id));
+                } else {
+                    access.consumed.push(role.event_id);
                 }
             }
-            let emitted = roles
-                .iter()
-                .filter(|role| role.kind == EventRoleKind::Emits)
-                .map(|role| role.event_id.clone())
-                .collect();
-            let consumed = roles
-                .iter()
-                .filter(|role| role.kind != EventRoleKind::Emits)
-                .map(|role| role.event_id.clone())
-                .collect();
-            crate::world::guard::EventAccess::new(emitted, consumed)
+            access
         })
         .collect())
 }

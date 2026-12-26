@@ -11,7 +11,7 @@ use crate::world::{EventReadError, World, WorldError};
 impl World {
     /// Send one instance of registered event `E`.
     pub fn send<E: Clone + 'static>(&mut self, event: E) -> Result<(), WorldError> {
-        if let Some(id) = self.run_guard.single_emit(TypeId::of::<E>(), &self.owner) {
+        if let Some(id) = self.run_guard.declared_emit(TypeId::of::<E>(), &self.owner) {
             return self.events.storage.send(id, event);
         }
         let event_id = self
