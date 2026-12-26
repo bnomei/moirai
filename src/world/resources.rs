@@ -130,8 +130,10 @@ impl World {
         let taken = self.resources.take_for_scope_at::<R>(index);
         let mut guard = ResourceScopeGuard::new(self, taken, changed);
         let result = guard.call_mut(f);
-        guard.restore()?;
-        Ok(result)
+        let restored = guard.restore();
+        // The guard has nothing left to do, and nothing left to drop.
+        core::mem::forget(guard);
+        restored.map(|()| result)
     }
 
     /// Temporarily remove resource `R`, run `f` with shared access, then restore it.
@@ -144,8 +146,10 @@ impl World {
         let taken = self.resources.take_for_scope_at::<R>(index);
         let mut guard = ResourceScopeGuard::new(self, taken, None);
         let result = guard.call_ref(f);
-        guard.restore()?;
-        Ok(result)
+        let restored = guard.restore();
+        // The guard has nothing left to do, and nothing left to drop.
+        core::mem::forget(guard);
+        restored.map(|()| result)
     }
 }
 
