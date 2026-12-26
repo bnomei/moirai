@@ -53,16 +53,11 @@ impl QueryTopologySnapshot {
     pub(crate) fn capture(world: &World, plan: &ResolvedPlan) -> Self {
         let entity_revision =
             matches!(plan.traversal, TraversalSource::All).then_some(world.query_entity_revision);
-        let mut components: Vec<_> = plan.terms.iter().map(|term| term.index as usize).collect();
-        match plan.traversal {
-            TraversalSource::Sparse { component_index }
-            | TraversalSource::Table { component_index } => components.push(component_index),
-            TraversalSource::All | TraversalSource::Exact { .. } => (),
-        }
-        components.sort_unstable();
-        components.dedup();
-        let component_revisions = components
-            .into_iter()
+        // The driver is one of the terms, as every queried component is required.
+        let component_revisions = plan
+            .terms
+            .iter()
+            .map(|term| term.index as usize)
             .map(|index| (index, world.query_component_revisions[index]))
             .collect();
         Self {
