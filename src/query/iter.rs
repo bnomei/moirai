@@ -424,7 +424,11 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         self.stop_if_widened();
         loop {
             if self.rows.entity(self.world, self.row).is_some() {
-                acc = self.fold_run(acc, &mut f);
+                acc = if self.open.is_some() {
+                    self.fold_open(acc, &mut f)
+                } else {
+                    self.fold_run(acc, &mut f)
+                };
             }
             if !self.next_run() {
                 return acc;
@@ -432,22 +436,29 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         }
     }
 
-    /// Kept apart from [`Self::fold`] so the loops have the registers to themselves. Rows that need
-    /// a test get their own, since a call in the others would make them reload the walk per row.
+    /// Rows that need a test have their own function. Next to them, the compiler would decide where
+    /// a component lies for every plain row instead of once.
+    #[inline(never)]
+    fn fold_open<Acc>(
+        &mut self,
+        mut acc: Acc,
+        f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
+    ) -> Acc {
+        while let Some(tested) = self.step_open() {
+            if let Some((entity, item)) = tested {
+                acc = f(acc, entity, item);
+            }
+        }
+        acc
+    }
+
+    /// Kept apart from [`Self::fold`] so the loops have the registers to themselves.
     #[inline(never)]
     fn fold_run<Acc>(
         &mut self,
         mut acc: Acc,
         f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
     ) -> Acc {
-        if self.open.is_some() {
-            while let Some(tested) = self.step_open() {
-                if let Some((entity, item)) = tested {
-                    acc = f(acc, entity, item);
-                }
-            }
-            return acc;
-        }
         let (rows, mut row) = (self.rows, self.row);
         if let (Rows::Slots(slots), Some(items)) = (rows, self.columns.rest(row)) {
             for (&slot, item) in slots[row..].iter().zip(items) {
