@@ -92,22 +92,26 @@ impl<'w, T: 'static> ComponentReader<'w, T> {
         })
     }
 
-    #[inline(never)]
+    #[inline]
     fn table_value(
         &self,
         entity: EntityId,
         index: u32,
         last: &Cell<(u32, &'w [T])>,
     ) -> Option<&'w T> {
-        let archetypes = &self.world.archetypes;
-        let (archetype, row) = archetypes.locate(entity.slot())?;
+        let (archetype, row) = self.world.archetypes.locate(entity.slot())?;
         let (known, mut values) = last.get();
         if known != archetype {
-            values =
-                archetypes.column_values(archetype, archetypes.column_of(archetype, index)?)?;
+            values = self.column(archetype, index)?;
             last.set((archetype, values));
         }
         values.get(row)
+    }
+
+    #[inline(never)]
+    fn column(&self, archetype: u32, index: u32) -> Option<&'w [T]> {
+        let archetypes = &self.world.archetypes;
+        archetypes.column_values(archetype, archetypes.column_of(archetype, index)?)
     }
 }
 
