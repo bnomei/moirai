@@ -105,7 +105,12 @@ pub struct World {
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
     /// Exact-ID plans in insertion order, oldest first.
     exact_plans: VecDeque<Rc<crate::world::query::plan::ResolvedPlan>>,
+    /// The archetype for the table components of each tuple bundle that was written directly.
+    bundle_archetypes: Vec<(TypeId, Option<u32>)>,
 }
+
+/// The longest tuple that implements [`Bundle`].
+const MAX_TUPLE_BUNDLE: usize = 16;
 
 /// The storage kind and registry index of a component.
 enum ComponentPlace {
@@ -197,6 +202,7 @@ impl World {
             ),
             resolved_plan_cache: BTreeMap::new(),
             exact_plans: VecDeque::new(),
+            bundle_archetypes: Vec::new(),
         }
     }
 
@@ -408,6 +414,52 @@ impl World {
                     .map_err(|error| self.map_allocator_error(entity, error))?;
                 Err(error)
             }
+        }
+    }
+
+    /// Whether an entity ever held a table component.
+    #[inline(always)]
+    pub(crate) fn has_tables(&self) -> bool {
+        self.archetypes.signature_count() != 0
+    }
+
+    /// Gives an entity without table components the row that the inserts of a tuple bundle fill,
+    /// so that they do not move it from table to table. Returns whether the bundle is known.
+    #[inline(never)]
+    pub(crate) fn place_bundle(&mut self, entity: EntityId, bundle: TypeId) -> bool {
+        let mut known = self.bundle_archetypes.iter();
+        let Some(&(_, archetype)) = known.find(|(known, _)| *known == bundle) else {
+            return false;
+        };
+        if let Some(archetype) = archetype {
+            // A failed insert would leave a row with missing columns.
+            let ticks_remain = self.change_tick.can_advance_n(MAX_TUPLE_BUNDLE);
+            if ticks_remain && self.archetypes.locate(entity.slot()).is_none() {
+                self.archetypes.append_entity_slot(entity, archetype);
+            }
+        }
+        true
+    }
+
+    /// Remembers the archetype of a tuple bundle once inserts have created the path to it.
+    ///
+    /// Ignores a tuple with an unregistered type, whose insert fails, and one with a repeated
+    /// type. Replacing a value can run a destructor, which must find every row complete.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn learn_bundle(&mut self, bundle: TypeId, types: &[TypeId]) {
+        let mut path = Vec::new();
+        for (at, component) in types.iter().enumerate() {
+            match self.registry.index_of_type(*component) {
+                Some(index) if !types[..at].contains(component) => path.push(index),
+                _ => return,
+            }
+        }
+        path.retain(|&index| self.registry.entry_is_table(index));
+        let mut rest = path.iter().map(|&index| index as u32);
+        let archetype = self.archetypes.follow(&mut rest);
+        if archetype.map_or(0, |at| self.archetypes.width(at)) == path.len() {
+            self.bundle_archetypes.push((bundle, archetype));
         }
     }
 

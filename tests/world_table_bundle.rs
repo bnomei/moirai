@@ -1,6 +1,6 @@
 use moirai::component::ComponentOptions;
 use moirai::query::{QueryPolicy, QuerySpec, QueryWindow};
-use moirai::world::{DynamicBundle, World, WorldBuilder};
+use moirai::world::{Bundle, BundleWriter, DynamicBundle, World, WorldBuilder, WorldError};
 use moirai::EntityId;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -269,7 +269,7 @@ fn removal_survives_a_panicking_drop(mut world: World) {
 }
 
 #[test]
-fn a_replaced_value_that_panics_inside_a_deferred_spawn_leaves_the_table_consistent() {
+fn a_replaced_value_that_panics_inside_a_spawn_leaves_the_table_consistent() {
     for options in [ComponentOptions::table(), ComponentOptions::sparse()] {
         let mut world = fragile_world(options);
         let held = Rc::new(());
@@ -296,6 +296,25 @@ fn a_replaced_value_that_panics_inside_a_deferred_spawn_leaves_the_table_consist
         world.insert(broken, Rc::clone(&held)).unwrap();
         let expected = [(kept, 1), (broken, 2), (later, 3)];
         assert_eq!(positions_joined_with::<Rc<()>>(&mut world), expected);
+        assert_eq!(positions_joined_with::<Fragile>(&mut world), expected);
+
+        // The same happens in a direct spawn, however often its bundle was spawned before.
+        for panics in [false, false, false, true] {
+            let bundle = (
+                Position(4),
+                Fragile(panics),
+                Fragile(false),
+                Rc::clone(&held),
+            );
+            match catch_unwind(AssertUnwindSafe(|| world.spawn_bundle(bundle))) {
+                Ok(spawned) => world.despawn(spawned.unwrap()).unwrap(),
+                Err(_) => assert!(panics),
+            }
+        }
+        assert_eq!(positions_joined_with::<Rc<()>>(&mut world), expected);
+        let fragile = positions_joined_with::<Fragile>(&mut world);
+        assert_eq!((fragile.len(), fragile[3].1), (4, 4));
+        world.despawn(fragile[3].0).unwrap();
         assert_eq!(positions_joined_with::<Fragile>(&mut world), expected);
     }
 }
@@ -340,6 +359,91 @@ fn deferred_spawns_fill_their_table_rows_in_any_order_of_components() {
         .unwrap();
     let rows = query.iter(&mut world, QueryWindow::All).unwrap();
     assert!(rows.map(|(entity, ..)| entity).eq(spawned));
+}
+
+/// A bundle that was spawned before gets its table row before its values are inserted.
+#[test]
+fn repeated_bundle_spawns_fill_complete_rows_or_leave_none() {
+    struct Nested(i32);
+    impl Bundle for Nested {
+        fn write(self, writer: &mut BundleWriter<'_>) -> Result<(), WorldError> {
+            (Velocity(self.0), Tracked(self.0)).write(writer)?;
+            (Position(self.0), Mass(self.0)).write(writer)
+        }
+    }
+    struct Tracked(#[allow(dead_code)] i32);
+    struct Unregistered;
+
+    let mut builder = WorldBuilder::new();
+    let table = ComponentOptions::table;
+    builder.register_component::<Position>(table()).unwrap();
+    builder.register_component::<Velocity>(table()).unwrap();
+    builder.register_component::<Mass>(table()).unwrap();
+    builder
+        .register_component::<Tracked>(ComponentOptions::sparse())
+        .unwrap();
+    let mut world = builder.build().unwrap();
+
+    let (mut masses, mut pairs) = (Vec::new(), Vec::new());
+    for round in 0..4 {
+        let at = 10 * round;
+        let full = (Mass(at), Tracked(at), Velocity(at), Position(at));
+        let spawned = [
+            world.spawn_bundle(full).unwrap(),
+            world.spawn_bundle(Nested(at + 1)).unwrap(),
+            // The second value replaces the first one.
+            world
+                .spawn_bundle((Position(-1), Mass(at + 2), Position(at + 2)))
+                .unwrap(),
+        ];
+        for value in [at + 3, at + 4] {
+            let failed = world.spawn_bundle((Position(value), Unregistered, Mass(value)));
+            assert!(matches!(
+                failed,
+                Err(WorldError::UnregisteredComponent { .. })
+            ));
+            let pair = (Velocity(value), Position(value));
+            pairs.push((world.spawn_bundle(pair).unwrap(), value));
+        }
+        masses.extend(spawned.into_iter().zip(at..));
+        // The last rows of both tables move.
+        world.despawn(masses.swap_remove(0).0).unwrap();
+        world.despawn(pairs.swap_remove(0).0).unwrap();
+
+        for &(entity, value) in &masses {
+            let velocity = world.get::<Velocity>(entity).unwrap();
+            let expected = (value % 10 != 2).then_some(Velocity(value));
+            assert_eq!(velocity, expected.as_ref());
+        }
+        let mut velocities = world
+            .prepare_query1::<Velocity>(QuerySpec::new(), QueryPolicy::Prepared)
+            .unwrap();
+        let velocities = velocities.iter(&mut world, QueryWindow::All).unwrap();
+        let replaced = masses.iter().filter(|(_, value)| value % 10 == 2).count();
+        assert_eq!(velocities.count(), masses.len() + pairs.len() - replaced);
+
+        let positions = positions_joined_with::<Mass>(&mut world);
+        assert_eq!(sorted(positions), sorted(masses.clone()));
+        let mut query = world
+            .prepare_query2::<Position, Velocity>(
+                QuerySpec::new().without::<Mass>(),
+                QueryPolicy::Prepared,
+            )
+            .unwrap();
+        let read = query.iter(&mut world, QueryWindow::All).unwrap();
+        let read = read.map(|(entity, position, velocity)| {
+            assert_eq!(position.0, velocity.0);
+            (entity, position.0)
+        });
+        let read: Vec<_> = read.collect();
+        assert_eq!(sorted(read), sorted(pairs.clone()));
+        assert_eq!(world.entity_ids().count(), masses.len() + pairs.len());
+    }
+}
+
+fn sorted(mut rows: Vec<(EntityId, i32)>) -> Vec<(EntityId, i32)> {
+    rows.sort();
+    rows
 }
 
 #[test]

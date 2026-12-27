@@ -9,6 +9,7 @@ use crate::entity::EntityId;
 use crate::world::{World, WorldError};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::TypeId;
 
 /// Write one or more components onto an entity through [`BundleWriter`].
 pub trait Bundle {
@@ -135,6 +136,25 @@ impl<'w> BundleWriter<'w> {
         }
     }
 
+    /// Announces that all components of a tuple bundle are inserted next.
+    /// Returns false for a bundle that [`World::learn_bundle`] should learn.
+    #[inline(always)]
+    fn begin(&mut self, bundle: TypeId) -> bool {
+        match &mut self.target {
+            BundleTarget::Immediate(world) if world.has_tables() => {
+                world.place_bundle(self.entity, bundle)
+            }
+            _ => true,
+        }
+    }
+
+    #[cold]
+    fn learn(&mut self, bundle: TypeId, types: &[TypeId]) {
+        if let BundleTarget::Immediate(world) = &mut self.target {
+            world.learn_bundle(bundle, types);
+        }
+    }
+
     /// Insert component `T` for the bundle's target entity.
     pub fn insert<T: 'static>(&mut self, value: T) -> Result<(), WorldError> {
         match &mut self.target {
@@ -198,6 +218,9 @@ macro_rules! impl_bundle_tuple {
         #[allow(non_snake_case)]
         impl<$($name: 'static),+> Bundle for ($($name,)+) {
             fn write(self, writer: &mut BundleWriter<'_>) -> Result<(), WorldError> {
+                if !writer.begin(TypeId::of::<Self>()) {
+                    writer.learn(TypeId::of::<Self>(), &[$(TypeId::of::<$name>()),+]);
+                }
                 let ($($name,)+) = self;
                 $(writer.insert($name)?;)+
                 Ok(())
@@ -347,6 +370,28 @@ mod tests {
             world.get::<Health>(entity).expect("get").map(|h| h.0),
             Some(4)
         );
+    }
+
+    #[test]
+    fn a_bundle_that_runs_out_of_ticks_leaves_no_row_behind() {
+        let mut builder = WorldBuilder::new();
+        builder
+            .register_component::<Health>(ComponentOptions::table())
+            .expect("health");
+        builder
+            .register_component::<Marker>(ComponentOptions::table())
+            .expect("marker");
+        let mut world = builder.build().expect("build");
+        for value in 0..3 {
+            world.spawn_bundle((Health(value), Marker)).expect("spawn");
+        }
+        let last = crate::time::ChangeTick::from_raw(u64::MAX - 1);
+        world.set_change_tick_for_test(last);
+        assert!(world.spawn_bundle((Health(3), Marker)).is_err());
+        assert_eq!(world.entity_ids().count(), 3);
+        for entity in world.entity_ids().collect::<Vec<_>>() {
+            assert!(world.get::<Marker>(entity).expect("live").is_some());
+        }
     }
 
     #[test]
