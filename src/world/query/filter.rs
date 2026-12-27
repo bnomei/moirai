@@ -40,6 +40,16 @@ pub(crate) enum WindowTicks<'w> {
     Table { index: u32, added: bool },
 }
 
+impl WindowTicks<'_> {
+    /// How many rows from `from` on lie in the window without a gap, if the ticks are known by row.
+    /// Counts to 32 at most.
+    pub(crate) fn stretch(self, from: usize, window: &Window) -> usize {
+        let Self::Run(ticks) = self else { return 0 };
+        let next = ticks[from..].iter().take(32);
+        next.take_while(|&&tick| inside(tick, window)).count()
+    }
+}
+
 impl World {
     /// Finds the ticks for the only added/changed filter of a plan. `archetype` is the table whose
     /// rows are visited, if any.

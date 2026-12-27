@@ -213,8 +213,8 @@ struct Open<'w> {
     /// Whether a row inside the change window matches.
     only_window: bool,
     ticks: WindowTicks<'w>,
-    /// Rows that passed but were not read yet. Without known ticks, rows are tested in groups of
-    /// 32: bit i stands for row i of the group that ends before [`Walk::row`].
+    /// Rows that passed but were not read yet, out of the 32 that end before [`Reading::row`]: bit
+    /// i stands for the i-th. Without known ticks, rows are tested in groups of 32.
     passing: u32,
 }
 
@@ -333,6 +333,76 @@ impl<'w, 'c> Reading<'w, 'c> {
         }
         true
     }
+
+    /// The next live row of the current run that passes `open`, if there is anything to pass.
+    #[inline(always)]
+    fn next_candidate(&mut self) -> Option<(usize, EntityId)> {
+        if self.open.is_some() {
+            let row = self.next_passing()?;
+            return Some((row, self.rows.entity(self.world, row)?));
+        }
+        loop {
+            let row = self.row;
+            let entity = self.rows.entity(self.world, row)?;
+            self.row = row + 1;
+            if self.rows.is_live(self.world, entity) {
+                return Some((row, entity));
+            }
+        }
+    }
+
+    /// The next row of the current run that passes `open`.
+    #[inline(always)]
+    fn next_passing(&mut self) -> Option<usize> {
+        let open = self.open.as_mut()?;
+        if open.passing == 0 {
+            return self.find_passing();
+        }
+        let row = open.passing.trailing_zeros() as usize;
+        open.passing &= open.passing - 1;
+        // A stretch of changed rows can end before row 32.
+        Some(self.row + row - 32)
+    }
+
+    /// [`Self::next_passing`] past the rows that were tested already. Known ticks decide the change
+    /// window for a stretch of rows at once. All component types share this code.
+    #[inline(never)]
+    fn find_passing(&mut self) -> Option<usize> {
+        let open = self.open.as_mut()?;
+        let (world, rows, plan) = (self.world, self.rows, self.plan);
+        if matches!(open.ticks, WindowTicks::Unknown) {
+            while open.passing == 0 {
+                if self.row >= rows.len() {
+                    return None;
+                }
+                let settled = &mut open.settled;
+                open.passing = world.matching_rows(rows, self.row, plan, settled, &self.window);
+                self.row += 32;
+            }
+            let row = open.passing.trailing_zeros() as usize;
+            open.passing &= open.passing - 1;
+            return Some(self.row - 32 + row);
+        }
+        loop {
+            let row = world.next_in_window(open.ticks, rows, self.row, &self.window);
+            if row >= rows.len() {
+                return None;
+            }
+            self.row = row + 1;
+            if open.only_window {
+                // Changed rows tend to come in stretches. The next ones need no call of their own.
+                let more = open.ticks.stretch(self.row, &self.window);
+                if more != 0 {
+                    open.passing = u32::MAX << (32 - more);
+                    self.row += more;
+                }
+                return Some(row);
+            }
+            if world.row_passes(rows, row, plan, &mut open.settled) {
+                return Some(row);
+            }
+        }
+    }
 }
 
 impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
@@ -362,43 +432,12 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         Some(item.map(|item| (entity, item)))
     }
 
-    /// [`Self::step`] to a candidate that passes `open`. Known ticks decide the change window for a
-    /// stretch of rows at once.
+    /// [`Self::step`] to a candidate that passes `open`.
     #[inline(always)]
     fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let open = self.reading.open.as_mut()?;
-        let (world, rows, plan) = (self.reading.world, self.reading.rows, self.reading.plan);
-        let row = if matches!(open.ticks, WindowTicks::Unknown) {
-            while open.passing == 0 {
-                if self.reading.row >= rows.len() {
-                    return None;
-                }
-                let settled = &mut open.settled;
-                open.passing = world.matching_rows(
-                    rows,
-                    self.reading.row,
-                    plan,
-                    settled,
-                    &self.reading.window,
-                );
-                self.reading.row += 32;
-            }
-            let row = open.passing.trailing_zeros() as usize;
-            open.passing &= open.passing - 1;
-            self.reading.row - 32 + row
-        } else {
-            let row =
-                world.next_in_window(open.ticks, rows, self.reading.row, &self.reading.window);
-            if row >= rows.len() {
-                return None;
-            }
-            self.reading.row = row + 1;
-            if !open.only_window && !world.row_passes(rows, row, plan, &mut open.settled) {
-                return Some(None);
-            }
-            row
-        };
-        let entity = rows.entity(world, row)?;
+        let row = self.reading.next_passing()?;
+        let world = self.reading.world;
+        let entity = self.reading.rows.entity(world, row)?;
         let item = self.columns.get(world, row, entity.slot());
         Some(item.map(|item| (entity, item)))
     }
@@ -461,17 +500,11 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     fn search(&mut self) -> Option<(EntityId, C::Item)> {
         self.stop_if_widened();
         loop {
-            if self.reading.open.is_some() {
-                while let Some(tested) = self.step_open() {
-                    if tested.is_some() {
-                        return tested;
-                    }
-                }
-            } else {
-                while let Some(tested) = self.step() {
-                    if tested.is_some() {
-                        return tested;
-                    }
+            // One read of the components serves tested and plain rows.
+            while let Some((row, entity)) = self.reading.next_candidate() {
+                let world = self.reading.world;
+                if let Some(item) = self.columns.get(world, row, entity.slot()) {
+                    return Some((entity, item));
                 }
             }
             if !self.next_run() {
