@@ -1,7 +1,5 @@
-//! Schedule execution lease attachment and world runtime introspection.
-//!
-//! An active [`ExecutionLease`](crate::schedule::ExecutionLease) locks declared resources.
-//! Runtime probes expose guard, mutation-poison, fixed-step, and condition state.
+//! The world holds a weak reference to the schedule's execution lease. Once the
+//! schedule drops, the world can release the locks on its required resources.
 
 use alloc::rc::Weak;
 use alloc::vec::Vec;

@@ -379,7 +379,7 @@ fn flush_rejects_the_batch_when_a_queued_target_has_died() {
     let mut world = builder.build().expect("build");
     let other = world.spawn().expect("other");
 
-    // Whether the target dies at once or in the batch, and the command that then fails.
+    // A queued despawn shifts the index of the first invalid command.
     for (at_once, index, action) in [
         (true, 3, "insert"),
         (true, 3, "remove"),
@@ -458,7 +458,7 @@ fn every_deferred_spawn_announces_its_table_components() {
         world.on_add_reader::<C>(start).expect("c"),
     ];
 
-    // Later spawns know the table they end up in, and get their row before their values.
+    // Once the destination table is cached, filling a preallocated row must still emit additions.
     let mut spawned = Vec::new();
     for _ in 0..3 {
         let mut commands = world.commands().expect("commands");

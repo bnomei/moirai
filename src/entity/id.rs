@@ -2,9 +2,9 @@ use core::fmt;
 
 /// Opaque entity handle relative to one [`crate::world::World`].
 ///
-/// Copyable, orderable, and hashable for deterministic diagnostics. Stale handles
-/// are rejected after despawn, including before the slot is reused. There is no
-/// public raw constructor or bit conversion.
+/// Includes world ownership and slot generation. Stale handles are rejected after
+/// despawn, including before the slot is reused. There is no public raw constructor
+/// or bit conversion.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(C)]
 pub struct EntityId {

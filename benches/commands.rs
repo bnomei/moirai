@@ -35,9 +35,7 @@ fn queue_insert_payloads(world: &mut World, count: usize) {
     }
 }
 
-/// Queues exactly `op_count` valid operations while cycling through all four
-/// structural command forms. Complete groups leave the world unchanged after
-/// a successful flush, which makes them suitable for steady-state reuse cases.
+// Each group of four restores the live entity count so the benchmark can reuse the world.
 fn queue_mixed_ops(world: &mut World, op_count: usize) {
     let mut commands = world.commands().expect("commands");
     let mut queued = 0;

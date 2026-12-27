@@ -129,8 +129,8 @@ impl World {
         cursor
     }
 
-    /// A single relevant record is returned directly; otherwise the result is in
-    /// `entities`. Only buffered rows have reverse entries to clear on the next call.
+    /// A lone remaining log record is returned directly when relevant; larger batches are
+    /// deduplicated into `entities`. Only buffered rows have reverse entries to clear next time.
     pub(crate) fn collect_query_delta_entities(
         &self,
         cursor: &core::cell::Cell<u64>,

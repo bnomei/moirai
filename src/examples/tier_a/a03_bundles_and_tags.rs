@@ -26,7 +26,7 @@
 //! assert!(world.has_tag(entity, &player).unwrap());
 //! ```
 //!
-//! A tuple implements [`crate::Bundle`], so the insertion is validated as one
-//! structural operation. Tags carry membership only and therefore use a handle.
+//! The tuple implements [`crate::Bundle`], so you can spawn both components at once.
+//! Use the `player` handle to add or check the tag without storing a `Player` value.
 //!
 //! **Next:** [`a04_deferred_commands`](super::a04_deferred_commands).

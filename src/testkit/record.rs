@@ -7,7 +7,8 @@ use crate::time::WorldTick;
 
 use super::step::StepIndex;
 
-/// Scalar metric sample for report interoperability. Not the exact state proof.
+/// Named scalar metric recorded alongside a host snapshot.
+/// [`reports_match`](super::replay::reports_match) compares values by their floating-point bits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MetricSample {
     key: String,
@@ -28,7 +29,7 @@ impl MetricSample {
         &self.key
     }
 
-    /// Metric value stored with bit-exact equality in [`reports_match`](super::replay::reports_match).
+    /// Value compared bit-for-bit by [`reports_match`](super::replay::reports_match).
     pub fn value(&self) -> f64 {
         self.value
     }
@@ -68,17 +69,17 @@ impl<S> StepRecord<S> {
         }
     }
 
-    /// Checked replay step this record claims to represent.
+    /// Index the replay loop checks against its requested step.
     pub fn step(&self) -> StepIndex {
         self.step
     }
 
-    /// [`WorldTick`](crate::time::WorldTick) observed after the step flush, when available.
+    /// Host-reported world tick; app replay records it after the final Update flush.
     pub fn world_tick(&self) -> Option<WorldTick> {
         self.world_tick
     }
 
-    /// Host fixture snapshot proving world state for this step.
+    /// Host-selected state for comparison with another replay.
     pub fn snapshot(&self) -> &S {
         &self.snapshot
     }
@@ -88,7 +89,7 @@ impl<S> StepRecord<S> {
         &self.metrics
     }
 
-    /// Convert a captured record into report storage.
+    /// Converts the record without applying a capture policy.
     pub fn into_snapshot(self) -> StepSnapshot<S> {
         StepSnapshot {
             step: self.step,
@@ -100,7 +101,7 @@ impl<S> StepRecord<S> {
 }
 
 impl<S> StepSnapshot<S> {
-    /// Replay step index for this captured evidence.
+    /// Step index associated with this snapshot.
     pub fn step(&self) -> StepIndex {
         self.step
     }

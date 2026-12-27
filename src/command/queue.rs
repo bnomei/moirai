@@ -1,6 +1,6 @@
 //! Deferred command queue, preflight validation, and the [`Commands`] facade.
 //!
-//! Structural changes enqueue as [`CommandOp`] variants and commit during schedule flush after
+//! Structural changes enqueue as [`CommandOp`] variants and apply during flush after
 //! batch validation against live and reserved entity state.
 
 use alloc::boxed::Box;
@@ -136,7 +136,6 @@ impl CommandQueue {
             .unwrap_or(false)
     }
 
-    /// Returns the registration index and tag flag.
     #[inline(never)]
     fn find(&self, wanted: TypeId) -> Option<(u32, bool)> {
         if let Some(index) = self.directory.candidate(wanted) {
@@ -522,7 +521,7 @@ impl<'a> LiveSet<'a> {
     }
 }
 
-/// Borrowed deferred structural mutation facade for one active world run.
+/// Deferred structural mutations borrowed from an idle world or a non-render system.
 ///
 /// Spawn reserves an entity immediately; commit happens at the next flush boundary.
 pub struct Commands<'w> {
@@ -544,7 +543,8 @@ impl<'w> Commands<'w> {
         Ok(entity)
     }
 
-    /// Spawns one entity and queues bundle writes; rolls back reservation on failure.
+    /// Reserves an entity and queues bundle writes, rolling back on a returned write error.
+    /// A panicking bundle or payload destructor can interrupt rollback.
     pub fn spawn_bundle<B: Bundle>(&mut self, bundle: B) -> Result<EntityId, WorldError> {
         let queue_len = self.world.command_queue_mut().checkpoint();
         let entity = self.spawn()?;

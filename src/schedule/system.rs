@@ -1,4 +1,4 @@
-//! Authoring-time system descriptors, flush policy, and opaque runtime handles.
+//! System configuration, command flush policy, and handles for enabling or disabling systems.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -15,7 +15,7 @@ use crate::world::{World, WorldError};
 /// When deferred structural commands become visible during Update.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum FlushMode {
-    /// Flush once after all Update stages in the pass (default for Render).
+    /// Defer to the final Update flush; the only accepted mode for Render, which does not flush.
     Final,
     /// Flush at the end of each Update stage (standard builder default).
     Stage,
@@ -102,7 +102,7 @@ impl<'world> SystemInitContext<'world> {
         self.world.on_remove_reader::<T>(start)
     }
 
-    /// Resolves and stores a reusable single-component query for this system.
+    /// Prepares a reusable single-component query for the initializer to retain.
     pub fn prepare_query1<T: 'static>(
         &mut self,
         spec: QuerySpec,
@@ -111,7 +111,7 @@ impl<'world> SystemInitContext<'world> {
         self.world.prepare_query1(spec, policy)
     }
 
-    /// Resolves and stores a reusable two-component query for this system.
+    /// Prepares a reusable two-component query for the initializer to retain.
     pub fn prepare_query2<A: 'static, B: 'static>(
         &mut self,
         spec: QuerySpec,
@@ -153,7 +153,7 @@ impl SystemId {
         }
     }
 
-    /// Stable compiled index for diagnostics; prefer label lookup for authoring.
+    /// Index within this schedule for diagnostics. Use labels to order systems.
     pub fn index(&self) -> usize {
         self.index as usize
     }
@@ -173,7 +173,7 @@ impl SystemId {
     }
 }
 
-/// Authoring-time system-set label.
+/// A named group of systems that can share ordering constraints and run conditions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SystemSet {
     label: String,
@@ -197,7 +197,7 @@ impl SystemSet {
     }
 }
 
-/// Authoring-time system node: stage placement, ordering, conditions, and event roles.
+/// A scheduled function with a stage, ordering constraints, run conditions, and event access.
 pub struct System {
     pub(super) stage_label: String,
     pub(super) data: SystemData,
@@ -219,7 +219,7 @@ pub(super) struct SystemData {
 }
 
 impl System {
-    /// Infallible body wrapper; panics and world errors must be handled inside the closure.
+    /// Creates a system with no returned error. Unwinding during execution faults the app.
     pub fn new(
         name: impl Into<String>,
         stage: impl Into<String>,
@@ -365,7 +365,7 @@ impl System {
         self
     }
 
-    /// Build fails unless the resource is present; attaches a world lease lock.
+    /// Requires the resource at build time and prevents removal while the schedule lease is live.
     pub fn requires_resource<R: 'static>(mut self) -> Self {
         self.data.required_resources.push(TypeId::of::<R>());
         self
@@ -432,7 +432,7 @@ impl System {
         self
     }
 
-    /// Authoring label and runtime diagnostic name.
+    /// Name used for ordering and diagnostics.
     pub fn name(&self) -> &str {
         &self.data.name
     }
@@ -534,7 +534,7 @@ mod tests {
                 .emits::<u32>()
                 .emits::<u32>();
             assert_eq!(writer.data.event_roles.len(), 1);
-            // Public authoring deduplicates roles; also check the compiler's defensive path.
+            // Bypass the builder's deduplication to test duplicate roles during compilation.
             writer
                 .data
                 .event_roles

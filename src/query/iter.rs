@@ -1,9 +1,7 @@
-//! Typed query iterators backing [`Query1`] and [`Query2`].
+//! Shared read traversal for [`Query1`] and [`Query2`].
 //!
-//! One walker drives both. It takes candidates from sparse dense slots, archetype tables, exact
-//! id lists, or materialized ids, and reads each component from a column it resolved beforehand.
-//! Filtering preserves source order: exact ids retain caller order, materialized ids retain
-//! their stored order, and uncached rows follow the selected storage driver.
+//! Candidates come from sparse dense rows, archetype tables, exact-id lists, or materialized ids.
+//! Filtering preserves source order; only exact-id queries guarantee caller order.
 //! Change-detection cursors commit the captured upper tick on exhaustion, not on partial iteration.
 //!
 //! Covariant widening must not reuse columns that a fresh typed lookup would reject. Such walks
@@ -49,7 +47,7 @@ impl Rows<'_> {
 
 /// Component lookup by driver row, sparse slot, or archetype location.
 enum Place<'w, T: 'static> {
-    /// In the current run, by row. Empty when no storage of this type exists.
+    /// Row-aligned values for the current run; initially empty until storage is resolved.
     Run(&'w [T]),
     /// In a sparse store, by slot.
     Sparse(&'w TypedSparseStorage<T>),
@@ -347,7 +345,7 @@ impl<'w, 'c> Reading<'w, 'c> {
         None
     }
 
-    /// The next live row of the current run that passes `open`, if there is anything to pass.
+    /// Next live candidate, applying any remaining predicates.
     #[inline(always)]
     fn next_candidate(&mut self) -> Option<(usize, EntityId)> {
         if self.open.is_some() {
@@ -364,7 +362,6 @@ impl<'w, 'c> Reading<'w, 'c> {
         }
     }
 
-    /// The next row of the current run that passes `open`.
     #[inline(always)]
     fn next_passing(&mut self) -> Option<usize> {
         let open = self.open.as_mut()?;
@@ -451,7 +448,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         Some(item.map(|item| (entity, item)))
     }
 
-    /// [`Self::step`] to a candidate that passes `open`.
     #[inline(always)]
     fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
         let row = self.reading.next_passing()?;
@@ -461,8 +457,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         Some(item.map(|item| (entity, item)))
     }
 
-    /// Finds the candidates on the first call, then moves to the next table with rows. Without one
-    /// the walk is exhausted, which commits its cursor.
+    /// Initializes the source or advances to a nonempty table; exhaustion commits the cursor.
     #[inline(never)]
     fn next_run(&mut self) -> bool {
         if let Some(source) = self.reading.pending.take() {
@@ -520,7 +515,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         self.stop_if_widened();
         loop {
             if self.reading.open.is_some() {
-                // Rows that passed may be left even if every row was tested.
+                // Drain buffered matches even when the source row index is already at its end.
                 acc = self.fold_open(acc, &mut f);
             } else if self
                 .reading

@@ -47,7 +47,7 @@ fn map_lifecycle_registration_error(error: EventRegistrationError) -> Registrati
     }
 }
 
-/// Authoring surface for a validated [`World`] schema.
+/// Registers components, resources, and event channels before building a [`World`].
 pub struct WorldBuilder {
     owner: WorldOwner,
     registry: ComponentRegistry,
@@ -173,7 +173,7 @@ impl WorldBuilder {
     /// All registrations finish before any seed runs, so seeding and runtime
     /// access resolve each type to the same slot.
     pub fn build(self) -> Result<World, WorldError> {
-        // The original full-span factory lookup rejected a registry whose u32 IDs wrapped.
+        // Wrapped component IDs would leave registry entries without factory slots.
         assert_eq!(
             self.registry.len(),
             self.sparse_factories.len().max(self.table_factories.len())
@@ -199,7 +199,6 @@ impl WorldBuilder {
             events,
         );
         for seed in self.resource_seeds {
-            // No scope or mutation can precede seeding.
             let tick = world.issue_change_tick()?;
             world.resources.seed_vacant_at(seed.index, seed.value, tick);
         }

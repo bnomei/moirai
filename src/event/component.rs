@@ -1,7 +1,7 @@
-//! Component lifecycle event payloads and per-component channel wiring.
+//! Addition and removal notifications for registered components.
 //!
 //! Enabled components have paired [`ComponentAdded`] and [`ComponentRemoved`] channels.
-//! Disabled indices have no channels, including holes before later enabled components.
+//! Disabling notifications leaves a gap at that component's index.
 //! Both channels use frame retention. Exhausting a channel's sequence numbers stops
 //! notifications without rolling back the structural change.
 
@@ -23,7 +23,7 @@ pub struct ComponentAdded {
     pub component: ComponentId,
 }
 
-/// Payload emitted after a component removal commits.
+/// Component-removal notification, emitted before destruction when removal drops the value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComponentRemoved {
     /// Entity that lost the component.

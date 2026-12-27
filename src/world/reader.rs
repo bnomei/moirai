@@ -145,7 +145,6 @@ mod tests {
         world.insert(both, Sparse(1)).expect("sparse value");
         world.insert(both, Table(2)).expect("table value");
         let empty = world.spawn().expect("empty");
-        // Two more table layouts, one of them without the component.
         let wide = world.spawn_bundle((Wide(3), Table(4))).expect("wide");
         let other = world.spawn_bundle((Wide(5),)).expect("other");
         let dead = world.spawn().expect("dead");

@@ -1,8 +1,8 @@
-//! Replay run failure sources shared by app and driver paths.
+//! Errors returned by app and driver replays.
 
 use super::step::StepIndex;
 
-/// Unified replay failure source for driver and checked step overflow.
+/// Replay failure from a step callback, an incorrect step record, or index overflow.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ReplayRunError<E> {
@@ -10,7 +10,7 @@ pub enum ReplayRunError<E> {
     Source(E),
     /// Checked [`StepIndex`](super::step::StepIndex) overflow while advancing the replay loop.
     StepOverflow,
-    /// Driver returned evidence for a different checked step than requested.
+    /// The driver returned a record for a different step than requested.
     StepMismatch {
         reported: StepIndex,
         expected: StepIndex,

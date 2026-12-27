@@ -52,6 +52,7 @@ impl<'w> QueryCommands<'w> {
     }
 
     /// Queues a deferred bundle write for a live or reserved entity.
+    /// If the bundle fails, discards all commands it queued during this call.
     pub fn insert_bundle<B: Bundle>(
         &mut self,
         entity: EntityId,
@@ -79,7 +80,7 @@ impl<'w> QueryCommands<'w> {
     }
 }
 
-/// Borrow-checked side-effect surface for prepared and eager query callbacks.
+/// Deferred commands and declared event emission during query callbacks.
 pub struct QueryEffects<'w> {
     owner: WorldOwner,
     run_guard: &'w RunGuard,
@@ -105,14 +106,13 @@ impl<'w> QueryEffects<'w> {
         }
     }
 
-    /// The entity that owns a row, for a visit whose callback also holds these effects.
+    /// Resolves a live storage slot while the allocator is borrowed by this traversal.
     #[inline]
     pub(crate) fn row_entity(&self, slot: u32) -> EntityId {
         self.allocator.row_entity(slot)
     }
 
-    /// Which of the next rows pass `test`, as in [`RowTest::passing`]. Queued commands cannot
-    /// change the answer.
+    /// Matching-row mask from [`RowTest::passing`]; deferred commands leave membership unchanged.
     #[inline(always)]
     pub(crate) fn passing(&self, test: &RowTest<'_>, slots: &[u32]) -> u32 {
         test.passing(self.allocator.stores(), slots)

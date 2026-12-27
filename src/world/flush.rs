@@ -1,7 +1,8 @@
-//! Deferred [`Commands`] flush and discard for an idle [`World`].
+//! Deferred [`Commands`](crate::command::Commands) flush and discard for an idle [`World`].
 //!
 //! [`World::flush`] preflights queued structural operations, issues one change tick for
-//! the batch, and commits entity and component mutations atomically.
+//! the batch, and applies operations in order. A commit error or panic can leave earlier
+//! operations applied; preflight does not provide rollback.
 
 use crate::world::{FlushReport, World, WorldError};
 
@@ -12,6 +13,9 @@ impl World {
     }
 
     /// Commit all queued commands when the world is idle.
+    ///
+    /// Preflight rejects invalid batches before applying operations. Commit errors and
+    /// panics do not roll back operations already applied.
     pub fn flush(&mut self) -> Result<FlushReport, WorldError> {
         if !self.run_guard.is_idle() {
             return Err(WorldError::FlushDuringRun);
@@ -37,7 +41,7 @@ impl World {
         self.flush_nonempty()
     }
 
-    // Keep preflight and rollback scratch off the empty flush path.
+    // Keep preflight scratch off the empty flush path.
     #[inline(never)]
     fn flush_nonempty(&mut self) -> Result<FlushReport, WorldError> {
         self.ensure_mutable()?;

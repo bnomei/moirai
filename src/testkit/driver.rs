@@ -3,14 +3,14 @@
 use super::record::StepRecord;
 use super::step::StepIndex;
 
-/// Host fixture that advances deterministic replay one checked step at a time.
+/// Host-supplied simulation driver for replay; the host is responsible for determinism.
 pub trait ReplayDriver {
-    /// Exact snapshot type the fixture records for report comparison.
+    /// State selected by the host for equality comparison between reports.
     type Snapshot: Eq;
     /// Error returned when the fixture cannot complete the requested step.
     type Error;
 
     /// Advance one replay step and return a [`StepRecord`] whose [`StepRecord::step`] matches
-    /// the checked `step` argument.
+    /// `step`. A mismatch is rejected by `run_replay`.
     fn step(&mut self, step: StepIndex) -> Result<StepRecord<Self::Snapshot>, Self::Error>;
 }

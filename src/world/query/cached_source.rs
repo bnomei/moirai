@@ -1,6 +1,6 @@
-//! Resolve cached entity ids from membership or result cache handles.
-
 #![allow(dead_code)]
+
+//! Access already-refreshed entity ids through validated membership or result cache handles.
 
 use crate::entity::EntityId;
 use crate::query::{QueryCache, QueryError, QueryResultCache};

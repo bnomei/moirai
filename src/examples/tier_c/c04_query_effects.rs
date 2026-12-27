@@ -1,6 +1,6 @@
-//! # C04 — Emit side effects from query mutation
+//! # C04 — Send an event while updating a component
 //!
-//! **Goal:** mutate matching components and send a declared event safely.
+//! **Goal:** send a `Moved` event for each position you update.
 //!
 //! ```
 //! use moirai::component::ComponentOptions;
@@ -34,7 +34,7 @@
 //! assert_eq!(app.world_mut().read_event(&mut reader).unwrap(), Some(&Moved(2)));
 //! ```
 //!
-//! `QueryEffects` keeps component borrows separate from the permitted event and command
-//! surfaces. Schedule event-role declarations are checked before execution.
+//! Declare `Moved` with `.emits::<Moved>()` on the system. Inside the callback,
+//! `effects.send` lets you send the event without borrowing the world again.
 //!
 //! **Next:** [`crate::examples::tier_d::d01_system_locals`].

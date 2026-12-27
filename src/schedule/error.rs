@@ -50,9 +50,9 @@ pub enum BuildError {
         event_operation: StageOperation,
         system_operation: StageOperation,
     },
-    /// Internal frame event consumer has no emitting producer.
+    /// Consumer of a non-external event has no declared producer.
     MissingEventProducer { system: String, event: String },
-    /// Producer is not ordered before the consumer for the same frame event.
+    /// A declared event producer is not ordered before its consumer.
     UnreachableEventProducer {
         producer: String,
         consumer: String,

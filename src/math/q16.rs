@@ -1,11 +1,12 @@
 //! Q16.16 fixed-point arithmetic with checked and saturating operations.
 //!
-//! Values use 16 fractional bits. Conversions from `f32` round half away from zero.
+//! Conversion from `f32`, multiplication, and division round to the nearest
+//! representable value, with ties away from zero.
 
 use core::cmp::Ordering;
 use core::fmt;
 
-/// Conventional Q16.16 fixed-point value with private raw bits.
+/// A signed fixed-point value with 16 fractional bits.
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct Q16(i32);
@@ -14,13 +15,13 @@ pub struct Q16(i32);
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Q16Error {
-    /// Result exceeded representable range on addition or multiplication.
+    /// An integer conversion or sum was out of range, or a product or quotient exceeded [`Q16::MAX`].
     Overflow,
-    /// Result fell below representable range on subtraction or multiplication.
+    /// A difference was out of range, or a product or quotient fell below [`Q16::MIN`].
     Underflow,
     /// Division by zero.
     DivisionByZero,
-    /// Floating-point input was NaN or infinite in a strict conversion.
+    /// Both conversions reject NaN. Only [`Q16::try_from_f32`] rejects infinities.
     NotFinite,
     /// Floating-point input rounded outside `i32` range.
     OutOfRange,
@@ -61,7 +62,7 @@ impl Q16 {
         Self(value.saturating_mul(Self::ONE.0))
     }
 
-    /// Converts `f32` to fixed-point with checked finite range and rounding.
+    /// Rejects non-finite inputs and values that round outside the fixed-point range.
     pub fn try_from_f32(value: f32) -> Result<Self, Q16Error> {
         if !value.is_finite() {
             return Err(Q16Error::NotFinite);
@@ -138,7 +139,8 @@ impl Q16 {
         checked_bits(round_half_away_i64(numerator, rhs.0 as i64))
     }
 
-    /// Saturating fixed-point division with rounding.
+    /// Clamps the rounded quotient to the representable range. A zero divisor
+    /// still returns [`Q16Error::DivisionByZero`].
     pub fn saturating_div(self, rhs: Self) -> Result<Self, Q16Error> {
         if rhs.0 == 0 {
             return Err(Q16Error::DivisionByZero);

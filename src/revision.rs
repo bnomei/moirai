@@ -1,7 +1,5 @@
-//! Checked monotonic revisions and fixed-width revision keys for cache identity.
-//!
-//! [`Revision`] backs query and storage invalidation counters. [`RevisionKey`] groups ordered
-//! revision fields into deterministic comparison keys.
+//! Track changes to application data with a [`Revision`] per input. A [`RevisionKey`]
+//! compares those revisions in order so a cache can detect when any input changes.
 
 use core::fmt;
 

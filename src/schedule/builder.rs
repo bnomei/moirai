@@ -1,8 +1,5 @@
-//! Authoring API that validates and compiles an ECS schedule against a [`World`].
-//!
-//! Resolves system ordering within stages, event producer/consumer reachability,
-//! flush policy, fixed-update configuration, and execution-lease attachment before
-//! returning an executable [`Schedule`].
+//! Compiles a [`Schedule`] for one [`World`]. The builder orders systems within
+//! each stage and checks that required event producers run before their consumers.
 
 use crate::event::EventRetention;
 use crate::operation::StageOperation;
@@ -43,7 +40,7 @@ impl core::ops::Deref for RegisteredSystem {
     }
 }
 
-/// Authoring graph for a validated compiled schedule.
+/// Collects stages, systems, and ordering constraints until the schedule is built.
 pub struct ScheduleBuilder {
     owner: ScheduleOwner,
     stages: Vec<StageDescriptor>,
@@ -59,6 +56,7 @@ pub struct ScheduleBuilder {
 
 impl ScheduleBuilder {
     /// Empty builder; stages and systems must be added explicitly.
+    /// Update stages default to [`FlushMode::Final`].
     pub fn new() -> Self {
         Self {
             owner: ScheduleOwner::new(),
@@ -142,7 +140,8 @@ impl ScheduleBuilder {
         Ok(self)
     }
 
-    /// Sets when deferred commands flush for an Update or Render stage.
+    /// Sets Update stage flush policy; Render stages accept only [`FlushMode::Final`]
+    /// and do not flush commands.
     pub fn set_stage_flush_mode(
         &mut self,
         label: impl AsRef<str>,
@@ -814,7 +813,6 @@ fn collect_ordering_edges(
         }
     }
 
-    // Heap sort keeps the embedded build small and reuses the edge buffer.
     let mut edges = BinaryHeap::from(edges).into_sorted_vec();
     edges.dedup();
     Ok(edges)

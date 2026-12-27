@@ -26,13 +26,13 @@ pub enum QueryError {
     UnsupportedCachePolicy { detail: String },
     /// Exact-id order conflicts with a result cache that reorders matches.
     ExactIdOrderConflict,
-    /// Exact-id list contains the same entity more than once.
+    /// Exact-id list contains the same live entity more than once.
     DuplicateExactId { entity: crate::EntityId },
-    /// Exact-id policy requires every listed entity to be available.
+    /// Exact-id policy requires a listed entity to be live and pass structural filters.
     MissingExactId { entity: crate::EntityId },
     /// Query traversal cannot borrow world state for the requested operation.
     BorrowConflict { detail: String },
-    /// Deferred command or bundle write was rejected before enqueue.
+    /// Deferred command was rejected, or a failed bundle's queued commands were discarded.
     CommandRejected { detail: String },
     /// Cache handle owner token does not match the active world.
     OwnerMismatch,

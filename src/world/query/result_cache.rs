@@ -1,6 +1,7 @@
 //! Fully materialized query result cache slots.
 //!
-//! Stores filtered entity ids for static queries without added/changed windows.
+//! Stores entity ids for queries without added/changed filters, refreshing when structural
+//! dependencies change. Component values are read from world storage, not cached here.
 
 #![allow(dead_code)]
 

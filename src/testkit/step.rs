@@ -1,6 +1,6 @@
 //! Checked replay step indexing for finite deterministic runs.
 
-/// Opaque checked replay step index. The first step is always zero.
+/// Replay step index with checked advancement. Public replay loops begin at zero.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct StepIndex(u32);
 
@@ -23,10 +23,8 @@ impl StepIndex {
         Ok(Self(next))
     }
 
-    /// Construct a replay step index from a host-provided raw value.
-    ///
-    /// This supports replay drivers that resume from persisted evidence. Use [`Self::next`]
-    /// when advancing a step so overflow remains explicit.
+    /// Construct an index from any `u32`; this does not change a replay loop's starting step.
+    /// Use [`Self::next`] for checked advancement.
     pub fn from_raw(raw: u32) -> Self {
         Self(raw)
     }

@@ -47,7 +47,6 @@ use crate::time::{ChangeTick, ChangeTickError, WorldTick};
 
 use self::guard::RunGuard;
 
-// Event registry, retained storage, and per-component lifecycle channels.
 pub(crate) struct WorldEvents {
     pub registry: EventRegistry,
     pub storage: EventStorage,
@@ -476,7 +475,7 @@ impl World {
         self.insert_at(entity, place, value, tick)
     }
 
-    /// Writes a value or tag once the caller has checked its target and type.
+    /// Requires a live entity and a storage place resolved for `T` in this world.
     fn insert_at<T: 'static>(
         &mut self,
         entity: EntityId,
@@ -663,7 +662,8 @@ impl World {
         }
     }
 
-    /// Number of entities storing sparse component `T`.
+    /// Number of entities storing sparse data component `T`.
+    /// Registered tags and table components return [`WorldError::WrongStorageKind`].
     pub fn len_sparse<T: 'static>(&self) -> Result<usize, WorldError> {
         self.sparse_len(TypeId::of::<T>())
             .ok_or_else(|| self.no_sparse_len(TypeId::of::<T>(), type_name::<T>()))
@@ -1065,7 +1065,6 @@ impl World {
         }
     }
 
-    /// Why an entity that is not live cannot be accessed.
     #[cold]
     #[inline(never)]
     fn not_live(&self, entity: EntityId) -> WorldError {
@@ -2117,7 +2116,6 @@ mod tests {
         );
         world.bump_component_query_topology(usize::MAX);
         let entity = world.spawn().expect("spawn");
-        // Nobody listens to an unknown component.
         world.emit_component_added(entity, usize::MAX);
     }
 }

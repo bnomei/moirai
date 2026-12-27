@@ -78,7 +78,8 @@ impl<V> DenseEntityScratch<V> {
         }
     }
 
-    /// Creates empty scratch storage with capacity for at least `capacity` values.
+    /// Preallocates at least `capacity` dense slots and active-list entries.
+    /// Inserting a higher entity slot can still grow the dense slot vector.
     pub fn with_capacity(world: &World, capacity: usize) -> Self {
         Self {
             owner: world.owner.token(),
@@ -87,19 +88,21 @@ impl<V> DenseEntityScratch<V> {
         }
     }
 
-    /// Reserves capacity for at least `additional` more dense slots and values.
+    /// Reserves `additional` entries beyond each vector's current length.
+    /// This does not guarantee allocation-free insertion for higher entity slots.
     pub fn reserve(&mut self, additional: usize) {
         self.slots.reserve(additional);
         self.active.reserve(additional);
     }
 
-    /// Tries to reserve capacity for at least `additional` more dense slots and values.
+    /// Fallible version of [`Self::reserve`].
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.slots.try_reserve(additional)?;
         self.active.try_reserve(additional)
     }
 
-    /// Returns the value capacity available without growing both internal vectors.
+    /// Returns the smaller of the dense-slot and active-list capacities.
+    /// This is not the number of arbitrary entity IDs that can be inserted without allocation.
     pub fn capacity(&self) -> usize {
         self.slots.capacity().min(self.active.capacity())
     }
@@ -128,10 +131,8 @@ impl<V> DenseEntityScratch<V> {
             return Ok(slot.value.replace(value));
         }
 
-        // The occupied slot belongs to a stale generation. Assigning the new
-        // value preserves the one active-list entry for this entity slot. The
-        // stale value is dropped only after the slot records a consistent new
-        // generation/value pair, including when its destructor unwinds.
+        // Preserve the active-list entry and install the new generation before
+        // dropping the stale value, whose destructor may unwind.
         let stale = slot.value.replace(value);
         slot.generation = entity.generation();
         drop(stale);

@@ -124,7 +124,6 @@ impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
         f(effects.row_entity(slot), a, b, effects)
     }
 
-    /// The rows of a table with both components.
     #[inline(never)]
     fn table<const TESTED: bool, A, B>(
         &mut self,
@@ -150,7 +149,7 @@ impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
         Ok(())
     }
 
-    /// The rows of A whose entity also has B.
+    /// Uses A's row order and looks up B by entity slot.
     #[inline(never)]
     fn rows_of_a<const TESTED: bool, A, B>(
         &mut self,
@@ -181,7 +180,7 @@ impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
         Ok(())
     }
 
-    /// The rows of B whose entity also has A.
+    /// Uses B's row order and looks up A by entity slot.
     #[inline(never)]
     fn rows_of_b<const TESTED: bool, A, B>(
         &mut self,
@@ -460,9 +459,8 @@ impl World {
         )
     }
 
-    /// The test that decides whether a driver row with the `queried` components matches. With one,
-    /// a mutation can visit the rows in place instead of collecting their ids first: callbacks
-    /// only queue structural changes.
+    /// Builds a row test when mutation can traverse storage without collecting ids first.
+    /// Deferred structural commands keep membership stable throughout the callbacks.
     fn test_in_place<'p>(
         &self,
         plan: &'p ResolvedPlan,

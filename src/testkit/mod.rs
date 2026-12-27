@@ -1,9 +1,8 @@
 //! Deterministic replay, step records, drivers, and report comparison for host tests.
 //!
-//! Testkit runs finite checked [`StepIndex`] loops over either an [`App`](crate::app::App)
-//! ([`replay_app`]) or a host [`ReplayDriver`] built from a seed fixture. Host fixtures supply
-//! `S: Eq` snapshots and optional metrics; Moirai never reflects the type-erased
-//! [`World`](crate::world::World).
+//! Run an existing [`App`](crate::app::App) with [`replay_app`], or build a host [`ReplayDriver`]
+//! from a seed with [`run_replay`]. The host supplies deterministic behavior and `S: Eq`
+//! snapshots of the state to compare; the testkit does not inspect type-erased world state.
 //!
 //! Learn the full replay flow in [`crate::examples::tier_d::d05_deterministic_replay`].
 

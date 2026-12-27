@@ -123,8 +123,8 @@ App::update(delta)                 App::render(delta)
 Startup once                       Render stages
 FixedUpdate 0..n
 Update stages
-        │                                 │
-        └──── checked flush and frame-event cleanup ────┘
+Final command flush                No command flush
+Clear Update frame events          Clear Render frame events
 ```
 
 The standard schedule contains `Startup`, `FixedUpdate`, `Update`, and `Render`. Startup runs once;
@@ -211,9 +211,8 @@ shows how to read the retained events.
 
 ## Learn through tiered examples
 
-[`moirai::examples`](https://docs.rs/moirai-for-games/latest/moirai/examples/index.html) is the canonical
-learning path. Its 17 lessons are stable-Rust doctests that use the same public API available to
-applications.
+The 17 lessons in [`moirai::examples`](https://docs.rs/moirai-for-games/latest/moirai/examples/index.html)
+run as doctests. To try them all, run `cargo test --doc --all-features` in the repository.
 
 | Tier | Focus | Lessons |
 | --- | --- | ---: |
@@ -232,12 +231,11 @@ Moirai has no default Cargo features.
 
 | Feature | Purpose |
 | --- | --- |
-| default feature set | The dependency-free `no_std + alloc` ECS, schedule, query, event, diagnostics, Q16, and example APIs |
-| `std` | Additive standard-library integration; the core execution model remains unchanged |
-| `testkit` | Deterministic finite replay, step records, exact host snapshots, metrics, partial failure reports, and report comparison |
-| `bench-internals` | Repository benchmark seams; not a stable host-facing API |
+| `std` | Implements `std::error::Error` for library errors |
+| `testkit` | Replay a fixed number of steps, compare snapshots and metrics, and inspect partial results on failure |
+| `bench-internals` | Unstable helpers for this repository's benchmarks |
 
-Build the default constrained surface:
+Check the default `no_std + alloc` build:
 
 ```bash
 cargo check --no-default-features

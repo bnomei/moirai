@@ -1,4 +1,4 @@
-//! Generic replay loop, driver fixture wiring, and report comparison.
+//! Seeded driver execution and replay report comparison.
 
 use super::config::ReplayConfig;
 use super::driver::ReplayDriver;
@@ -6,12 +6,12 @@ use super::error::ReplayRunError;
 use super::report::{ReplayFailure, ReplayReport};
 use super::step::StepIndex;
 
-/// Run a host [`ReplayDriver`] fixture under a finite checked step policy.
+/// Run a host [`ReplayDriver`] for the configured number of steps.
 ///
 /// `factory` receives the configured seed and must return a deterministic driver. Each successful
 /// step must return a [`StepRecord`](super::record::StepRecord) whose
-/// [`StepRecord::step`](super::record::StepRecord::step) matches the checked step Moirai
-/// invoked. A mismatch fails the replay with [`ReplayRunError::StepMismatch`] while retaining any
+/// [`StepRecord::step`](super::record::StepRecord::step) matches the requested step index.
+/// A mismatch fails the replay with [`ReplayRunError::StepMismatch`] while retaining any
 /// partial report captured before the failure.
 #[allow(clippy::result_large_err)]
 pub fn run_replay<S, D, F>(
@@ -84,7 +84,8 @@ fn advance_replay_step<E>(step: StepIndex) -> Result<StepIndex, ReplayRunError<E
     step.next().map_err(|_| ReplayRunError::StepOverflow)
 }
 
-/// Compare two replay reports for seed, config, snapshot, and metric equality.
+/// Compare configuration and retained records, including step indices and world ticks.
+/// Snapshots use `Eq`; metric keys and order must match, and values are compared bit-for-bit.
 pub fn reports_match<S: Eq>(left: &ReplayReport<S>, right: &ReplayReport<S>) -> bool {
     left.seed() == right.seed()
         && left.config() == right.config()

@@ -9,7 +9,7 @@ pub trait Observer {
     fn observe(&mut self, event: DiagnosticEvent<'_>);
 }
 
-/// Non-exhaustive diagnostic event vocabulary surfaced by [`crate::App`].
+/// Execution notifications emitted by [`crate::App`].
 #[non_exhaustive]
 pub enum DiagnosticEvent<'a> {
     /// Update pass started with the host-provided delta.

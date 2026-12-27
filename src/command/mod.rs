@@ -1,7 +1,7 @@
-//! Deferred structural mutation queued during system execution.
+//! Deferred structural mutation for idle worlds and non-render systems.
 //!
-//! [`Commands`] is the public borrow of the world's command queue. Operations commit at schedule
-//! flush boundaries after preflight validation.
+//! [`Commands`] borrows the world's command queue. Operations apply after preflight
+//! validation at schedule flush boundaries or an explicit [`World::flush`](crate::World::flush).
 
 mod queue;
 

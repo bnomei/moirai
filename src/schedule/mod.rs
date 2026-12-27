@@ -1,9 +1,8 @@
 //! Deterministic ECS schedule: stages, systems, conditions, and deferred flush policy.
 //!
-//! Authoring flows through [`ScheduleBuilder`] into a compiled [`Schedule`] that
-//! [`crate::App`] executes with persistent condition cursors and per-stage set gates. Build-time
-//! validation covers ordering, event roles, flush modes, and world-lease attachment;
-//! runtime faults surface as structured stage/system fault records.
+//! [`ScheduleBuilder`] checks system order, event dependencies, and flush modes
+//! before [`crate::App`] runs the [`Schedule`]. Conditions retain their cursors
+//! across runs. Systems in the same set share a condition result within a stage.
 
 mod builder;
 mod compiled;
@@ -75,7 +74,7 @@ impl Default for RunContext {
     }
 }
 
-/// Immutable compiled schedule graph; execution is mediated by [`crate::App`].
+/// Compiled schedule with runtime enable flags and condition cursors, executed by [`crate::App`].
 pub struct Schedule {
     pub(crate) compiled: CompiledSchedule,
 }
@@ -113,12 +112,12 @@ impl UpdatePlan {
 }
 
 impl Schedule {
-    /// Empty authoring graph with no built-in stages.
+    /// Starts a schedule with no stages.
     pub fn builder() -> ScheduleBuilder {
         ScheduleBuilder::new()
     }
 
-    /// Authoring graph preloaded with Startup, FixedUpdate, Update, and Render stages.
+    /// Starts a schedule with Startup, FixedUpdate, Update, and Render stages.
     pub fn standard_builder() -> ScheduleBuilder {
         ScheduleBuilder::standard()
     }
@@ -167,8 +166,8 @@ impl Schedule {
 
     /// Creates a plan that runs only the supplied Update stages.
     ///
-    /// Startup is automatic on the first successful update and cannot be named
-    /// in a plan. Render stages belong to [`crate::App::render`].
+    /// Startup is included automatically until its stage completes and cannot be
+    /// named in a plan. Render stages belong to [`crate::App::render`].
     pub fn update_plan(
         &self,
         stages: impl IntoIterator<Item = StageId>,

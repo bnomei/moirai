@@ -1,12 +1,10 @@
-//! Unstable measurement seams for repository benchmarks.
-//!
-//! This module exists only with the non-default `bench-internals` feature. It is
-//! not a compatibility API and may change or disappear with benchmark needs.
+//! Helpers for benchmarking queries without a prepared plan. These require
+//! `bench-internals` and may change without notice.
 
 use crate::query::{QueryError, QueryParams, QuerySpec};
 use crate::world::World;
 
-/// Resolves and executes the retained ad-hoc one-component path once.
+/// Counts matches for a one-component query, including setup in the measurement.
 pub fn adhoc_query1_count<T: 'static>(
     world: &mut World,
     spec: &QuerySpec,
@@ -14,7 +12,7 @@ pub fn adhoc_query1_count<T: 'static>(
     Ok(world.query::<T>(spec, QueryParams::new())?.count())
 }
 
-/// Resolves and executes the retained ad-hoc two-component path once.
+/// Counts matches for a two-component query, including setup in the measurement.
 pub fn adhoc_query2_count<A: 'static, B: 'static>(
     world: &mut World,
     spec: &QuerySpec,

@@ -172,7 +172,7 @@ fn run_stage_inner(
     Ok(())
 }
 
-/// Flushes deferred commands after the last Update stage when flush mode is Final.
+/// Flushes remaining deferred commands after the last selected Update stage.
 pub(crate) fn final_update_flush(
     world: &mut World,
     observer: &mut Option<Box<dyn Observer>>,
@@ -228,7 +228,6 @@ fn evaluate_system_conditions(
             .all(|condition| condition.evaluate(world, context))
 }
 
-// Keep event construction lazy when no observer is installed.
 fn emit<'a>(observer: &mut Option<Box<dyn Observer>>, event: impl FnOnce() -> DiagnosticEvent<'a>) {
     if let Some(observer) = observer.as_mut() {
         observer.observe(event());

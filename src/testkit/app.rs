@@ -14,10 +14,11 @@ use super::step::StepIndex;
 type RecordValidation<S> =
     Result<(ReplayReport<S>, StepRecord<S>), ReplayFailure<ReplayRunError<AppError>, S>>;
 
-/// Capture replay evidence from an [`App`](crate::app::App) across a finite [`ReplayConfig`].
+/// Run a configured number of app updates and retain snapshots and metrics.
 ///
-/// Each replay step runs `update_with`, then records a host fixture snapshot and metrics after
-/// the final structural flush and before the frame is cleared. Failures return a
+/// Each step samples the world through `update_with`, after the final structural flush and
+/// before Update-frame events are cleared. The seed is recorded in the report; this function
+/// does not seed or rebuild the supplied app. Failures return a
 /// [`ReplayFailure`] with any step records already captured under the configured
 /// [`CapturePolicy`](super::config::CapturePolicy).
 #[allow(clippy::result_large_err)]

@@ -273,7 +273,7 @@ fn a_replaced_value_that_panics_inside_a_deferred_spawn_leaves_the_table_consist
     for options in [ComponentOptions::table(), ComponentOptions::sparse()] {
         let mut world = fragile_world(options);
         let held = Rc::new(());
-        // From here on, the world knows every transition that these components can take.
+        // Cache the table transitions before triggering the panic during a deferred spawn.
         let kept = world
             .spawn_bundle((Position(1), Fragile(false), Rc::clone(&held)))
             .unwrap();
@@ -312,7 +312,7 @@ fn deferred_spawns_fill_their_table_rows_in_any_order_of_components() {
         .unwrap();
     let mut world = builder.build().unwrap();
     let mut spawned = Vec::new();
-    // Later rounds know more and more of the transitions that these orders need.
+    // Repeat each insertion order with the table transitions cached.
     for round in 0..3 {
         let mut commands = world.commands().unwrap();
         let (a, b, c) = (Position(round), Velocity(10 + round), Mass(20 + round));
@@ -324,7 +324,6 @@ fn deferred_spawns_fill_their_table_rows_in_any_order_of_components() {
             commands.spawn_bundle((c, b, a)).unwrap(),
             commands.spawn_bundle((b, a, c)).unwrap(),
         ];
-        // The batch goes on with a spawned entity after other commands.
         commands.insert(ids[0], c).unwrap();
         world.flush().unwrap();
         for (at, id) in ids.into_iter().enumerate() {
@@ -333,7 +332,7 @@ fn deferred_spawns_fill_their_table_rows_in_any_order_of_components() {
             assert_eq!(world.get::<Velocity>(id).unwrap(), Some(&b));
             assert_eq!(world.get::<Mass>(id).unwrap(), Some(&c));
         }
-        // The first entity gets its last component at the end of the batch.
+        // The first entity enters the final table last.
         spawned.extend([ids[1], ids[2], ids[3], ids[0]]);
     }
     let mut query = world

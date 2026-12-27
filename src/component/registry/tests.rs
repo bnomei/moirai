@@ -94,7 +94,6 @@ fn registries_too_large_for_the_directory_still_find_their_types() {
 
 #[test]
 fn directory_tags_find_every_registered_type() {
-    // Forty types share some of their buckets, and some of their neighbors' buckets.
     let ids = array_types!(
         0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
         20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39

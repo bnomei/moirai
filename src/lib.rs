@@ -1,20 +1,13 @@
 //! Moirai is a single-threaded, `no_std + alloc` entity-component-system library.
 //!
-//! The public surface is a set of concept-level namespaces, curated root re-exports,
-//! and a smaller system-authoring prelude. Implementation modules such as allocators,
-//! registries, storage engines, command queues, and schedule runners stay private.
-//!
-//! # Crate root and prelude admission
-//!
-//! Common application, world, schedule, query, bundle, state, and time vocabulary is
-//! available at the crate root. [`prelude`] contains the subset normally needed to
-//! author systems. Advanced construction helpers such as [`world::BundleWriter`] stay
-//! in their semantic namespace.
+//! Import [`prelude`] for the types commonly used in systems. The crate root also
+//! exports builders and error types. Look in the individual modules for specialized
+//! helpers such as [`world::BundleWriter`].
 //!
 //! # Learn by example
 //!
-//! [`examples`] is the canonical ordered learning path. Its stable, runnable doctests
-//! progress from a first app through scheduling, queries, and deterministic replay.
+//! The runnable [`examples`] take you from your first app through scheduling,
+//! queries, and deterministic replay.
 //!
 //! For one entity, use [`World::get`]. If you already have a list of entity IDs,
 //! use [`World::reader`] to resolve the component once. To find matching entities

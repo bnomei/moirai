@@ -32,8 +32,7 @@ impl ResourceSlotHint {
 
     #[inline(always)]
     fn resolve(&self, world: &World, key: impl FnOnce() -> TypeId) -> Option<usize> {
-        // WorldBuilder consumes a fresh owner with its finalized registry.
-        // Value/tick changes leave slots fixed; swapping worlds swaps the owner.
+        // Resource slots remain fixed within a world; hints from another world must be resolved again.
         if self.owner != world.owner().token() {
             return world.resource_slot(key());
         }
@@ -146,7 +145,7 @@ impl StateValueProbe {
 #[derive(Clone)]
 pub struct Condition {
     kind: ConditionKind,
-    // Only the root keeps this summary; boxed children need no extra storage.
+    // Summarizes temporal predicates in the root's condition tree.
     pub(super) has_cursors: bool,
 }
 

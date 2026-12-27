@@ -3,11 +3,11 @@
 //! [`StageOperation`] partitions Update and Render passes so frame-scoped events and flush policy
 //! can target the correct host operation.
 
-/// Which [`crate::App`] operation owns a stage, frame channel, or structural command surface.
+/// The [`crate::App`] operation associated with a stage, frame event channel, or command context.
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StageOperation {
-    /// Variable-timestep simulation pass driven by [`crate::App::update`].
+    /// Simulation pass driven by [`crate::App::update`], including fixed substeps.
     Update,
     /// Presentation pass driven by [`crate::App::render`].
     Render,

@@ -108,7 +108,6 @@ fn caller_authored_execution_order_startup_once_and_render_separate() {
     schedule.fixed(FixedConfig::new(Duration::from_millis(16)).expect("fixed"));
 
     let mut builder = AppBuilder::with_schedule_builder(schedule);
-    // Retain full AppBuilder surface after with_schedule_builder.
     let _ = builder.schedule_builder();
     let _ = builder.world_builder();
     let mut app = builder.build().expect("app");
@@ -247,7 +246,7 @@ fn caller_authored_stage_flush_and_final_flush_are_distinct() {
     schedule
         .set_stage_flush_mode("First", FlushMode::Stage)
         .expect("stage flush");
-    // Second keeps default Final from ScheduleBuilder::new.
+    // Second uses the default FlushMode::Final.
 
     schedule
         .add_system(System::new("spawn", "First", move |world, _dt| {
@@ -409,8 +408,7 @@ fn caller_authored_observer_receives_authored_stage_identities() {
         systems.borrow().as_slice(),
         ["input_sys", "sim_sys", "fixed_sys"]
     );
-    // Stage flushes for each Update stage with FlushMode::Stage plus the
-    // operation-final flush — distinct boundaries, not "one total flush".
+    // The observer sees both stage flushes and the final update flush.
     assert!(*flushes.borrow() >= 2);
 
     stages.borrow_mut().clear();

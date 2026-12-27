@@ -140,7 +140,7 @@ impl World {
 }
 
 impl World {
-    /// Whether a live row passes every structural term.
+    /// Tests a live row's remaining structural terms, assuming covered components are present.
     #[inline(never)]
     pub(crate) fn row_passes(
         &self,
@@ -214,7 +214,8 @@ pub(crate) struct Settled<'w> {
     admitted: bool,
 }
 
-/// Decides the rows of a visit that cannot keep the store bits borrowed.
+/// Structural test for mutation callbacks that need mutable access to the allocator.
+/// Stores masks rather than borrowing the allocator's membership bits.
 #[derive(Clone, Copy)]
 pub(crate) struct RowTest<'p> {
     stores: StoreTest,
@@ -235,7 +236,7 @@ impl RowTest<'_> {
         self.stores.is_any()
     }
 
-    /// Which of the next rows pass, as in [`StoreFilter::passing`].
+    /// Matching-row mask for up to 32 slots, as in [`StoreFilter::passing`].
     #[inline(never)]
     pub(crate) fn passing(&self, bits: &StoreBits, slots: &[u32]) -> u32 {
         let rows = self.stores.passing(bits, slots);
@@ -326,7 +327,8 @@ impl<'w> Settled<'w> {
         Some(settled.with_stores(world, plan))
     }
 
-    /// Build a store-bit filter only if it can decide every remaining predicate.
+    /// Builds a mutation row test when no temporal or unsettled table predicates remain.
+    /// Sparse terms may span multiple membership words.
     pub(crate) fn row_test(
         plan: &ResolvedPlan,
         covered: [usize; 2],
@@ -419,7 +421,7 @@ impl<'w> Settled<'w> {
         self.tables && term.table || covers(self.covered, term)
     }
 
-    /// Whether the live entity in `slot` passes every structural term.
+    /// Tests remaining structural terms for a live slot; covered components are assumed present.
     #[inline(always)]
     pub(crate) fn passes(&mut self, world: &World, slot: u32, plan: &ResolvedPlan) -> bool {
         self.stores.passes(slot)
@@ -427,8 +429,7 @@ impl<'w> Settled<'w> {
             && (self.masked || stores_pass(world, slot, plan, self.covered))
     }
 
-    /// Which of the live entities in up to 32 `slots` pass every structural term, as in
-    /// [`StoreFilter::passing`].
+    /// Matching-row mask for up to 32 live slots, assuming covered components are present.
     pub(crate) fn passing(&mut self, world: &World, slots: &[u32], plan: &ResolvedPlan) -> u32 {
         let mut rows = self.stores.passing(slots);
         if !self.masked && rows != 0 {
@@ -565,7 +566,8 @@ pub(crate) fn validate_exact_ids(world: &World, plan: &ResolvedPlan) -> Result<(
     validate_exact_availability(world, plan)
 }
 
-/// Prepared handles already validated ownership of their immutable ordered list.
+/// Rechecks availability and live duplicates without repeating list ownership validation.
+/// Prepared handles validate ownership when binding the immutable list.
 pub(crate) fn validate_exact_availability(
     world: &World,
     plan: &ResolvedPlan,

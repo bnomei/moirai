@@ -1617,8 +1617,7 @@ fn prepared_query2_mutation_skips_entities_missing_second() {
     );
 }
 
-/// Which rows a mutation visits and stamps must not depend on where the components are stored,
-/// which of them drives the traversal, or how the callback ends.
+// If the callback fails or panics, only rows visited up to and including that call get stamped.
 #[test]
 fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing() {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -1656,7 +1655,7 @@ fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing
             .register_component::<Player>(ComponentOptions::tag())
             .unwrap();
         let mut world = builder.build().unwrap();
-        // The driver has more than two groups of 32 rows, which filters are tested in.
+        // The smaller population spans two full 32-row batches and a partial batch.
         let ids: Vec<_> = (0..180)
             .map(|i| {
                 let id = world.spawn().unwrap();
@@ -1919,8 +1918,7 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
     struct Slowed(#[allow(dead_code)] i32);
     struct Late(#[allow(dead_code)] i32);
 
-    // Stores are tracked in words of 32 or 64. Padding splits the filters between two of them, or
-    // moves all of them past the first.
+    // Padding puts the filter bits on either side of a word boundary or entirely beyond it.
     let layouts = [(0, false), (0, true), (61, false), (61, true), (70, false)];
     for (padding, table) in layouts {
         let storage = || match table {
@@ -1944,7 +1942,7 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
             .unwrap();
         let mut world = builder.build().unwrap();
         let (mut ids, mut bare) = (Vec::new(), Vec::new());
-        // More than two groups of 32, which filters are tested in.
+        // Exercise full filter batches and a partial final batch.
         for index in 0..90 {
             let id = world
                 .spawn_bundle((Position(index), TablePos(index)))
@@ -2044,7 +2042,7 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
             for query in &mut filters {
                 let read = query.iter(&mut world, QueryWindow::All).unwrap();
                 let read: Vec<_> = read.map(|(id, a, b)| (id, a.0, b.0)).collect();
-                // Polling hands over to internal iteration at any row.
+                // Switching from next to for_each must preserve the rest of the current batch.
                 for polled in [1, 2, step] {
                     let mut rows = query.iter(&mut world, QueryWindow::All).unwrap();
                     let mut ids: Vec<_> = rows.by_ref().take(polled).map(|row| row.0).collect();

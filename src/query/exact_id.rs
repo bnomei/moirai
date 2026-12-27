@@ -6,6 +6,6 @@ pub enum ExactIdPolicy {
     /// Skip ids that are unavailable or fail structural filters.
     #[default]
     SkipUnavailable,
-    /// Fail resolution on the first unavailable or policy-violating id.
+    /// Reject the first unavailable or structurally non-matching id during validation.
     ErrorOnUnavailable,
 }

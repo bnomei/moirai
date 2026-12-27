@@ -1,6 +1,6 @@
 //! # D04 — Use deterministic fixed-point values
 //!
-//! **Goal:** perform checked Q16.16 arithmetic without exposing representation details.
+//! **Goal:** calculate distance from speed and time using checked multiplication.
 //!
 //! ```
 //! use moirai::Q16;
@@ -14,8 +14,8 @@
 //! assert!(Q16::ONE.checked_div(Q16::ZERO).is_err());
 //! ```
 //!
-//! `Q16` stores a private Q16.16 representation and makes overflow, underflow, and
-//! division by zero explicit. Saturating variants are available when clamping is intended.
+//! Use `checked_mul` to detect an out-of-range result or `saturating_mul` to
+//! clamp it. Division by zero returns an error even with `saturating_div`.
 
 #![cfg_attr(
     feature = "testkit",

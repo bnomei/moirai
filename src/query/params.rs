@@ -1,7 +1,7 @@
 //! Execution options for one-shot [`World`](crate::world::World) query calls.
 //!
-//! Choose an explicit [`ChangeTick`], a reusable [`QueryCursor`], or a
-//! membership/result cache handle. `since` and `cursor` are mutually exclusive.
+//! An explicit [`ChangeTick`] or reusable [`QueryCursor`] can be combined with a cache handle.
+//! Setting `since` clears `cursor` and vice versa; cache setters also replace one another.
 
 use crate::query::{QueryCache, QueryCursor, QueryResultCache};
 use crate::time::ChangeTick;

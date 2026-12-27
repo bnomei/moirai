@@ -1,6 +1,4 @@
-//! Deterministic fixed-point helpers for host-side simulation math.
-//!
-//! [`Q16`] provides Q16.16 arithmetic suitable for reproducible ECS-side calculations.
+//! Checked and saturating fixed-point arithmetic for simulations.
 
 mod q16;
 

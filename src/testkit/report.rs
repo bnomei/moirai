@@ -1,4 +1,4 @@
-//! Completed replay evidence and partial failure reports.
+//! Retained replay snapshots and partial reports returned on failure.
 
 use alloc::vec::Vec;
 
@@ -6,7 +6,7 @@ use super::config::ReplayConfig;
 use super::record::{StepRecord, StepSnapshot};
 use super::step::StepIndex;
 
-/// Completed replay evidence for a finite run.
+/// Replay configuration and snapshots retained by its capture policy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayReport<S> {
     seed: u64,
@@ -14,7 +14,7 @@ pub struct ReplayReport<S> {
     steps: Vec<StepSnapshot<S>>,
 }
 
-/// Failed replay step with partial evidence retained.
+/// Failure with the step index and any previously retained records.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayFailure<E, S> {
     step: StepIndex,
@@ -65,7 +65,7 @@ impl<E, S> ReplayFailure<E, S> {
         }
     }
 
-    /// Checked replay step where the run failed.
+    /// Step being executed or advanced when the run failed.
     pub fn step(&self) -> StepIndex {
         self.step
     }

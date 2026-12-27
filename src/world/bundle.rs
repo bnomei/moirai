@@ -1,9 +1,7 @@
 //! Component [`Bundle`] insertion for spawn and deferred commands.
 //!
-//! [`BundleWriter`] routes writes through immediate world mutation, queued commands,
-//! or query-side command enqueue depending on the active spawn path.
-//! Queued writes own their payloads but do not populate storage or record sparse-store
-//! membership until flush commits them through World.
+//! [`BundleWriter`] inserts components immediately for a world spawn. For commands
+//! issued directly or from a query, the queue owns the values until flush.
 
 use crate::command::ErasedComponentValue;
 use crate::component::ComponentId;
@@ -104,10 +102,9 @@ impl Bundle for DynamicBundle {
     }
 }
 
-/// Checked bundle write surface for immediate, deferred, and query enqueue paths.
-/// Immediate writes use World insertion and its membership/lifecycle bookkeeping; queued
-/// writes only enqueue owned payloads. The caller handles rollback on a returned error;
-/// the writer itself provides no rollback guard for errors or unwinding destructors.
+/// Writes components to the entity being spawned, either immediately or through commands.
+/// If a write fails, the spawn operation handles rollback. Dropping the writer does
+/// not undo earlier writes.
 pub struct BundleWriter<'w> {
     entity: EntityId,
     target: BundleTarget<'w>,

@@ -1,10 +1,10 @@
 //! Top-level ECS application owning [`World`] and [`Schedule`].
 //!
-//! Construction flows through [`AppBuilder`]. [`App::update`] and [`App::render`] advance
-//! [`crate::time::WorldTick`], run fixed substeps when configured, flush deferred commands,
-//! clear frame-scoped events, and emit [`crate::diagnostics::DiagnosticEvent`]s to an optional
-//! [`crate::diagnostics::Observer`]. The first terminal [`AppFault`] is retained on exhaustion,
-//! system failure, or panic.
+//! [`AppBuilder`] constructs the world and schedule. Update advances [`crate::time::WorldTick`],
+//! runs configured fixed substeps, and flushes deferred commands; Render runs presentation stages.
+//! Both passes clear their frame-scoped events and notify an optional
+//! [`crate::diagnostics::Observer`]. Exhaustion, system failures, and unwinding during guarded
+//! execution retain the first terminal [`AppFault`].
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -66,7 +66,7 @@ pub struct App {
     observer: Option<Box<dyn Observer>>,
 }
 
-/// Checked application construction: world seeding, schedule authoring, observer wiring.
+/// Builds an application from world registrations, systems, and an optional observer.
 pub struct AppBuilder {
     world_builder: WorldBuilder,
     schedule_builder: ScheduleBuilder,
@@ -112,7 +112,7 @@ impl App {
         &self.world
     }
 
-    /// Mutable world access between passes when the app is not faulted.
+    /// Mutable world access between passes, including after a terminal fault.
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
     }
@@ -133,7 +133,7 @@ impl App {
     }
 
     /// Borrows the original error if the first terminal fault came from a typed system
-    /// and its cause has type `E`. Legacy string errors and engine faults have no cause.
+    /// and its cause has type `E`. String errors and engine faults have no typed cause.
     pub fn fault_cause<E: 'static>(&self) -> Option<&E> {
         self.fault_cause.as_deref()?.downcast_ref()
     }
@@ -154,14 +154,14 @@ impl App {
 
     /// Runs a validated subset of Update stages.
     ///
-    /// Startup still runs once before the first successful planned update. The
+    /// Startup runs once when its stage is first reached. The
     /// selected stages retain compiled order, share one world tick, final flush,
     /// and Update-frame event cleanup.
     pub fn update_plan(&mut self, delta_seconds: f32, plan: &UpdatePlan) -> Result<(), AppError> {
         self.update_inner(delta_seconds, Some(plan), |_| ())
     }
 
-    /// Runs Update and returns a value observed from the world after frame cleanup.
+    /// Runs Update and observes the world after the final flush, before frame events are cleared.
     pub fn update_with<R>(
         &mut self,
         delta_seconds: f32,
@@ -298,7 +298,7 @@ impl App {
         self.render_with(delta_seconds, |_| ())
     }
 
-    /// Runs Render and returns a value observed from the world after frame cleanup.
+    /// Runs Render and observes the world before Render-frame events are cleared.
     pub fn render_with<R>(
         &mut self,
         delta_seconds: f32,
@@ -524,10 +524,8 @@ impl AppBuilder {
 
     /// Creates a builder with a fresh world and a caller-authored schedule.
     ///
-    /// Unlike [`Self::new`], this does **not** install
-    /// [`ScheduleBuilder::standard`]. The supplied [`ScheduleBuilder`] is kept
-    /// exactly as authored: stages are not prepended, appended, synthesized,
-    /// reordered, or replaced, and flush policy is not rewritten.
+    /// Preserves the supplied stage order and flush policies without adding
+    /// [`ScheduleBuilder::standard`] stages.
     ///
     /// [`ScheduleBuilder::new`] defaults Update stages to [`FlushMode::Final`].
     /// That differs from the standard template, which uses [`FlushMode::Stage`].
@@ -590,12 +588,12 @@ impl AppBuilder {
         }
     }
 
-    /// Mutable world construction surface for component and resource registration.
+    /// Access to component and resource registration before the world is built.
     pub fn world_builder(&mut self) -> &mut WorldBuilder {
         &mut self.world_builder
     }
 
-    /// Mutable schedule authoring surface for systems, sets, and ordering.
+    /// Access to stage, system, set, and ordering configuration.
     pub fn schedule_builder(&mut self) -> &mut ScheduleBuilder {
         &mut self.schedule_builder
     }
@@ -668,7 +666,7 @@ impl AppBuilder {
         Ok(self)
     }
 
-    /// Orders one set before another within shared stage ordering.
+    /// Orders one set before another within each stage they share.
     pub fn order_set_before(
         &mut self,
         before: &SystemSet,
@@ -678,7 +676,7 @@ impl AppBuilder {
         Ok(self)
     }
 
-    /// Orders one set after another within shared stage ordering.
+    /// Orders one set after another within each stage they share.
     pub fn order_set_after(
         &mut self,
         after: &SystemSet,
@@ -1231,7 +1229,6 @@ mod tests {
             crate::schedule::stage_operation_for_test(app.schedule(), stage::RENDER),
             Some(StageOperation::Render)
         );
-        // No duplicated FixedUpdate/Render and no synthetic Update stage.
         assert_eq!(
             expected
                 .iter()

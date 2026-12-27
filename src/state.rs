@@ -1,8 +1,8 @@
 //! Explicit host state machine backed by a [`crate::world::World`] resource.
 //!
-//! [`State`] queues at most one pending transition per frame. [`apply`] commits pending values on a
-//! dedicated schedule boundary; [`on_exit`], [`on_transition`], and [`on_enter`] observe the ordered
-//! transition lifecycle through [`crate::schedule::Condition`] gates.
+//! [`State`] holds one pending transition until an [`apply`] system commits it.
+//! Order [`on_exit`] before [`apply`], and [`on_transition`] and [`on_enter`] after it,
+//! to observe the transition through [`crate::schedule::Condition`] gates.
 
 use crate::time::ChangeTick;
 
@@ -16,7 +16,7 @@ pub enum StateError {
     RequestCounterExhausted,
 }
 
-/// Host-owned state resource with explicit current, previous, and pending boundaries.
+/// State resource holding current, previous, and pending values.
 pub struct State<S: Eq + 'static> {
     current: S,
     previous: Option<S>,
@@ -61,7 +61,10 @@ impl<S: Eq + 'static> State<S> {
         self.pending.as_ref().map(|_| self.pending_request_tick)
     }
 
-    /// Queues `next` for commit by [`apply`]; idempotent when already current or pending.
+    /// Queues `next` for commit by [`apply`].
+    ///
+    /// Repeating the pending target is a no-op; any other target conflicts while
+    /// a request is pending. With no pending request, the current value is a no-op.
     pub fn request(&mut self, next: S) -> Result<(), StateError> {
         if let Some(pending) = &self.pending {
             if *pending == next {
@@ -88,7 +91,7 @@ impl<S: Eq + 'static> State<S> {
     }
 }
 
-/// Installs an explicit state-transition system for `State<S>`.
+/// Creates a system that commits pending transitions for `State<S>`.
 pub fn apply<S: Eq + 'static>(
     name: impl Into<alloc::string::String>,
     stage_label: impl Into<alloc::string::String>,
@@ -137,8 +140,8 @@ pub fn on_transition<S: Eq + 'static>(
         .requires_resource::<State<S>>()
 }
 
-/// Creates a post-apply enter hook. It has the same transition boundary as
-/// [`on_transition`] and is named for host lifecycle readability.
+/// Creates an enter hook with the same condition as [`on_transition`].
+/// Order it after [`apply`] to observe the new [`State::current`] value.
 pub fn on_enter<S: Eq + 'static>(
     name: impl Into<alloc::string::String>,
     stage_label: impl Into<alloc::string::String>,

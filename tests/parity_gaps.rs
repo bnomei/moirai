@@ -1,5 +1,3 @@
-//! Preserve/adapt parity closures not covered by 1:1 named source tests.
-
 use moirai::component::{ComponentOptions, RegistrationError};
 use moirai::event::{EventOptions, EventReaderStart};
 use moirai::query::{QueryError, QueryPolicy, QuerySpec, QueryWindow};

@@ -1,4 +1,4 @@
-//! [`World`] and flush error vocabulary.
+//! [`World`](crate::world::World) and flush errors.
 //!
 //! [`WorldError`] covers entity ownership, component registration, structural mutation
 //! guards, resource scopes, events, and command flush failures.
@@ -8,7 +8,7 @@ use crate::entity::EntityId;
 use crate::time::ChangeTick;
 use alloc::string::String;
 
-/// Entity allocator faults surfaced through [`WorldError::Allocator`].
+/// Entity slot failures reported by [`WorldError::Allocator`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorldAllocatorError {
@@ -21,11 +21,11 @@ pub enum WorldAllocatorError {
 pub struct FlushReport {
     /// Number of deferred commands committed by the flush.
     pub commands_applied: usize,
-    /// Change tick issued for the committed batch.
+    /// Change tick issued for the batch, or the current change tick for an empty queue.
     pub change_tick: ChangeTick,
 }
 
-/// Command preflight or commit failure during [`crate::world::World::flush`].
+/// Deferred command validation and change-tick failures.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlushError {

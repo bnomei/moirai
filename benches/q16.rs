@@ -3,9 +3,7 @@ use moirai::math::{Q16Error, Q16};
 const ONE_BITS: i32 = 1 << Q16::FRAC_BITS;
 const HALF_BITS: i32 = ONE_BITS / 2;
 
-// The corpora are deliberately static so every revision sees identical operands. Passing each
-// pair through black_box keeps the values dynamic from the optimizer's point of view while
-// leaving input construction outside the timed operation.
+// Keep operand construction outside the timed loop and use black_box to prevent constant folding.
 const MUL_CORPUS: &[(i32, i32)] = &[
     (ONE_BITS, ONE_BITS),
     (81_920, HALF_BITS),

@@ -1,4 +1,4 @@
-//! # D05 — Capture deterministic replay evidence
+//! # D05 — Compare two replay runs
 //!
 //! **Goal:** run the same app twice and compare exact post-flush snapshots.
 //!
@@ -27,8 +27,8 @@
 //! assert_eq!(first.snapshots().collect::<Vec<_>>(), vec![&Tick(1), &Tick(2), &Tick(3)]);
 //! ```
 //!
-//! `replay_app` captures after the final structural flush of each update. The host
-//! supplies exact snapshots and metrics; Moirai supplies finite stepping and partial
-//! failure evidence without reflecting the type-erased world.
+//! `replay_app` takes each snapshot after the update's final flush. This example
+//! compares only world ticks. To detect differences in gameplay, include the
+//! relevant component or resource values in your snapshot.
 //!
-//! **Next:** return to [`crate::examples`] or use the crate's API reference for your host.
+//! **Next:** return to [`crate::examples`].

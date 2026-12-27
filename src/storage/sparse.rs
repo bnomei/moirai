@@ -1,7 +1,7 @@
 //! Sparse set with dense iteration and per-value change detection.
 //!
-//! `entity.slot()` maps through `sparse` into parallel `dense`, `data`, `added`, and `changed`
-//! vectors so queries can scan populations without walking empty slots.
+//! A slot-to-row mapping indexes dense entity slots, values, and added/changed ticks,
+//! so queries can scan populations without walking empty slots.
 //! Membership is slot-only: World validates ownership and generation before direct access,
 //! and removes rows before slot reuse. Dense rows may move on any removal.
 

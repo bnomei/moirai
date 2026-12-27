@@ -20,7 +20,7 @@ pub(crate) struct EventStorage {
     dirty_frame_channels: [Vec<usize>; 2],
 }
 
-/// Retention and sequence state for one event type.
+/// Retention and sequence state for one event channel.
 pub(crate) struct EventChannel {
     /// Allocate on first send. Frame cleanup only touches the channel metadata.
     stored: Option<Box<Stored>>,
@@ -36,7 +36,7 @@ pub(crate) struct EventChannel {
 /// their payloads until overwritten or dropped with the channel.
 type Entries<E> = VecDeque<EventEntry<E>>;
 
-/// Lifecycle queues have concrete payload types. User-defined queues use type erasure.
+/// Lifecycle payload types use dedicated variants; other payload types use type erasure.
 enum Stored {
     Added(Entries<ComponentAdded>),
     Removed(Entries<ComponentRemoved>),
@@ -154,7 +154,7 @@ impl EventStorage {
         Some(channel)
     }
 
-    // Share the admission path across user-defined event types.
+    // Avoid duplicating sequence and retention checks for every event type.
     #[inline(never)]
     fn admit_shared(&mut self, index: usize) -> Option<&mut EventChannel> {
         self.admit(index)

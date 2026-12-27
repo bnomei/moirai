@@ -24,7 +24,7 @@ pub struct EventId {
 pub enum EventRetention {
     /// Cleared at the end of one [`crate::operation::StageOperation`] pass.
     Frame(StageOperation),
-    /// Retained until explicitly pruned by bounded policy or channel closure.
+    /// Retained without automatic pruning for the lifetime of the channel.
     Manual,
     /// Retains at most `capacity` newest payloads; slow readers may lag.
     Bounded(usize),
@@ -46,7 +46,7 @@ impl EventOptions {
         }
     }
 
-    /// Manual retention until bounded pruning or channel closure.
+    /// Retention without automatic pruning for the lifetime of the channel.
     pub fn manual() -> Self {
         Self {
             retention: EventRetention::Manual,

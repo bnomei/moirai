@@ -275,7 +275,7 @@ impl ComponentId {
         Self { owner, index }
     }
 
-    /// Dense registry index for diagnostics and lifecycle event wiring.
+    /// Index within this world's registry. Other worlds can reuse the same index.
     pub fn index(&self) -> usize {
         self.index as usize
     }

@@ -17,7 +17,7 @@ use super::plan::{ResolvedPlan, TraversalSource};
 
 const RETIRED_GENERATION: u32 = u32::MAX;
 
-/// Cached structural membership for one query fingerprint and owner generation.
+/// Cached structural membership for one query fingerprint and cache-slot generation.
 #[derive(Clone, Debug)]
 pub(crate) struct MembershipCacheSlot {
     pub generation: u32,
@@ -75,8 +75,8 @@ impl QueryTopologySnapshot {
         self.global_revision = revision;
     }
 
-    /// Only for the same prepared typed handle. Both possible Q2 drivers are
-    /// required components, so reselection cannot change the dependency set.
+    /// A two-component query requires both components, so changing which one
+    /// drives iteration leaves the same revisions to track.
     pub(crate) fn refresh_typed_revisions(&mut self, world: &World) {
         debug_assert!(self.entity_revision.is_none());
         for (index, revision) in &mut self.component_revisions {

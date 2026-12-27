@@ -6,9 +6,9 @@ use core::fmt;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CapturePolicy {
-    /// Capture after every successful step.
+    /// Retain the record from every successful step.
     EveryStep,
-    /// Capture only after the final configured step.
+    /// Retain only the final step's record; intermediate steps are still sampled.
     FinalOnly,
 }
 
@@ -29,7 +29,8 @@ pub enum ReplayConfigError {
 }
 
 impl ReplayConfig {
-    /// Build a finite replay policy. `seed` is forwarded to the host driver fixture; Moirai owns no RNG.
+    /// Configure a nonzero step count and record-retention policy.
+    /// `run_replay` passes `seed` to its driver factory; `replay_app` only records it.
     pub fn new(seed: u64, steps: u32, capture: CapturePolicy) -> Result<Self, ReplayConfigError> {
         if steps == 0 {
             return Err(ReplayConfigError::ZeroSteps);
@@ -41,7 +42,7 @@ impl ReplayConfig {
         })
     }
 
-    /// Replay seed recorded in the report and passed to the driver fixture.
+    /// Seed recorded in the report and passed to the factory by `run_replay`.
     pub fn seed(&self) -> u64 {
         self.seed
     }

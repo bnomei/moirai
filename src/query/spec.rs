@@ -1,4 +1,4 @@
-//! Structural query selection and filter authoring.
+//! Component, tag, change-window, and exact-id query filters.
 //!
 //! Build a [`QuerySpec`] with required components, tag markers, exclusions, change-detection
 //! filters, and optional caller-ordered exact entity ids. Resolution happens against one world schema.
@@ -10,7 +10,7 @@ use crate::component::ComponentId;
 use crate::query::ExactIdPolicy;
 use crate::EntityId;
 
-/// Immutable description of which entities a query should visit and how to filter them.
+/// Query filters resolved against a world's component registry before traversal.
 #[derive(Clone, Debug, Default)]
 pub struct QuerySpec {
     pub(crate) required: Vec<TypeId>,
@@ -35,13 +35,13 @@ impl QuerySpec {
         Self::default()
     }
 
-    /// Require a registered data component type.
+    /// Require a registered component type.
     pub fn with<T: 'static>(mut self) -> Self {
         self.required.push(TypeId::of::<T>());
         self
     }
 
-    /// Require a registered data component by [`ComponentId`].
+    /// Require a registered component by [`ComponentId`].
     pub fn with_id(mut self, id: ComponentId) -> Self {
         self.required_ids.push(id);
         self

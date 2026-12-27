@@ -121,7 +121,6 @@ struct Second {
     driver_revisions: (u64, u64),
 }
 
-/// The change window of one execution.
 struct Run<'c> {
     since: ChangeTick,
     captured_now: ChangeTick,
@@ -362,9 +361,7 @@ impl World {
             second: Second {
                 index,
                 is_table,
-                // Force the cached semantic plan's physical driver to be selected
-                // from the current populations, even if the plan cache was filled
-                // before a cardinality crossover.
+                // The smaller component set may have changed since the plan was cached.
                 driver_revisions: (u64::MAX, u64::MAX),
             },
             marker: PhantomData,
@@ -581,7 +578,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
         self.for_each_mut_mut_with_effects(world, window, |entity, a, b, _| f(entity, a, b))
     }
 
-    /// Mutable traversal over both components with optional [`QueryEffects`].
+    /// Mutable traversal over both components that may enqueue commands or emit declared events.
     pub fn for_each_mut_mut_with_effects(
         &mut self,
         world: &mut World,
@@ -601,7 +598,7 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
         self.for_each_mut_read_with_effects(world, window, |entity, a, b, _| f(entity, a, b))
     }
 
-    /// Mixed mut/read traversal with optional [`QueryEffects`].
+    /// Mutate A and read B while queuing commands or sending declared events.
     pub fn for_each_mut_read_with_effects(
         &mut self,
         world: &mut World,

@@ -1,14 +1,10 @@
-//! Progressive, runnable lessons for learning Moirai through its public API.
-//!
-//! Start with [`tier_a`] and follow each lesson's **Next** link. The tiers build
-//! from direct world construction to scheduled behavior, queries, and host-side
-//! verification. Every lesson is a normal stable-Rust doctest; none requires a
-//! tutorial-only runtime API.
+//! Start with [`tier_a`] and follow each lesson's **Next** link, or pick a topic
+//! below. Run the examples with `cargo test --doc --all-features`.
 //!
 //! - [`tier_a`]: world and application foundations.
 //! - [`tier_b`]: scheduled behavior and data flow.
 //! - [`tier_c`]: prepared queries and controlled side effects.
-//! - [`tier_d`]: host integration, constrained data, and deterministic replay.
+//! - [`tier_d`]: system locals, diagnostics, scratch data, fixed-point math, and replay.
 
 pub mod tier_a;
 pub mod tier_b;

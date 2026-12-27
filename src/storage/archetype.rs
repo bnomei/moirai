@@ -1,7 +1,7 @@
 //! Archetype-grouped table storage with entity migration.
 //!
 //! Entities sharing the same table-component signature live in one archetype row set.
-//! Inserts and removals relocate rows between archetypes while preserving change ticks.
+//! Membership changes relocate rows while preserving the retained components' change ticks.
 //! Locations and rows use entity slots, not generations; World validates handles and removes
 //! rows before recycling slots. Entities without table components have no archetype location.
 
@@ -301,8 +301,8 @@ impl ArchetypeStorage {
             .value_and_changed_mut(location.row() as usize)
     }
 
-    /// Visits `rows` with two distinct columns of the same entity, resolving both typed columns
-    /// once per run of rows from the same archetype. Only a `STAMP_B` visit marks B changed.
+    /// Visits two distinct columns, resolving their types once per consecutive archetype run.
+    /// Marks A changed on each visit and B only when `STAMP_B` is true.
     #[inline(never)]
     pub(crate) fn visit_pairs<const STAMP_B: bool, A: 'static, B: 'static, E>(
         &mut self,
@@ -490,7 +490,7 @@ impl ArchetypeStorage {
         true
     }
 
-    /// The component in one column of an archetype, in ascending order.
+    /// Returns the component index at `column`; columns are sorted by component index.
     pub(crate) fn component_at(&self, archetype: u32, column: usize) -> Option<u32> {
         let signature = &self.signatures[archetype as usize];
         signature.components.get(column).copied()
@@ -543,7 +543,7 @@ impl ArchetypeStorage {
             .map(|(archetype, (_, slots))| (archetype, slots.as_slice()))
     }
 
-    /// Added or changed ticks of one column, by row, or none when the table lacks it.
+    /// Returns row-aligned added or changed ticks, or an empty slice if the column is absent.
     pub(crate) fn run_ticks(&self, archetype: usize, component: u32, added: bool) -> &[u64] {
         match self.signatures[archetype].position(component) {
             Some(column) => self.columns[archetype][column].ticks(added),

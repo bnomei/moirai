@@ -1,13 +1,13 @@
 //! Monotonic clocks and fixed-timestep planning for [`crate::App`] and [`crate::world::World`].
 //!
-//! [`WorldTick`] advances once per successful Update pass. [`ChangeTick`] tags component and
+//! [`WorldTick`] advances after Update preflight, before stages run. [`ChangeTick`] tags component and
 //! resource mutation metadata. [`FixedConfig`] and [`FixedDebtPolicy`] control how overdue fixed
 //! intervals are scheduled, dropped, preserved, or coalesced.
 
 use core::fmt;
 use core::time::Duration;
 
-/// Monotonic frame counter advanced once per successful Update pass.
+/// Monotonic counter advanced after Update preflight, before stages run.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct WorldTick(u64);
 
@@ -63,7 +63,7 @@ pub enum FixedConfigError {
     ZeroSubstepCap,
 }
 
-/// Debt-preserving fixed-step accumulator owned by `Schedule`.
+/// Fixed-step accumulator retaining time according to the schedule's debt policy.
 #[derive(Clone, Debug)]
 pub(crate) struct FixedAccumulator {
     remainder: Duration,
@@ -78,7 +78,6 @@ pub struct FixedDebtDropped {
 }
 
 /// Whole fixed intervals represented by one coalesced FixedUpdate run.
-/// Whole fixed intervals combined into one coalesced FixedUpdate run.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct FixedDebtCoalesced {
     /// Number of whole intervals represented by the coalesced run.

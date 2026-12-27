@@ -29,7 +29,7 @@
 //! assert_eq!(values, vec![10]);
 //! ```
 //!
-//! `QuerySpec` describes structural membership independently from the component being
-//! yielded. Typed tag filters are resolved against the same checked world schema.
+//! Both entities have a `Position`, but only `tagged` passes `with_tag::<Player>()`.
+//! The tag filters the results without adding a field to each row.
 //!
 //! **Next:** [`c03_change_cursors`](super::c03_change_cursors).

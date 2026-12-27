@@ -1,6 +1,6 @@
-//! # D02 — Observe execution without platform coupling
+//! # D02 — Count system runs
 //!
-//! **Goal:** count completed systems through the diagnostic observer contract.
+//! **Goal:** use an `Observer` to count `SystemFinish` events during an update.
 //!
 //! ```
 //! use moirai::diagnostics::{DiagnosticEvent, Observer};
@@ -27,7 +27,7 @@
 //! assert_eq!(completed.get(), 1);
 //! ```
 //!
-//! `Observer` is synchronous and receives a non-exhaustive, platform-neutral event
-//! vocabulary. Hosts decide whether those events become logs, counters, or traces.
+//! The app calls `observe` synchronously, so the count is ready as soon as
+//! `update` returns.
 //!
 //! **Next:** [`d03_dense_entity_scratch`](super::d03_dense_entity_scratch).
