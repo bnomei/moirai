@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::entity::EntityId;
-use crate::storage::sparse::{Rows, SlotCells, SlotValues, SparseSet};
+use crate::storage::sparse::{grow_to, Rows, SlotCells, SlotValues, SparseSet};
 use crate::storage::table::Cells;
 use crate::time::ChangeTick;
 
@@ -213,10 +213,11 @@ impl StoreBits {
     pub fn insert(&mut self, slot: u32, index: usize) {
         let (word, bit) = Self::place(index);
         let column = &mut self.0[word];
-        match column.get_mut(slot as usize) {
-            Some(stores) => *stores |= bit,
-            None => grow_with(column, slot as usize, bit),
-        }
+        let stores = match column.get_mut(slot as usize) {
+            Some(stores) => stores,
+            None => grow_to(column, slot as usize, 0),
+        };
+        *stores |= bit;
     }
 
     #[inline]
@@ -250,15 +251,6 @@ impl StoreBits {
 #[inline(always)]
 fn stores_at(column: &[usize], slot: u32) -> usize {
     column.get(slot as usize).map_or(0, |&stores| stores)
-}
-
-#[cold]
-#[inline(never)]
-fn grow_with(column: &mut Vec<usize>, slot: usize, stores: usize) {
-    column.resize(slot + 1, 0);
-    column[slot] = stores;
-    // The next slots tend to follow, so they take what was allocated.
-    column.resize(column.capacity(), 0);
 }
 
 /// Sparse stores of one word that a query requires or excludes.

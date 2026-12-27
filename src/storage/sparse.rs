@@ -36,7 +36,7 @@ impl Rows {
     pub(crate) fn admit(&mut self, slot: u32, tick: ChangeTick) -> usize {
         let row = match self.sparse.get_mut(slot as usize) {
             Some(row) => row,
-            None => grow_to(&mut self.sparse, slot as usize),
+            None => grow_to(&mut self.sparse, slot as usize, NO_ROW),
         };
         if *row != NO_ROW {
             self.ticks.changed[*row as usize] = tick.raw();
@@ -245,14 +245,15 @@ impl<T> SparseSet<T> {
     }
 }
 
-/// Slots come one after another, so this adds some more at once. Filling all that is allocated
-/// would hold up the frame in which a large index doubles.
+/// Extends a column that has one entry per entity slot. Slots come one after another, so this adds
+/// some more at once. Filling all that is allocated would hold up the frame in which a large column
+/// doubles.
 #[cold]
 #[inline(never)]
-fn grow_to(sparse: &mut Vec<u32>, slot: usize) -> &mut u32 {
-    sparse.reserve(slot + 1 - sparse.len());
-    sparse.resize(sparse.capacity().min(slot + 64), NO_ROW);
-    &mut sparse[slot]
+pub(crate) fn grow_to<T: Copy>(column: &mut Vec<T>, slot: usize, empty: T) -> &mut T {
+    column.reserve(slot + 1 - column.len());
+    column.resize(column.capacity().min(slot + 64), empty);
+    &mut column[slot]
 }
 
 impl<'a, T> Iterator for SparseIter<'a, T> {
