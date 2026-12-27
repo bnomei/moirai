@@ -11,6 +11,7 @@ use crate::entity::{EntityAllocator, EntityId};
 use crate::operation::StageOperation;
 use crate::query::QueryError;
 use crate::world::guard::RunGuard;
+use crate::world::query::filter::RowTest;
 use crate::world::{Bundle, BundleWriter, WorldError, WorldEvents, WorldOwner};
 
 /// Deferred structural commands available while a query callback runs.
@@ -108,6 +109,13 @@ impl<'w> QueryEffects<'w> {
     #[inline]
     pub(crate) fn row_entity(&self, slot: u32) -> EntityId {
         self.allocator.row_entity(slot)
+    }
+
+    /// Which of the next rows pass `test`, as in [`RowTest::passing`]. Queued commands cannot
+    /// change the answer.
+    #[inline(always)]
+    pub(crate) fn passing(&self, test: &RowTest<'_>, slots: &[u32]) -> u32 {
+        test.passing(self.allocator.stores(), slots)
     }
 
     /// Structural commands when the active stage operation is `Update`.

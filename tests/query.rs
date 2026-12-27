@@ -1928,7 +1928,8 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
             .unwrap();
         let mut world = builder.build().unwrap();
         let (mut ids, mut bare) = (Vec::new(), Vec::new());
-        for index in 0..24 {
+        // More than two groups of 32, which filters are tested in.
+        for index in 0..90 {
             let id = world
                 .spawn_bundle((Position(index), TablePos(index)))
                 .unwrap();
@@ -2026,22 +2027,32 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
                 .collect();
             for query in &mut filters {
                 let read = query.iter(&mut world, QueryWindow::All).unwrap();
-                assert_eq!(sorted(read.map(|(id, ..)| id).collect()), expected);
+                let read: Vec<_> = read.map(|(id, a, b)| (id, a.0, b.0)).collect();
                 let mut written = Vec::new();
                 query
-                    .for_each_mut_read(&mut world, QueryWindow::All, |id, _, _| {
-                        written.push(id);
+                    .for_each_mut_read(&mut world, QueryWindow::All, |id, a, b| {
+                        written.push((id, a.0, b.0));
                         Ok(())
                     })
                     .unwrap();
-                assert_eq!(sorted(written), expected);
+                assert_eq!(written, read);
+                assert_eq!(sorted(read.iter().map(|row| row.0).collect()), expected);
             }
 
             let all = ids.iter().chain(&bare).copied();
             let expected = sorted(all.filter(|&id| free(&world, id)).collect());
             for query in &mut unslowed {
                 let read = query.iter(&mut world, QueryWindow::All).unwrap();
-                assert_eq!(sorted(read.map(|(id, _)| id).collect()), expected);
+                let read: Vec<_> = read.map(|(id, value)| (id, value.0)).collect();
+                let mut written = Vec::new();
+                query
+                    .for_each_mut(&mut world, QueryWindow::All, |id, value| {
+                        written.push((id, value.0));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(written, read);
+                assert_eq!(sorted(read.iter().map(|row| row.0).collect()), expected);
             }
 
             let window = || QueryWindow::Since(since);

@@ -21,11 +21,12 @@ use super::collect::{
     collect_query1_entities, collect_query1_entities_into, collect_query2_entities,
 };
 use super::filter::{
-    entity_matches, entity_matches_temporal, validate_exact_ids, Rows, Settled, WindowTicks,
+    entity_matches, entity_matches_temporal, validate_exact_ids, RowTest, Rows, Settled,
+    WindowTicks,
 };
 use super::plan::{ResolvedPlan, TraversalSource};
 
-const CHECKED: &str = "the caller checked every type";
+const CHECKED: &str = "the caller checked every type and row";
 
 enum PreparedCandidates<'a> {
     Borrowed(&'a [EntityId]),
@@ -52,16 +53,43 @@ impl Drop for Ticks<'_> {
     }
 }
 
-/// Stamps every row of one table or sparse store and calls `f` for it.
+/// Calls `visit` with the row and slot of every entity that passes `test`, in row order.
+#[inline(always)]
+fn visit_passing(
+    effects: &mut QueryEffects<'_>,
+    test: &RowTest<'_>,
+    slots: &[u32],
+    mut visit: impl FnMut(&mut QueryEffects<'_>, usize, u32) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    for (chunk, slots) in slots.chunks(32).enumerate() {
+        let mut passing = effects.passing(test, slots);
+        while passing != 0 {
+            let row = passing.trailing_zeros() as usize;
+            passing &= passing - 1;
+            visit(effects, chunk * 32 + row, slots[row])?;
+        }
+    }
+    Ok(())
+}
+
+/// Stamps every row of one table or sparse store and calls `f` for it. Only a `TESTED` visit asks
+/// `test`, here and in [`PairVisitor`].
 #[inline(never)]
-fn visit_run<T>(
+fn visit_run<const TESTED: bool, T>(
     tick: &mut ChangeTick,
     effects: &mut QueryEffects<'_>,
+    test: &RowTest<'_>,
     slots: &[u32],
-    cells: Cells<'_, T>,
+    mut cells: Cells<'_, T>,
     f: &mut impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
     let mut ticks = Ticks::new(tick);
+    if TESTED {
+        return visit_passing(effects, test, slots, |effects, row, slot| {
+            let value = cells.stamp(row, ticks.last.issue_preflighted());
+            f(effects.row_entity(slot), value.expect(CHECKED), effects)
+        });
+    }
     for (&slot, (value, changed)) in slots.iter().zip(cells.rows()) {
         *changed = ticks.last.issue_preflighted().raw();
         f(effects.row_entity(slot), value, effects)?;
@@ -73,13 +101,15 @@ fn visit_run<T>(
 /// Each loop has a function of its own, which leaves it more registers.
 struct PairVisitor<'a, const STAMP_B: bool, F> {
     effects: QueryEffects<'a>,
+    test: RowTest<'a>,
     f: F,
 }
 
 impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
     #[inline(always)]
     fn visit<A, B>(
-        &mut self,
+        effects: &mut QueryEffects<'_>,
+        f: &mut F,
         tick: ChangeTick,
         slot: u32,
         (a, changed_a): (&mut A, &mut u64),
@@ -92,44 +122,61 @@ impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
         if STAMP_B {
             *changed_b = tick.raw();
         }
-        (self.f)(self.effects.row_entity(slot), a, b, &mut self.effects)
+        f(effects.row_entity(slot), a, b, effects)
     }
 
     /// The rows of a table with both components.
     #[inline(never)]
-    fn table<A, B>(
+    fn table<const TESTED: bool, A, B>(
         &mut self,
         tick: &mut ChangeTick,
         slots: &[u32],
-        a: Cells<'_, A>,
-        b: Cells<'_, B>,
+        mut a: Cells<'_, A>,
+        mut b: Cells<'_, B>,
     ) -> Result<(), QueryError>
     where
         F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     {
         let mut ticks = Ticks::new(tick);
+        let Self { effects, test, f } = self;
+        if TESTED {
+            return visit_passing(effects, test, slots, |effects, row, slot| {
+                let (a, b) = (a.row(row).expect(CHECKED), b.row(row).expect(CHECKED));
+                Self::visit(effects, f, ticks.last.issue_preflighted(), slot, a, b)
+            });
+        }
         for ((&slot, a), b) in slots.iter().zip(a.rows()).zip(b.rows()) {
-            self.visit(ticks.last.issue_preflighted(), slot, a, b)?;
+            Self::visit(effects, f, ticks.last.issue_preflighted(), slot, a, b)?;
         }
         Ok(())
     }
 
     /// The rows of A whose entity also has B.
     #[inline(never)]
-    fn rows_of_a<A, B>(
+    fn rows_of_a<const TESTED: bool, A, B>(
         &mut self,
         tick: &mut ChangeTick,
         slots: &[u32],
-        a: Cells<'_, A>,
+        mut a: Cells<'_, A>,
         mut b: SlotCells<'_, B>,
     ) -> Result<(), QueryError>
     where
         F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     {
         let mut ticks = Ticks::new(tick);
+        let Self { effects, test, f } = self;
+        if TESTED {
+            return visit_passing(effects, test, slots, |effects, row, slot| {
+                let Some(b) = b.row(slot) else {
+                    return Ok(());
+                };
+                let a = a.row(row).expect(CHECKED);
+                Self::visit(effects, f, ticks.last.issue_preflighted(), slot, a, b)
+            });
+        }
         for (&slot, a) in slots.iter().zip(a.rows()) {
             if let Some(b) = b.row(slot) {
-                self.visit(ticks.last.issue_preflighted(), slot, a, b)?;
+                Self::visit(effects, f, ticks.last.issue_preflighted(), slot, a, b)?;
             }
         }
         Ok(())
@@ -137,20 +184,30 @@ impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
 
     /// The rows of B whose entity also has A.
     #[inline(never)]
-    fn rows_of_b<A, B>(
+    fn rows_of_b<const TESTED: bool, A, B>(
         &mut self,
         tick: &mut ChangeTick,
         slots: &[u32],
-        b: Cells<'_, B>,
+        mut b: Cells<'_, B>,
         mut a: SlotCells<'_, A>,
     ) -> Result<(), QueryError>
     where
         F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     {
         let mut ticks = Ticks::new(tick);
+        let Self { effects, test, f } = self;
+        if TESTED {
+            return visit_passing(effects, test, slots, |effects, row, slot| {
+                let Some(a) = a.row(slot) else {
+                    return Ok(());
+                };
+                let b = b.row(row).expect(CHECKED);
+                Self::visit(effects, f, ticks.last.issue_preflighted(), slot, a, b)
+            });
+        }
         for (&slot, b) in slots.iter().zip(b.rows()) {
             if let Some(a) = a.row(slot) {
-                self.visit(ticks.last.issue_preflighted(), slot, a, b)?;
+                Self::visit(effects, f, ticks.last.issue_preflighted(), slot, a, b)?;
             }
         }
         Ok(())
@@ -305,11 +362,10 @@ impl World {
         captured_now: ChangeTick,
         f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
-        if materialized.is_none()
-            && self.rows_match_in_place(plan, [plan.primary_index; 2])
-            && self.holds::<T>(plan.primary_index)
-        {
-            return self.visit_rows(plan, f);
+        if materialized.is_none() && self.holds::<T>(plan.primary_index) {
+            if let Some(test) = self.test_in_place(plan, [plan.primary_index; 2]) {
+                return self.visit_rows(plan, &test, f);
+            }
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
         self.visit_mut_batch(
@@ -338,11 +394,13 @@ impl World {
             });
         }
         if materialized.is_none()
-            && self.rows_match_in_place(plan, [plan.primary_index, second_index])
             && self.holds::<A>(plan.primary_index)
             && self.holds::<B>(second_index)
         {
-            return self.visit_row_pairs::<true, _, _>(plan, second_index, second_is_table, f);
+            if let Some(test) = self.test_in_place(plan, [plan.primary_index, second_index]) {
+                let second = (second_index, second_is_table);
+                return self.visit_row_pairs::<true, _, _>(plan, second, test, f);
+            }
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
         self.visit_two_mut_batch(
@@ -373,16 +431,16 @@ impl World {
             });
         }
         if materialized.is_none()
-            && self.rows_match_in_place(plan, [plan.primary_index, second_index])
             && self.holds::<A>(plan.primary_index)
             && self.holds::<B>(second_index)
         {
-            return self.visit_row_pairs::<false, _, _>(
-                plan,
-                second_index,
-                second_is_table,
-                |entity, a, b: &mut B, effects| f(entity, a, b, effects),
-            );
+            if let Some(test) = self.test_in_place(plan, [plan.primary_index, second_index]) {
+                let second = (second_index, second_is_table);
+                let f = |entity, a: &mut A, b: &mut B, effects: &mut QueryEffects<'_>| {
+                    f(entity, a, b, effects)
+                };
+                return self.visit_row_pairs::<false, _, _>(plan, second, test, f);
+            }
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
         let entities = candidates.as_slice();
@@ -403,18 +461,24 @@ impl World {
         )
     }
 
-    /// Whether every driver row with the `queried` components matches, so a mutation can visit the
-    /// rows in place instead of collecting their ids first.
-    fn rows_match_in_place(&self, plan: &ResolvedPlan, queried: [usize; 2]) -> bool {
+    /// The test that decides whether a driver row with the `queried` components matches. With one,
+    /// a mutation can visit the rows in place instead of collecting their ids first: callbacks
+    /// only queue structural changes.
+    fn test_in_place<'p>(
+        &self,
+        plan: &'p ResolvedPlan,
+        queried: [usize; 2],
+    ) -> Option<RowTest<'p>> {
         let tables = match plan.traversal {
             TraversalSource::Sparse { .. } => false,
             TraversalSource::Table { .. } => true,
-            _ => return false,
+            _ => return None,
         };
         // The row count is unknown here, but no world holds more than u32::MAX entities.
-        !self.mutation_poisoned
-            && self.change_tick.can_advance_n(u32::MAX as usize)
-            && Settled::nothing_open(plan, queried, tables)
+        if self.mutation_poisoned || !self.change_tick.can_advance_n(u32::MAX as usize) {
+            return None;
+        }
+        Settled::row_test(plan, queried, tables)
     }
 
     /// Checks the registry's component type against `T`, which may have widened since preparation.
@@ -426,6 +490,7 @@ impl World {
     fn visit_rows<T: 'static>(
         &mut self,
         plan: &ResolvedPlan,
+        test: &RowTest<'_>,
         mut f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let owner = self.owner_token();
@@ -437,14 +502,20 @@ impl World {
             owner,
         );
         let tick = &mut self.change_tick;
+        let mut visit = |slots: &[u32], cells: Cells<'_, T>| {
+            if test.is_any() {
+                visit_run::<false, _>(tick, &mut effects, test, slots, cells, &mut f)
+            } else {
+                visit_run::<true, _>(tick, &mut effects, test, slots, cells, &mut f)
+            }
+        };
         if !plan.primary_is_table {
             let store = self.sparse_stores[plan.primary_index].typed_mut::<T>();
             let (slots, cells) = store.expect(CHECKED).rows_mut();
-            return visit_run(tick, &mut effects, slots, cells, &mut f);
+            return visit(slots, cells);
         }
         for table in self.archetypes.tables_mut(&plan.terms) {
-            let (slots, cells) = (table.slots, table.column(plan.primary_index));
-            visit_run(tick, &mut effects, slots, cells, &mut f)?;
+            visit(table.slots, table.column(plan.primary_index))?;
         }
         Ok(())
     }
@@ -454,8 +525,8 @@ impl World {
     fn visit_row_pairs<const STAMP_B: bool, A: 'static, B: 'static>(
         &mut self,
         plan: &ResolvedPlan,
-        index_b: usize,
-        second_is_table: bool,
+        (index_b, second_is_table): (usize, bool),
+        test: RowTest<'_>,
         f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let owner = self.owner_token();
@@ -467,6 +538,7 @@ impl World {
                 &self.run_guard,
                 owner,
             ),
+            test,
             f,
         };
         let tick = &mut self.change_tick;
@@ -479,7 +551,11 @@ impl World {
                 for table in archetypes.tables_mut(&plan.terms) {
                     let slots = table.slots;
                     let (a, b) = table.column_pair::<A, B>(index_a, index_b);
-                    visitor.table(tick, slots, a, b)?;
+                    if test.is_any() {
+                        visitor.table::<false, _, _>(tick, slots, a, b)?;
+                    } else {
+                        visitor.table::<true, _, _>(tick, slots, a, b)?;
+                    }
                 }
                 Ok(())
             }
@@ -488,10 +564,18 @@ impl World {
                 if matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index_a)
                 {
                     let (slots, rows) = a.rows_mut();
-                    visitor.rows_of_a(tick, slots, rows, b.by_slot_mut())
+                    if test.is_any() {
+                        visitor.rows_of_a::<false, _, _>(tick, slots, rows, b.by_slot_mut())
+                    } else {
+                        visitor.rows_of_a::<true, _, _>(tick, slots, rows, b.by_slot_mut())
+                    }
                 } else {
                     let (slots, rows) = b.rows_mut();
-                    visitor.rows_of_b(tick, slots, rows, a.by_slot_mut())
+                    if test.is_any() {
+                        visitor.rows_of_b::<false, _, _>(tick, slots, rows, a.by_slot_mut())
+                    } else {
+                        visitor.rows_of_b::<true, _, _>(tick, slots, rows, a.by_slot_mut())
+                    }
                 }
             }
             (true, false) => {
@@ -499,14 +583,23 @@ impl World {
                 if tables {
                     for table in archetypes.tables_mut(&plan.terms) {
                         let (slots, rows) = (table.slots, table.column::<A>(index_a));
-                        visitor.rows_of_a(tick, slots, rows, b.by_slot_mut())?;
+                        if test.is_any() {
+                            visitor.rows_of_a::<false, _, _>(tick, slots, rows, b.by_slot_mut())?;
+                        } else {
+                            visitor.rows_of_a::<true, _, _>(tick, slots, rows, b.by_slot_mut())?;
+                        }
                     }
                     Ok(())
                 } else {
                     let (slots, rows) = b.rows_mut();
                     let mut ticks = Ticks::new(tick);
                     archetypes.visit_slots(index_a, slots, rows, |slot, b, a: (&mut A, _)| {
-                        visitor.visit(ticks.last.issue_preflighted(), slot, a, b)
+                        if !test.is_any() && visitor.effects.passing(&test, &[slot]) == 0 {
+                            return Ok(());
+                        }
+                        let PairVisitor { effects, f, .. } = &mut visitor;
+                        let tick = ticks.last.issue_preflighted();
+                        PairVisitor::<STAMP_B, _>::visit(effects, f, tick, slot, a, b)
                     })
                 }
             }
@@ -515,14 +608,23 @@ impl World {
                 if tables {
                     for table in archetypes.tables_mut(&plan.terms) {
                         let (slots, rows) = (table.slots, table.column::<B>(index_b));
-                        visitor.rows_of_b(tick, slots, rows, a.by_slot_mut())?;
+                        if test.is_any() {
+                            visitor.rows_of_b::<false, _, _>(tick, slots, rows, a.by_slot_mut())?;
+                        } else {
+                            visitor.rows_of_b::<true, _, _>(tick, slots, rows, a.by_slot_mut())?;
+                        }
                     }
                     Ok(())
                 } else {
                     let (slots, rows) = a.rows_mut();
                     let mut ticks = Ticks::new(tick);
                     archetypes.visit_slots(index_b, slots, rows, |slot, a, b: (&mut B, _)| {
-                        visitor.visit(ticks.last.issue_preflighted(), slot, a, b)
+                        if !test.is_any() && visitor.effects.passing(&test, &[slot]) == 0 {
+                            return Ok(());
+                        }
+                        let PairVisitor { effects, f, .. } = &mut visitor;
+                        let tick = ticks.last.issue_preflighted();
+                        PairVisitor::<STAMP_B, _>::visit(effects, f, tick, slot, a, b)
                     })
                 }
             }

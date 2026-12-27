@@ -2,7 +2,7 @@
 
 use crate::entity::EntityId;
 use crate::query::{ExactIdPolicy, QueryError};
-use crate::storage::{StoreBits, StoreFilter};
+use crate::storage::{StoreBits, StoreFilter, StoreTest};
 use crate::time::ChangeTick;
 use crate::world::World;
 
@@ -164,6 +164,61 @@ pub(crate) struct Settled<'w> {
     admitted: bool,
 }
 
+/// Decides the rows of a visit that cannot keep the store bits borrowed.
+#[derive(Clone, Copy)]
+pub(crate) struct RowTest<'p> {
+    stores: StoreTest,
+    /// All terms of the plan, if some open ones lie outside the word of `stores`.
+    others: &'p [Term],
+    covered: [u32; 2],
+}
+
+impl RowTest<'_> {
+    const ANY: Self = Self {
+        stores: StoreTest::ANY,
+        others: &[],
+        covered: [u32::MAX; 2],
+    };
+
+    #[inline(always)]
+    pub(crate) fn is_any(&self) -> bool {
+        self.stores.is_any()
+    }
+
+    /// Which of the next rows pass, as in [`StoreTest::passing`].
+    #[inline(always)]
+    pub(crate) fn passing(&self, bits: &StoreBits, slots: &[u32]) -> u32 {
+        let rows = self.stores.passing(bits, slots);
+        if rows == 0 || self.others.is_empty() {
+            return rows;
+        }
+        self.pass_others(rows, bits, slots)
+    }
+
+    #[inline(never)]
+    fn pass_others(&self, mut rows: u32, bits: &StoreBits, slots: &[u32]) -> u32 {
+        for term in self.others {
+            let (word, mask) = StoreBits::place(term.index as usize);
+            if word != self.stores.word && !term.table && !covers(self.covered, term) {
+                let wanted = if term.wanted { mask } else { 0 };
+                rows &= StoreTest { word, mask, wanted }.passing(bits, slots);
+            }
+        }
+        rows
+    }
+}
+
+/// The terms that a traversal leaves open.
+struct OpenTerms {
+    /// Decides the sparse terms of one word.
+    stores: StoreTest,
+    /// Whether there are no sparse terms in other words.
+    masked: bool,
+    /// Whether there are table terms, and whether one of them requires its component.
+    tables: bool,
+    wanted_table: bool,
+}
+
 /// Stands for the archetype of an entity without table components.
 const NO_TABLE: u32 = u32::MAX;
 
@@ -210,14 +265,31 @@ impl<'w> Settled<'w> {
         Some(settled.with_stores(world, plan))
     }
 
-    /// Whether every driver row with the `covered` components matches, in any window.
-    pub(crate) fn nothing_open(plan: &ResolvedPlan, covered: [usize; 2], tables: bool) -> bool {
+    /// The test that decides whether a driver row with the `covered` components matches, if store
+    /// bits are enough for it and the plan has no change window.
+    pub(crate) fn row_test(
+        plan: &ResolvedPlan,
+        covered: [usize; 2],
+        tables: bool,
+    ) -> Option<RowTest<'_>> {
         let settled = Self {
             covered: covered.map(|index| index as u32),
             tables,
             ..Self::NOTHING
         };
-        !plan.windowed() && settled.settles_all(plan)
+        if plan.windowed() {
+            return None;
+        }
+        if settled.settles_all(plan) {
+            return Some(RowTest::ANY);
+        }
+        let open = settled.sort_terms(plan);
+        let test = RowTest {
+            stores: open.stores,
+            others: if open.masked { &[] } else { &plan.terms },
+            covered: settled.covered,
+        };
+        (!open.tables).then_some(test)
     }
 
     /// Whether a row inside the change window matches.
@@ -243,36 +315,46 @@ impl<'w> Settled<'w> {
 
     #[inline(never)]
     fn with_stores(mut self, world: &'w World, plan: &ResolvedPlan) -> Self {
-        // The first open sparse term picks the word that the mask tests.
-        let (mut masked_word, mut mask, mut wanted) = (usize::MAX, 0, 0);
-        let mut open_tables = false;
-        self.masked = true;
+        let open = self.sort_terms(plan);
+        self.stores = open.stores.bind(world.allocator.stores());
+        self.masked = open.masked;
+        self.tables = !open.tables;
+        self.admitted = !open.wanted_table;
+        self
+    }
+
+    /// Splits the open terms into one store test and what it cannot decide.
+    #[inline]
+    fn sort_terms(&self, plan: &ResolvedPlan) -> OpenTerms {
+        let mut stores = StoreTest::ANY;
+        let (mut masked, mut tables, mut wanted_table) = (true, false, false);
         for term in &plan.terms {
             if self.settles(term) {
                 continue;
             }
             if term.table {
-                open_tables = true;
-                self.admitted &= !term.wanted;
+                tables = true;
+                wanted_table |= term.wanted;
                 continue;
             }
             let (word, bit) = StoreBits::place(term.index as usize);
-            if mask == 0 {
-                masked_word = word;
+            // The first open sparse term picks the word that the mask tests.
+            if stores.is_any() {
+                stores.word = word;
             }
-            if word == masked_word {
-                mask |= bit;
-                wanted |= if term.wanted { bit } else { 0 };
+            if word == stores.word {
+                stores.mask |= bit;
+                stores.wanted |= if term.wanted { bit } else { 0 };
             } else {
-                self.masked = false;
+                masked = false;
             }
         }
-        if mask != 0 {
-            let column = world.allocator.stores().column(masked_word);
-            self.stores = StoreFilter::new(column, mask, wanted);
+        OpenTerms {
+            stores,
+            masked,
+            tables,
+            wanted_table,
         }
-        self.tables = !open_tables;
-        self
     }
 
     fn settles(&self, term: &Term) -> bool {

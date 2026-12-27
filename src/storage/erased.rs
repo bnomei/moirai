@@ -267,11 +267,6 @@ impl StoreBits {
         self.0.len()
     }
 
-    /// One word of every slot.
-    pub fn column(&self, word: usize) -> &[usize] {
-        &self.0[word]
-    }
-
     /// The stores of one word that hold a row for `slot`, in ascending order.
     pub fn indices(&self, slot: u32, word: usize) -> impl Iterator<Item = usize> {
         let mut rest = stores_at(&self.0[word], slot);
@@ -297,38 +292,63 @@ fn grow_with(column: &mut Vec<usize>, slot: usize, stores: usize) {
     column.resize(column.capacity(), 0);
 }
 
-/// Sparse stores that a query requires or excludes, tested with one comparison per entity.
+/// Sparse stores of one word that a query requires or excludes.
 #[derive(Clone, Copy)]
-pub(crate) struct StoreFilter<'w> {
-    column: &'w [usize],
-    mask: usize,
-    wanted: usize,
+pub(crate) struct StoreTest {
+    pub word: usize,
+    pub mask: usize,
+    pub wanted: usize,
 }
 
-impl<'w> StoreFilter<'w> {
+impl StoreTest {
     pub const ANY: Self = Self {
-        column: &[],
+        word: 0,
         mask: 0,
         wanted: 0,
     };
-
-    /// Tests the `mask` bits of the word that `column` holds for every slot.
-    pub fn new(column: &'w [usize], mask: usize, wanted: usize) -> Self {
-        Self {
-            column,
-            mask,
-            wanted,
-        }
-    }
 
     #[inline(always)]
     pub fn is_any(&self) -> bool {
         self.mask == 0
     }
 
+    /// Which of the next rows pass: bit i stands for `slots[i]`, for up to 32 of them. For a visit
+    /// that cannot keep the bits borrowed. Others bind a [`StoreFilter`].
+    #[inline(never)]
+    pub fn passing(self, bits: &StoreBits, slots: &[u32]) -> u32 {
+        let filter = self.bind(bits);
+        let last_first = slots.iter().rev();
+        last_first.fold(0, |rows, &slot| rows << 1 | u32::from(filter.passes(slot)))
+    }
+
+    #[inline(always)]
+    pub fn bind(self, bits: &StoreBits) -> StoreFilter<'_> {
+        let column = bits.0.get(self.word).map_or(&[][..], |column| column);
+        StoreFilter { column, test: self }
+    }
+}
+
+/// A [`StoreTest`] with the bits that it reads, for one comparison per entity.
+#[derive(Clone, Copy)]
+pub(crate) struct StoreFilter<'w> {
+    column: &'w [usize],
+    test: StoreTest,
+}
+
+impl StoreFilter<'_> {
+    pub const ANY: Self = Self {
+        column: &[],
+        test: StoreTest::ANY,
+    };
+
+    #[inline(always)]
+    pub fn is_any(&self) -> bool {
+        self.test.is_any()
+    }
+
     #[inline(always)]
     pub fn passes(&self, slot: u32) -> bool {
-        stores_at(self.column, slot) & self.mask == self.wanted
+        stores_at(self.column, slot) & self.test.mask == self.test.wanted
     }
 }
 
