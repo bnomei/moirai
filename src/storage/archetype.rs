@@ -250,7 +250,6 @@ impl ArchetypeStorage {
         (values, row)
     }
 
-    /// The ticks and values of a column that exists.
     pub(crate) fn column_parts(
         &mut self,
         archetype: u32,
@@ -701,8 +700,8 @@ impl ArchetypeStorage {
         edge
     }
 
-    /// Follows cached transitions that add the components of `path` to an empty signature.
-    /// Stops after the first component without one.
+    /// Follows cached transitions from the empty signature, consuming the first missing
+    /// transition's component before returning the last known archetype.
     pub(crate) fn follow(&self, path: &mut impl Iterator<Item = u32>) -> Option<u32> {
         let mut destination: Option<u32> = None;
         for component in path {

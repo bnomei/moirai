@@ -39,12 +39,12 @@ pub(crate) enum LifecycleKind {
     Removed,
 }
 
-/// Entities that gained, or lost, one component since the last frame cleanup, oldest first.
-/// Their notifications share the component, and follow each other in sequence.
+/// Frame notifications for one component and lifecycle kind. Each packed entity's
+/// position determines its sequence number.
 #[derive(Default)]
 pub(crate) struct LifecycleChannel {
     entities: Vec<u64>,
-    /// Sequence numbers left when the frame began; always 0 without notifications.
+    /// Sequence budget at frame start. Cleanup deducts the frame's notification count.
     left: u64,
     closed: bool,
 }
@@ -54,8 +54,7 @@ impl LifecycleChannel {
         self.left = u64::MAX;
     }
 
-    /// Sends a notification, unless the channel has no sequence number left.
-    /// Returns whether it is the first one of its frame.
+    /// Returns `true` only for the first accepted notification, which schedules frame cleanup.
     #[inline(always)]
     pub fn notify(&mut self, entity: EntityId) -> bool {
         let sent = self.entities.len();
@@ -260,7 +259,7 @@ mod tests {
             storage.notify(LifecycleKind::Added, entity(1), index);
             storage.notify(LifecycleKind::Removed, entity(2), index);
         }
-        // Only the world notifies, so nothing can be sent to a lifecycle channel.
+        // Lifecycle channels reject explicit sends.
         assert_eq!(
             storage.send(added.index(), 0),
             Err(WorldError::EventChannelClosed)

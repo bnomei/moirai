@@ -1,9 +1,8 @@
 //! Reusable prepared queries with optional membership or result materialization.
 //!
-//! Owner-scoped handles refresh materialized entity ids before each execution and apply the
-//! chosen [`QueryWindow`] without caching component values. Exact-id queries support only
-//! [`QueryPolicy::Prepared`], preserving caller order; other row order depends on the driver or
-//! materialized membership, and delta removals may reorder it.
+//! Each handle belongs to one world. Execution refreshes stale membership and applies the
+//! chosen [`QueryWindow`] to current component values. Exact IDs require [`QueryPolicy::Prepared`]
+//! and preserve caller order. Other queries may reorder rows as membership or the driver changes.
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -24,10 +23,10 @@ use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::query::spec::{ComponentType, SecondComponent};
 use crate::world::{World, WorldOwner};
 
-/// How a prepared query reuses its plan or materializes matching entity ids between executions.
+/// What a prepared query retains between executions.
 ///
-/// `Membership` and `Result` refresh their ID lists in place. A smaller result
-/// retains the buffer's capacity for later growth until the query is dropped.
+/// `Membership` and `Result` can traverse the sparse driver directly when every row
+/// matches structurally. Any ID buffer they allocate retains its capacity until drop.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum QueryPolicy {
@@ -39,7 +38,7 @@ pub enum QueryPolicy {
     /// Maintain structural membership from the world's query delta log; apply windows per execution.
     /// Removals use swap removal, so membership order is not stable.
     DeltaMembership,
-    /// Keep matching entity ids, rebuilding when structural dependencies change.
+    /// Reuse the matching rows until structural dependencies change.
     /// Specs with added/changed filters are rejected; component values are never cached.
     Result,
 }
@@ -110,13 +109,11 @@ struct Binding {
     /// Last validated topology revision; 0 forces validation on the first execution.
     caught_up_with: u64,
     materialization: Materialization,
-    /// As of the last catch-up.
     known: KnownRows,
     mutation_scratch: Vec<EntityId>,
 }
 
-/// The second component of a pair, and the revisions of both when their driver was chosen and
-/// when the rows of their stores were compared.
+/// Driver selection and sparse row alignment track the two component revisions independently.
 struct Second {
     index: usize,
     is_table: bool,
@@ -142,9 +139,8 @@ struct MaterializedSet {
 }
 
 impl MaterializedSet {
-    /// Collects the matching ids, or returns whether every row of the plan's sparse driver matches.
-    /// The list would then repeat the store's rows, which keep their order until the driver's
-    /// component revision changes.
+    /// Returns `true` when the sparse driver supplies every match in order. Otherwise
+    /// `ids` holds the structural matches.
     fn collect(&mut self, world: &World, plan: &ResolvedPlan) -> bool {
         let mut terms = plan.terms.iter();
         match plan.traversal {
@@ -162,8 +158,8 @@ impl MaterializedSet {
     }
 }
 
-// Both dense lists hold at most one row per allocator slot. The allocator's
-// checked next-slot increment means slot u32::MAX is never issued.
+// One-based rows fit in u32: each slot contributes at most one ID and the allocator
+// never issues slot u32::MAX.
 fn encode_delta_row(index: usize) -> NonZeroU32 {
     assert!(index < u32::MAX as usize, "delta row out of range");
     NonZeroU32::new(index as u32 + 1).expect("one-based delta row")
@@ -201,7 +197,7 @@ impl Materialization {
 
         Ok(match policy {
             QueryPolicy::Prepared => Self::Prepared,
-            // A result has no change window, so it holds the same rows as a membership.
+            // Result rejects temporal filters, so structural membership is the full result.
             QueryPolicy::Membership | QueryPolicy::Result => Self::Listed(MaterializedSet {
                 topology: QueryTopologySnapshot::capture(world, plan),
                 ids: Vec::new(),
@@ -227,7 +223,7 @@ impl Materialization {
         }
     }
 
-    /// Returns whether every row of the plan's sparse driver matches, which leaves no ids to list.
+    /// Returns `true` when traversal can use the sparse driver in place of a cached ID list.
     fn refresh(&mut self, world: &World, plan: &ResolvedPlan) -> bool {
         match self {
             Self::Prepared => {}
@@ -240,7 +236,6 @@ impl Materialization {
         false
     }
 
-    /// The listed ids, unless the rows of the sparse driver stand for them.
     fn ids(&self, known: KnownRows) -> Option<&[EntityId]> {
         match self {
             Self::Prepared => None,
@@ -283,7 +278,7 @@ impl DeltaSet {
         self.topology_revision = revision;
         let mut settled = Settled::unvouched(world, plan);
         let cursor = Rc::clone(&self.cursor);
-        // The first mention of a slot settles its membership. Repeated ones find nothing to do.
+        // Resolve each slot against its current generation. Repeated log entries are idempotent.
         for slots in world.changed_delta_slots(&cursor, plan) {
             for slot in slots {
                 self.update(world, plan, &mut settled, slot);
@@ -402,7 +397,7 @@ impl Binding {
         if !self.owner.same(world.owner()) {
             return Err(QueryError::WrongOwner);
         }
-        // Drivers, listed ids and materialized ids can only go stale with this revision.
+        // An unchanged topology preserves both the driver and structural membership.
         if self.caught_up_with != world.query_topology_revision() {
             self.catch_up(world, second)?;
         }
@@ -460,8 +455,8 @@ impl Binding {
         ids
     }
 
-    /// Finds out which component of a pair has fewer entities, and whether their rows align.
-    /// Rows that are not `stale` also keep the driver whose order they have.
+    /// Recheck sparse alignment independently of driver selection. A valid membership
+    /// cache keeps the driver that determined its row order.
     fn compare_stores(&mut self, world: &World, second: &mut Second, stale: bool) {
         if matches!(self.plan.traversal, TraversalSource::Exact { .. }) {
             return;
@@ -475,7 +470,7 @@ impl Binding {
             let slots = |index| world.sparse_dense_slots(index).unwrap_or_default();
             let (a, b) = (slots(self.plan.primary_index), slots(second.index));
             let rows = a.len().min(b.len());
-            // Entities spawned with both components keep their stores in the same order.
+            // Swap removal can break alignment even when both stores contain the same entities.
             self.known.aligned =
                 !self.plan.primary_is_table && !second.is_table && a[..rows] == b[..rows];
             second.aligned_revisions = revisions;

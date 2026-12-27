@@ -453,7 +453,7 @@ fn tag_api_checks_the_entity_then_the_owner_then_the_kind() {
     let stale = world.spawn().expect("spawn");
     world.despawn(stale).expect("despawn");
 
-    // Neither ID names a tag, and every later check would fail as well.
+    // Overlapping failures expose validation order: entity, registration, then storage kind.
     let mut errors = |entity, id| {
         [
             world.has_tag(entity, id).expect_err("has"),

@@ -39,7 +39,7 @@ impl Channel {
     }
 }
 
-/// What a channel retains: positions after `oldest_retained`, up to `active_len`.
+/// Retained sequence range and closure state shared by ordinary and lifecycle readers.
 pub(crate) struct Span {
     pub oldest_retained: u64,
     pub active_len: usize,
@@ -178,7 +178,6 @@ impl EventStorage {
     }
 
     /// Reserve one sequence number. The caller must push exactly one payload on success.
-    // Avoid duplicating sequence and retention checks for every event type.
     #[inline(never)]
     fn admit(&mut self, index: usize) -> Option<&mut EventChannel> {
         let channel = self.channels.get_mut(index)?.sent()?;

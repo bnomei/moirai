@@ -2150,8 +2150,6 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
     }
 }
 
-/// Runs of changed rows start, end and span anywhere in the groups that a scan tests together.
-/// The changed store holds its rows in the order of the queried one, or in reverse.
 #[test]
 fn change_windows_find_every_run_of_changed_rows_in_storage_order() {
     fn rows<T: 'static>(world: &mut World, spec: QuerySpec, window: QueryWindow) -> Vec<EntityId> {

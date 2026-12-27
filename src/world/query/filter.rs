@@ -76,7 +76,7 @@ impl Matches {
     }
 }
 
-/// Which of up to 32 ticks are at most `width` newer than `since`, from bit 0.
+/// Bit `i` marks a tick in `(since, since + width]` at index `i`.
 #[inline(always)]
 fn newer_rows(ticks: &[u64], since: u64, width: u64) -> u32 {
     let last_first = ticks.iter().rev();
@@ -85,7 +85,7 @@ fn newer_rows(ticks: &[u64], since: u64, width: u64) -> u32 {
     })
 }
 
-/// Finds the next rows with a tick in the window, a few at a time while there is none.
+/// Returns the next batch of rows in `(since, now]`, or an empty mask at exhaustion.
 #[inline(never)]
 fn next_newer(ticks: &[u64], from: usize, (since, now): &Window) -> Matches {
     const GROUP: usize = 8;
@@ -97,7 +97,7 @@ fn next_newer(ticks: &[u64], from: usize, (since, now): &Window) -> Matches {
             continue;
         }
         let rows = newer_rows(group, since, width);
-        // Rows often change together, as in a pass over all of them.
+        // A fully changed group signals a dense run. Fill the rest of the mask if possible.
         if rows == u32::MAX >> (32 - GROUP) {
             if let Some(more) = ticks.get(end..end + 32 - GROUP) {
                 let rows = rows | newer_rows(more, since, width) << GROUP;
@@ -150,8 +150,7 @@ impl World {
                 let (by_slot, ticks) = self.sparse_stores[index].ticks(added);
                 let drives = matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index);
                 match (rows, self.sparse_dense_slots(index)) {
-                    // Entities that got both components together lie in the same order, which is
-                    // cheaper to compare than to find the tick of each row.
+                    // Direct tick indexing requires the same slot order as the traversal.
                     (Rows::Slots(slots), Some(own)) if drives || own.starts_with(slots) => {
                         WindowTicks::Run(&ticks[..slots.len()])
                     }
@@ -161,7 +160,7 @@ impl World {
         }
     }
 
-    /// Finds the next rows at or after `from` with a tick in the window, which must be known.
+    /// Scans from `from` using the window's resolved tick source.
     #[inline(always)]
     pub(crate) fn next_in_window(
         &self,
@@ -214,8 +213,8 @@ impl World {
         }
     }
 
-    /// Finds the next rows at or after `from` in the window that also satisfy the open terms.
-    /// The terms of listed ids are settled.
+    /// Applies remaining structural filters to each batch of window matches.
+    /// Listed IDs have already passed those filters.
     #[inline(always)]
     pub(crate) fn next_matching(
         &self,
@@ -369,7 +368,7 @@ struct OpenTerms {
 }
 
 impl OpenTerms {
-    /// Splits the open terms into one store test and what it cannot decide.
+    /// Groups sparse terms from one membership word and tracks any remaining predicates.
     #[inline]
     fn sort(plan: &ResolvedPlan, covered: [u32; 2], tables: bool) -> Self {
         let mut open = Self {
@@ -539,8 +538,7 @@ fn settles_all(plan: &ResolvedPlan, covered: [u32; 2], tables: bool) -> bool {
     terms.all(|term| settles(term, covered, tables))
 }
 
-/// Whether the rows vouch for a term: they have the covered components, or come from archetypes
-/// that satisfy the table terms.
+/// Whether the traversal source guarantees this term through component or archetype selection.
 fn settles(term: &Term, covered: [u32; 2], tables: bool) -> bool {
     tables && term.table || covers(covered, term)
 }

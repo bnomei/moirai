@@ -104,7 +104,6 @@ fn type_key<T: 'static>() -> usize {
     hasher.finish() as usize | 1
 }
 
-/// Marks a branch as rare, so that its code does not lie between that of the common one.
 #[cold]
 #[inline(always)]
 fn cold_path() {}
@@ -226,7 +225,6 @@ pub(crate) struct Reading<'w, 'c> {
     plan: &'w ResolvedPlan,
     window: Window,
     cursor: Option<&'c mut QueryCursor>,
-    /// Candidates are not initialized yet.
     pending: bool,
     known: KnownRows,
     /// A refreshed cache or validated exact-ID list supplies live matches in traversal order.
@@ -234,18 +232,17 @@ pub(crate) struct Reading<'w, 'c> {
     listed: Option<&'w [EntityId]>,
     open: Option<Open<'w>>,
     rows: Rows<'w>,
-    /// The next row to read or test, and the untaken matches before it if the run is open.
+    /// Scan position and buffered matches for the current run.
     at: Matches,
     archetypes: &'w [usize],
 }
 
-/// What a prepared query knows about the rows of its sparse driver until the next structural change.
-/// Passed by value, because a wider description would travel through memory at each query start.
+/// Sparse traversal guarantees validated against the world's topology.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct KnownRows {
-    /// Every row matches, so the store stands for a list of ids.
+    /// Every driver row passes the structural filters. Change windows still apply.
     pub all_match: bool,
-    /// The other component of a pair lies in its sparse store at the same rows.
+    /// Both sparse stores have identical slot order through the shorter store.
     pub aligned: bool,
 }
 
@@ -381,7 +378,6 @@ impl<'w, 'c> Reading<'w, 'c> {
         self.at.pop().or_else(|| self.find_passing())
     }
 
-    /// Finds another match after the buffered rows, and buffers those that were tested with it.
     #[inline(never)]
     fn find_passing(&mut self) -> Option<usize> {
         let open = self.open.as_mut()?;
@@ -447,7 +443,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
             let driver = self.reading.sparse_driver();
             // The rows of listed ids are positions in the list, not in a store.
             let aligned = driver.is_some() && self.reading.known.aligned;
-            // Otherwise the column holds the values of the driver already.
             if self.bound != 0 {
                 self.columns.resolve(self.reading.world, driver, aligned);
             }

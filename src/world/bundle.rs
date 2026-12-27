@@ -136,8 +136,8 @@ impl<'w> BundleWriter<'w> {
         }
     }
 
-    /// Announces that all components of a tuple bundle are inserted next.
-    /// Returns the world if it should learn the bundle through [`World::learn_bundle`].
+    /// Marks a queued spawn or prepares a direct tuple write. Only a direct cache miss
+    /// returns the world for [`World::learn_bundle`].
     #[inline(always)]
     fn begin(&mut self, bundle: TypeId) -> Option<&mut World> {
         match &mut self.target {

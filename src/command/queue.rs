@@ -1,7 +1,7 @@
 //! Deferred command queue, preflight validation, and the [`Commands`] facade.
 //!
-//! Structural changes enqueue as [`CommandOp`] variants and apply during flush after
-//! batch validation against live and reserved entity state.
+//! Flush validates live and reserved targets before applying operations in queue order.
+//! Typed inserts draw their payloads from per-component queues in that same order.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -27,13 +27,12 @@ pub(crate) struct CommandQueue {
     recheck_from: Option<usize>,
 }
 
-/// Queued operations and the values of their inserts.
 #[derive(Default)]
 pub(crate) struct Batch {
     pub(crate) ops: Vec<CommandOp>,
-    /// Values in queue order, one list per component that has been inserted before.
+    /// Lazily allocated payload queues indexed by component.
     values: Vec<Option<Box<dyn QueuedValues>>>,
-    /// Heap bytes held by `values`.
+    /// Payload capacity in bytes, excluding the queue directory.
     value_bytes: usize,
 }
 
@@ -41,7 +40,7 @@ pub(crate) struct Batch {
 pub(crate) enum CommandOp {
     SpawnReserved {
         entity: EntityId,
-        /// Hash of the tuple bundle that is written first, if any.
+        /// Lookup hint for the tuple inserts immediately following this spawn.
         bundle: u32,
     },
     Despawn {
@@ -92,8 +91,7 @@ impl<T: 'static> ErasedComponentValue for T {
 trait QueuedValues {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 
-    /// Moves the oldest value to `row`. Returns `true` for a new row. Replacing a value drops
-    /// the old one here.
+    /// Moves the oldest value to `row`, dropping any previous value. Returns `true` for a new row.
     fn store_first(&mut self, stored: &mut dyn Any, row: usize) -> bool;
 
     /// Removes the newest value, if any, and returns it when it has a destructor.
@@ -143,7 +141,7 @@ impl Batch {
         None
     }
 
-    /// Drops the operations from `len` on. Their remaining values drop in queue order.
+    /// Discards the suffix starting at `len`, dropping unconsumed payloads in command order.
     fn truncate(&mut self, len: usize) {
         let mut dropped = Vec::new();
         while self.ops.len() > len {
@@ -207,7 +205,7 @@ impl CommandQueue {
         self.batch.ops.push(op);
     }
 
-    /// Marks the spawn queued last, if any, with the bundle whose inserts follow.
+    /// Associates a tuple with the preceding operation only if it is a spawn.
     #[inline(always)]
     pub(crate) fn begin_bundle(&mut self, bundle: TypeId) {
         if let Some(CommandOp::SpawnReserved { bundle: hash, .. }) = self.batch.ops.last_mut() {
@@ -265,7 +263,7 @@ impl CommandQueue {
         self.enqueue_at(entity, candidate.unwrap_or(usize::MAX), value)
     }
 
-    /// `candidate` may name another component. Its list then has another type or is missing.
+    /// A candidate index is only a hint. A missing or mismatched queue requires a type lookup.
     fn enqueue_at<T: 'static>(
         &mut self,
         entity: EntityId,
@@ -286,7 +284,7 @@ impl CommandQueue {
         Ok(())
     }
 
-    /// Queues the insert of a tag and returns true, or makes sure that a component has a list.
+    /// Returns `true` for a queued tag. Otherwise prepares the payload queue for a retry.
     #[inline(never)]
     fn open_or_tag(
         &mut self,
@@ -413,7 +411,7 @@ impl CommandQueue {
         core::mem::take(&mut self.batch)
     }
 
-    /// Keeps the buffers of a batch whose values have all been taken.
+    /// Reuses the batch buffers after all payloads have been consumed.
     pub fn restore_batch(&mut self, mut batch: Batch) {
         batch.ops.clear();
         self.batch = batch;

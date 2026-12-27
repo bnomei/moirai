@@ -233,7 +233,6 @@ fn membership_supports_sparse_table_query2_with_repeatable_results() {
     }
 }
 
-/// Stores filled in the same order hold a pair at one row, but ids listed for a filter do not.
 #[test]
 fn sparse_pairs_keep_their_own_values_in_every_policy_while_rows_align_and_after() {
     let policies = [
@@ -286,7 +285,7 @@ fn sparse_pairs_keep_their_own_values_in_every_policy_while_rows_align_and_after
             pairs
         };
 
-        // Aligned, then with the last speed moved to the first row, then with fewer positions.
+        // Exercise aligned rows, swap removal, then a change of driver.
         for step in 0..3 {
             match step {
                 1 => assert!(world.remove::<Speed>(entities[0]).expect("live").is_some()),

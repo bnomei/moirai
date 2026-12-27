@@ -478,7 +478,6 @@ fn every_deferred_spawn_announces_its_table_components() {
     }
 }
 
-/// Records its number when it is dropped. `KIND` makes distinct component types.
 struct Logged<const KIND: u8> {
     id: u32,
     panics: bool,
@@ -531,7 +530,7 @@ fn queued_values_that_never_reach_the_world_drop_in_queue_order() {
         let entity = world.spawn().expect("spawn");
         (world, entity)
     };
-    // Two types take turns, so dropping one type after the other gives another order.
+    // Interleave component types so per-type cleanup would violate command order.
     let queue = |world: &mut World, entity, panicking: Option<u32>| {
         let mut commands = world.commands().expect("commands");
         for id in 1..=5 {
@@ -551,13 +550,12 @@ fn queued_values_that_never_reach_the_world_drop_in_queue_order() {
     world.discard_commands().expect("discard");
     assert_eq!(drops(), [1, 2, 3, 4, 5]);
 
-    // A panicking destructor does not keep the values behind it.
     queue(&mut world, entity, Some(2));
     catch_unwind(AssertUnwindSafe(|| world.discard_commands())).expect_err("value 2 panics");
     assert_eq!(drops(), [1, 2, 3, 4, 5]);
     assert!(!world.has_pending_commands());
 
-    // A rejected bundle takes back its own values only.
+    // Rollback must preserve the payloads queued before the rejected bundle.
     queue(&mut world, entity, None);
     world
         .commands()
@@ -570,7 +568,7 @@ fn queued_values_that_never_reach_the_world_drop_in_queue_order() {
     assert_eq!(world.get::<Logged<0>>(entity).unwrap().unwrap().id, 4);
     assert_eq!(world.get::<Logged<1>>(entity).unwrap().unwrap().id, 5);
 
-    // A replaced value that panics stops the commit in the middle.
+    // The old value panics on replacement after the first insert has committed.
     world.despawn(entity).expect("despawn");
     let entity = world.spawn().expect("spawn");
     let mut first = logged::<1>(9, &log);
@@ -583,7 +581,6 @@ fn queued_values_that_never_reach_the_world_drop_in_queue_order() {
     assert_eq!(world.get::<Logged<0>>(entity).unwrap().unwrap().id, 1);
     assert!(!world.has_pending_commands());
 
-    // The queue works again, and a world drops what is still queued.
     queue(&mut world, entity, None);
     world.flush().expect("flush");
     assert_eq!(world.get::<Logged<0>>(entity).unwrap().unwrap().id, 4);
@@ -624,13 +621,12 @@ fn repeated_deferred_spawns_keep_every_value_with_its_entity() {
         .prepare_query1::<Right>(spec, QueryPolicy::Prepared)
         .expect("prepare");
 
-    // Rounds repeat so that later spawns follow the paths that earlier ones created.
+    // Exercise both initial path discovery and reuse.
     for round in 0..4 {
         let mut expected = Vec::new();
         let mut commands = world.commands().expect("commands");
         for at in 0..5 {
             let n = round * 100 + at * 10;
-            // Tags and sparse values come before, between and after the table components.
             let spawns = [
                 commands.spawn_bundle((Marked, Right(n), Heat(n + 1), Left(n + 2))),
                 commands.spawn_bundle((Left(n + 3), Marked, Right(n + 4))),
@@ -639,7 +635,7 @@ fn repeated_deferred_spawns_keep_every_value_with_its_entity() {
                 commands.spawn_bundle((Left(n), Left(n + 7), Right(n + 8))),
             ];
             let [a, b, c, d, e] = spawns.map(|spawned| spawned.expect("queue"));
-            // The same bundle leads to another table when more inserts follow it.
+            // The bundle hash stays the same even when the destination archetype changes.
             if at == 3 {
                 commands.insert(d, Left(n + 9)).expect("queue");
             }

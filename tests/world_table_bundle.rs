@@ -298,7 +298,7 @@ fn a_replaced_value_that_panics_inside_a_spawn_leaves_the_table_consistent() {
         assert_eq!(positions_joined_with::<Rc<()>>(&mut world), expected);
         assert_eq!(positions_joined_with::<Fragile>(&mut world), expected);
 
-        // The same happens in a direct spawn, however often its bundle was spawned before.
+        // Repeated Fragile inserts must prevent preallocation even after successful spawns.
         for panics in [false, false, false, true] {
             let bundle = (
                 Position(4),
@@ -361,7 +361,6 @@ fn deferred_spawns_fill_their_table_rows_in_any_order_of_components() {
     assert!(rows.map(|(entity, ..)| entity).eq(spawned));
 }
 
-/// A bundle that was spawned before gets its table row before its values are inserted.
 #[test]
 fn repeated_bundle_spawns_fill_complete_rows_or_leave_none() {
     struct Nested(i32);
@@ -391,7 +390,6 @@ fn repeated_bundle_spawns_fill_complete_rows_or_leave_none() {
         let spawned = [
             world.spawn_bundle(full).unwrap(),
             world.spawn_bundle(Nested(at + 1)).unwrap(),
-            // The second value replaces the first one.
             world
                 .spawn_bundle((Position(-1), Mass(at + 2), Position(at + 2)))
                 .unwrap(),
@@ -406,7 +404,6 @@ fn repeated_bundle_spawns_fill_complete_rows_or_leave_none() {
             pairs.push((world.spawn_bundle(pair).unwrap(), value));
         }
         masses.extend(spawned.into_iter().zip(at..));
-        // The last rows of both tables move.
         world.despawn(masses.swap_remove(0).0).unwrap();
         world.despawn(pairs.swap_remove(0).0).unwrap();
 

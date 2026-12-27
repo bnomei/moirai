@@ -305,7 +305,7 @@ impl<V> DenseEntityScratch<V> {
     }
 }
 
-/// Why scratch storage bound to the world `owner` cannot access `entity` through `world`.
+/// Distinguishes a scratch owner mismatch from an invalid entity.
 #[cold]
 #[inline(never)]
 fn reject(owner: u32, world: &World, entity: EntityId) -> EntityScratchError {

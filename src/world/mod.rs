@@ -56,8 +56,8 @@ pub(crate) struct WorldEvents {
 /// Minimum number of logged changes between cursor scans when the log drains completely.
 const QUERY_DELTA_PRUNE_MIN: usize = 64;
 
-/// A component that an entity gained or lost. Readers look at the entity that lives in the slot when
-/// they catch up, because any earlier one has left their membership.
+/// A structural change invalidates membership for a slot. Readers resolve its current
+/// generation at catch-up because the slot may have been reused.
 #[derive(Clone, Copy)]
 struct QueryDeltaChange {
     slot: u32,
@@ -98,16 +98,15 @@ pub struct World {
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
     /// Exact-ID plans in insertion order, oldest first.
     exact_plans: VecDeque<Rc<crate::world::query::plan::ResolvedPlan>>,
-    /// The archetype for the table components of each tuple bundle that was written directly.
+    /// Direct tuple writes cache their destination archetype by bundle type.
     bundle_archetypes: Vec<(TypeId, Option<u32>)>,
-    /// One path for each tuple bundle that was queued with a spawn, and one for other spawns.
+    /// Deferred spawn paths indexed by bundle hash.
     spawn_paths: Vec<SpawnPath>,
 }
 
-/// The inserts that followed the last deferred spawn of one kind, none repeated, and the
-/// archetype of their table components.
+/// Destination columns for a contiguous sequence of inserts on a newly spawned entity.
 struct SpawnPath {
-    /// Hash of the bundle type. Sharing a hash or a path only costs time.
+    /// Lookup hint only. Reuse requires an exact match on the ordered component indices.
     bundle: u32,
     /// Components and their columns, or [`NO_COLUMN`] for sparse components and tags.
     inserts: Vec<(u32, u32)>,
@@ -424,14 +423,14 @@ impl World {
         }
     }
 
-    /// Whether an entity ever held a table component.
+    /// Whether the world has any table signatures, including empty archetypes.
     #[inline(always)]
     pub(crate) fn has_tables(&self) -> bool {
         self.archetypes.signature_count() != 0
     }
 
-    /// Gives an entity without table components the row that the inserts of a tuple bundle fill,
-    /// so that they do not move it from table to table. Returns whether the bundle is known.
+    /// Preallocates the destination row for a known tuple when the entity has no table row.
+    /// Returns whether the bundle was cached, even if placement was skipped.
     #[inline(never)]
     pub(crate) fn place_bundle(&mut self, entity: EntityId, bundle: TypeId) -> bool {
         let mut known = self.bundle_archetypes.iter();
@@ -448,10 +447,10 @@ impl World {
         true
     }
 
-    /// Remembers the archetype of a tuple bundle once inserts have created the path to it.
+    /// Caches a tuple's destination once all table transitions exist.
     ///
-    /// Ignores a tuple with an unregistered type, whose insert fails, and one with a repeated
-    /// type. Replacing a value can run a destructor, which must find every row complete.
+    /// Unregistered types can fail insertion and repeated types can run a destructor.
+    /// Neither may interrupt initialization of a preallocated row.
     #[cold]
     #[inline(never)]
     pub(crate) fn learn_bundle(&mut self, bundle: TypeId, types: &[TypeId]) {
@@ -859,10 +858,9 @@ impl World {
         Ok(count)
     }
 
-    /// Reserves the final table row of a spawn once, so that its inserts do not move it.
-    ///
-    /// If the inserts from `at` on follow a known path, commits them and returns their number.
-    /// Otherwise returns zero, and they fill the columns one by one.
+    /// Commits a matching spawn path directly into its destination row and returns the
+    /// number of inserts consumed. On a miss, the ordinary commit loop handles all inserts,
+    /// even if a known prefix allowed row placement.
     #[inline(never)]
     fn commit_known_spawn(
         &mut self,
@@ -902,8 +900,7 @@ impl World {
         Ok(count)
     }
 
-    /// Follows cached archetype transitions for the inserts of a spawn, and remembers the path
-    /// if they cover it.
+    /// Returns the archetype reached by the known prefix. Only complete paths are cached.
     ///
     /// Stops before a repeated component. Replacing its value can run a destructor, which must
     /// find every row complete.
@@ -1028,7 +1025,6 @@ impl World {
 
     /// The queue or bundle must validate the payload type before committing the row. `store` writes
     /// the value to its row and returns `true` when the row is new.
-    // The commit loop and a known spawn each keep their own copy, without a call per insert.
     #[inline(always)]
     pub(crate) fn commit_insert_erased(
         &mut self,
