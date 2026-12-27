@@ -28,6 +28,7 @@ pub(crate) enum RunGuard {
 
 impl RunGuard {
     /// Reject stale channel IDs if a callback replaced the world.
+    #[inline(always)]
     pub(crate) fn declared_emit(&self, ty: TypeId, owner: &super::WorldOwner) -> Option<&EventId> {
         let Self::Running {
             event_access: Some(access),
@@ -60,6 +61,7 @@ impl RunGuard {
         }
     }
 
+    #[inline(always)]
     pub fn permits_consume(&self, event_id: &EventId) -> bool {
         match self {
             Self::Idle => true,
