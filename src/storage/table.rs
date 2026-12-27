@@ -65,6 +65,7 @@ impl Ticks {
 
     /// Marks a row changed, initializing its added tick when both stored ticks are zero.
     /// A row beyond the current ticks appends one entry to each tick vector.
+    #[inline]
     pub fn stamp(&mut self, row: usize, tick: ChangeTick) {
         let tick = tick.raw();
         if row >= self.added.len() {
