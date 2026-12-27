@@ -668,19 +668,25 @@ impl World {
 
     /// Number of entities storing sparse component `T`.
     pub fn len_sparse<T: 'static>(&self) -> Result<usize, WorldError> {
-        self.sparse_len(TypeId::of::<T>(), type_name::<T>())
+        self.sparse_len(TypeId::of::<T>())
+            .ok_or_else(|| self.no_sparse_len(TypeId::of::<T>(), type_name::<T>()))
     }
 
     #[inline(never)]
-    fn sparse_len(&self, type_id: TypeId, name: &str) -> Result<usize, WorldError> {
-        let (index, entry) = self
-            .registry
-            .find_type(type_id)
-            .ok_or_else(|| unregistered(name))?;
-        match entry.kind() {
-            ComponentKind::Sparse => Ok(self.sparse_stores[index].len()),
-            ComponentKind::Table => Err(wrong_storage(&format!("component {index}"))),
-            ComponentKind::Tag => Err(wrong_storage(name)),
+    fn sparse_len(&self, type_id: TypeId) -> Option<usize> {
+        let (index, entry) = self.registry.find_type(type_id)?;
+        (entry.kind() == ComponentKind::Sparse).then(|| self.sparse_stores[index].len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn no_sparse_len(&self, type_id: TypeId, name: &str) -> WorldError {
+        match self.registry.find_type(type_id) {
+            Some((index, entry)) if entry.kind() == ComponentKind::Table => {
+                wrong_storage(&format!("component {index}"))
+            }
+            Some(_) => wrong_storage(name),
+            None => unregistered(name),
         }
     }
 
