@@ -4,6 +4,7 @@
 //! batch validation against live and reserved entity state.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
@@ -16,20 +17,27 @@ use crate::world::{Bundle, BundleWriter, FlushError, World, WorldError, WorldOwn
 
 const MAX_RETAINED_COMMAND_BYTES: usize = 256 * 1024;
 
-type Payload = Box<dyn ErasedComponentValue>;
-type Buffers = (Vec<CommandOp>, Vec<Payload>);
-
 pub(crate) struct CommandQueue {
-    ops: Vec<CommandOp>,
-    payloads: Vec<Payload>,
+    batch: Batch,
     owner: Option<WorldOwner>,
     components: Vec<(Option<TypeId>, bool)>,
     directory: TypeDirectory,
     preflight_scratch: PreflightScratch,
-    /// Operation and payload offsets where preflight must resume validation.
-    recheck_from: Option<(usize, usize)>,
+    /// Operation where preflight must resume validation.
+    recheck_from: Option<usize>,
 }
 
+/// Queued operations and the values of their inserts.
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub(crate) ops: Vec<CommandOp>,
+    /// Values in queue order, one list per component that has been inserted before.
+    values: Vec<Option<Box<dyn QueuedValues>>>,
+    /// Heap bytes held by `values`.
+    value_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum CommandOp {
     SpawnReserved {
         entity: EntityId,
@@ -54,19 +62,112 @@ pub(crate) enum CommandOp {
 pub(crate) trait ErasedComponentValue: Any {
     /// Returns `true` for a new row. Replacing a value drops the old one here.
     fn store(self: Box<Self>, values: &mut dyn Any, row: usize) -> bool;
+
+    fn enqueue(
+        self: Box<Self>,
+        queue: &mut CommandQueue,
+        entity: EntityId,
+        component_index: usize,
+    ) -> Result<(), WorldError>;
 }
 
 impl<T: 'static> ErasedComponentValue for T {
     fn store(self: Box<Self>, values: &mut dyn Any, row: usize) -> bool {
         put(values, row, *self).is_none()
     }
+
+    fn enqueue(
+        self: Box<Self>,
+        queue: &mut CommandQueue,
+        entity: EntityId,
+        component_index: usize,
+    ) -> Result<(), WorldError> {
+        queue.enqueue_at(entity, component_index, *self)
+    }
+}
+
+/// Queued values of one component type.
+trait QueuedValues {
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    /// Moves the oldest value to `row`. Returns `true` for a new row. Replacing a value drops
+    /// the old one here.
+    fn store_first(&mut self, stored: &mut dyn Any, row: usize) -> bool;
+
+    /// Removes the newest value, if any, and returns it when it has a destructor.
+    fn take_last(&mut self) -> Option<Box<dyn Any>>;
+}
+
+impl<T: 'static> QueuedValues for VecDeque<T> {
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn store_first(&mut self, stored: &mut dyn Any, row: usize) -> bool {
+        let value = self.pop_front().expect("queued insert has a value");
+        put(stored, row, value).is_none()
+    }
+
+    fn take_last(&mut self) -> Option<Box<dyn Any>> {
+        let value = self.pop_back()?;
+        core::mem::needs_drop::<T>().then(|| Box::new(value) as Box<dyn Any>)
+    }
+}
+
+impl Batch {
+    /// Queues an insert if component `index` has a list for this type, or returns the value.
+    #[inline(always)]
+    fn try_insert<T: 'static>(&mut self, entity: EntityId, index: usize, value: T) -> Option<T> {
+        let values = match self.values.get_mut(index) {
+            Some(Some(values)) => values.as_any_mut().downcast_mut::<VecDeque<T>>(),
+            _ => None,
+        };
+        let Some(values) = values else {
+            return Some(value);
+        };
+        // Acquire the op slot before publishing either length. The final push cannot grow.
+        if self.ops.len() == self.ops.capacity() {
+            self.ops.reserve(1);
+        }
+        let before = values.capacity();
+        values.push_back(value);
+        if values.capacity() != before {
+            self.value_bytes += (values.capacity() - before) * core::mem::size_of::<T>();
+        }
+        self.ops.push(CommandOp::Insert {
+            entity,
+            component_index: index as u32,
+        });
+        None
+    }
+
+    /// Drops the operations from `len` on. Their remaining values drop in queue order.
+    fn truncate(&mut self, len: usize) {
+        let mut dropped = Vec::new();
+        while self.ops.len() > len {
+            if let Some(CommandOp::Insert {
+                component_index, ..
+            }) = self.ops.pop()
+            {
+                // A commit that stopped early has already taken the values before it.
+                let values = self.values[component_index as usize].as_mut();
+                dropped.extend(values.and_then(|values| values.take_last()));
+            }
+        }
+        dropped.reverse();
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.truncate(0);
+    }
 }
 
 impl CommandQueue {
     pub fn new() -> Self {
         Self {
-            ops: Vec::new(),
-            payloads: Vec::new(),
+            batch: Batch::default(),
             owner: None,
             components: Vec::new(),
             directory: TypeDirectory::default(),
@@ -83,8 +184,7 @@ impl CommandQueue {
         directory: TypeDirectory,
     ) -> Self {
         Self {
-            ops: Vec::new(),
-            payloads: Vec::new(),
+            batch: Batch::default(),
             owner: Some(owner),
             components,
             directory,
@@ -94,7 +194,7 @@ impl CommandQueue {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.batch.ops.is_empty()
     }
 
     pub fn push(&mut self, op: CommandOp) {
@@ -102,25 +202,14 @@ impl CommandQueue {
         if matches!(op, CommandOp::Despawn { .. }) && self.recheck_from.is_none() {
             self.recheck_from = Some(self.checkpoint());
         }
-        self.ops.push(op);
+        self.batch.ops.push(op);
     }
 
     /// Invalidate the checked prefix after a target may have been freed outside the queue.
     pub(crate) fn recheck_all(&mut self) {
-        if !self.ops.is_empty() {
-            self.recheck_from = Some((0, 0));
+        if !self.is_empty() {
+            self.recheck_from = Some(0);
         }
-    }
-
-    #[inline(never)]
-    pub(crate) fn push_insert(&mut self, entity: EntityId, component_index: u32, value: Payload) {
-        // Acquire the op slot before publishing either length. The final push cannot grow.
-        self.ops.reserve(1);
-        self.payloads.push(value);
-        self.ops.push(CommandOp::Insert {
-            entity,
-            component_index,
-        });
     }
 
     pub(crate) fn owner(&self) -> &WorldOwner {
@@ -162,18 +251,53 @@ impl CommandQueue {
         entity: EntityId,
         value: T,
     ) -> Result<(), WorldError> {
-        let Some((component_index, is_tag)) = self.find(TypeId::of::<T>()) else {
-            return Err(unregistered(core::any::type_name::<T>()));
-        };
+        let candidate = self.directory.candidate(TypeId::of::<T>());
+        self.enqueue_at(entity, candidate.unwrap_or(usize::MAX), value)
+    }
+
+    /// `candidate` may name another component. Its list then has another type or is missing.
+    fn enqueue_at<T: 'static>(
+        &mut self,
+        entity: EntityId,
+        candidate: usize,
+        value: T,
+    ) -> Result<(), WorldError> {
+        let (mut index, mut value) = (candidate, value);
+        while let Some(rest) = self.batch.try_insert(entity, index, value) {
+            let list = || Box::new(VecDeque::<T>::new()) as Box<dyn QueuedValues>;
+            let Some(found) = self.find(TypeId::of::<T>()) else {
+                return Err(unregistered(core::any::type_name::<T>()));
+            };
+            if self.open_or_tag(entity, found, list) {
+                return Ok(());
+            }
+            (index, value) = (found.0 as usize, rest);
+        }
+        Ok(())
+    }
+
+    /// Queues the insert of a tag and returns true, or makes sure that a component has a list.
+    #[inline(never)]
+    fn open_or_tag(
+        &mut self,
+        entity: EntityId,
+        (component_index, is_tag): (u32, bool),
+        list: fn() -> Box<dyn QueuedValues>,
+    ) -> bool {
         if is_tag {
             self.push(CommandOp::InsertTag {
                 entity,
                 component_index,
             });
-        } else {
-            self.push_insert(entity, component_index, Box::new(value));
+            return true;
         }
-        Ok(())
+        let index = component_index as usize;
+        let lists = &mut self.batch.values;
+        if index >= lists.len() {
+            lists.resize_with(index + 1, || None);
+        }
+        lists[index].get_or_insert_with(list);
+        false
     }
 
     pub(crate) fn enqueue_dynamic_insert(
@@ -192,8 +316,7 @@ impl CommandQueue {
                 name: alloc::format!("component {component_index}"),
             });
         }
-        self.push_insert(entity, component_index as u32, value);
-        Ok(())
+        value.enqueue(self, entity, component_index)
     }
 
     pub(crate) fn enqueue_tag(
@@ -206,7 +329,7 @@ impl CommandQueue {
                 name: alloc::format!("component {component_index}"),
             });
         }
-        self.ops.push(CommandOp::InsertTag {
+        self.batch.ops.push(CommandOp::InsertTag {
             entity,
             component_index: component_index as u32,
         });
@@ -229,7 +352,7 @@ impl CommandQueue {
 
     pub fn discard(&mut self, allocator: &mut EntityAllocator) -> Result<(), WorldError> {
         self.recheck_all();
-        for op in &self.ops {
+        for op in &self.batch.ops {
             if let CommandOp::SpawnReserved { entity } = op {
                 allocator
                     .release_reserved(*entity)
@@ -237,8 +360,7 @@ impl CommandQueue {
             }
         }
         self.recheck_from = None;
-        self.ops.clear();
-        self.payloads.clear();
+        self.batch.truncate(0);
         self.trim_empty_scratch_to_budget();
         Ok(())
     }
@@ -263,69 +385,55 @@ impl CommandQueue {
     ) -> Result<(), FlushError> {
         let mut live = LiveSet::new(world, scratch);
         let from = self.recheck_from.unwrap_or(self.checkpoint());
-        debug_assert_eq!(self.check(&mut live, (0, 0), from.0), Ok(()));
-        self.check(&mut live, from, self.ops.len())
+        debug_assert_eq!(self.check(&mut live, 0, from), Ok(()));
+        self.check(&mut live, from, self.checkpoint())
     }
 
-    fn check(
-        &self,
-        live: &mut LiveSet<'_>,
-        (first, first_payload): (usize, usize),
-        end: usize,
-    ) -> Result<(), FlushError> {
-        let mut payloads = self.payloads[first_payload..].iter();
-        for (index, op) in self.ops[..end].iter().enumerate().skip(first) {
-            if let Err(detail) = op.preflight(live, &mut payloads) {
+    fn check(&self, live: &mut LiveSet<'_>, first: usize, end: usize) -> Result<(), FlushError> {
+        for (index, op) in self.batch.ops[..end].iter().enumerate().skip(first) {
+            if let Err(detail) = op.preflight(live) {
                 return Err(FlushError::CommandValidation { index, detail });
             }
         }
         Ok(())
     }
 
-    pub fn take_ops(&mut self) -> Buffers {
+    pub fn take_batch(&mut self) -> Batch {
         self.recheck_from = None;
-        (
-            core::mem::take(&mut self.ops),
-            core::mem::take(&mut self.payloads),
-        )
+        core::mem::take(&mut self.batch)
     }
 
-    pub fn restore_ops(&mut self, (ops, payloads): Buffers) {
-        debug_assert!(ops.is_empty() && payloads.is_empty());
-        self.ops = ops;
-        self.payloads = payloads;
+    /// Keeps the buffers of a batch whose values have all been taken.
+    pub fn restore_batch(&mut self, mut batch: Batch) {
+        batch.ops.clear();
+        self.batch = batch;
         self.trim_empty_scratch_to_budget();
     }
 
-    pub fn truncate(&mut self, (op_len, payload_len): (usize, usize)) {
-        self.ops.truncate(op_len);
-        self.payloads.truncate(payload_len);
-        if self.ops.is_empty() {
+    pub fn truncate(&mut self, len: usize) {
+        self.batch.truncate(len);
+        if self.is_empty() {
             self.trim_empty_scratch_to_budget();
         }
     }
 
-    pub fn checkpoint(&self) -> (usize, usize) {
-        (self.ops.len(), self.payloads.len())
+    pub fn checkpoint(&self) -> usize {
+        self.batch.ops.len()
     }
 
     fn trim_empty_scratch_to_budget(&mut self) {
         if self.retained_scratch_bytes() > MAX_RETAINED_COMMAND_BYTES {
-            self.ops = Vec::new();
-            self.payloads = Vec::new();
+            self.batch = Batch::default();
             self.preflight_scratch = PreflightScratch::default();
         }
     }
 
     fn retained_scratch_bytes(&self) -> usize {
-        self.ops
+        self.batch
+            .ops
             .capacity()
             .saturating_mul(core::mem::size_of::<CommandOp>())
-            .saturating_add(
-                self.payloads
-                    .capacity()
-                    .saturating_mul(core::mem::size_of::<Payload>()),
-            )
+            .saturating_add(self.batch.value_bytes)
             .saturating_add(self.preflight_scratch.retained_bytes())
     }
 
@@ -336,11 +444,7 @@ impl CommandQueue {
 }
 
 impl CommandOp {
-    fn preflight(
-        &self,
-        live: &mut LiveSet<'_>,
-        payloads: &mut core::slice::Iter<'_, Payload>,
-    ) -> Result<(), String> {
+    fn preflight(&self, live: &mut LiveSet<'_>) -> Result<(), String> {
         let world = live.world;
         match self {
             Self::SpawnReserved { entity } => {
@@ -357,15 +461,11 @@ impl CommandOp {
                 live.remove(*entity);
                 Ok(())
             }
-            Self::Insert {
-                entity,
-                component_index,
-            } => {
+            Self::Insert { entity, .. } => {
                 if !live.contains(*entity) {
                     return Err(String::from("insert target is not live in batch"));
                 }
-                let value = payloads.next().expect("queued insert has payload");
-                world.validate_component_payload(*component_index, value.as_ref().type_id())
+                Ok(())
             }
             Self::InsertTag {
                 entity,
@@ -374,7 +474,7 @@ impl CommandOp {
                 if !live.contains(*entity) {
                     return Err(String::from("insert target is not live in batch"));
                 }
-                world.validate_component_payload(*component_index, TypeId::of::<()>())
+                world.validate_tag(*component_index)
             }
             Self::Remove { entity, .. } => {
                 if !live.contains(*entity) {
@@ -398,29 +498,36 @@ impl CommandOp {
             _ => None,
         }
     }
+}
 
+impl Batch {
+    /// Applies the operation at `at`. Inserts take their values in queue order.
+    #[inline(always)]
     pub(crate) fn commit(
-        &self,
+        &mut self,
+        at: usize,
         world: &mut World,
         tick: ChangeTick,
-        payloads: &mut alloc::vec::Drain<'_, Payload>,
     ) -> Result<(), WorldError> {
-        match *self {
-            Self::SpawnReserved { entity } => world.commit_reserved_spawn(entity, tick),
-            Self::Despawn { entity } => world.commit_despawn(entity),
-            Self::Insert {
+        match self.ops[at] {
+            CommandOp::SpawnReserved { entity } => world.commit_reserved_spawn(entity, tick),
+            CommandOp::Despawn { entity } => world.commit_despawn(entity),
+            CommandOp::Insert {
                 entity,
                 component_index,
             } => {
-                let value = payloads.next().expect("queued insert has payload");
-                world.commit_insert_erased(entity, component_index, value, tick);
+                let values = self.values[component_index as usize].as_mut();
+                let values = values.expect("queued insert has a value");
+                world.commit_insert_erased(entity, component_index, tick, |stored, row| {
+                    values.store_first(stored, row)
+                });
                 Ok(())
             }
-            Self::InsertTag {
+            CommandOp::InsertTag {
                 entity,
                 component_index,
             } => world.commit_insert_tag_index(entity, component_index, tick),
-            Self::Remove {
+            CommandOp::Remove {
                 entity,
                 component_index,
             } => world.commit_remove_index(entity, component_index, tick),
@@ -563,7 +670,7 @@ impl<'w> Commands<'w> {
     fn rollback_deferred_spawn(
         &mut self,
         entity: EntityId,
-        queue_len: (usize, usize),
+        queue_len: usize,
     ) -> Result<(), WorldError> {
         self.world.command_queue_mut().truncate(queue_len);
         self.world
@@ -669,6 +776,14 @@ mod tests {
         builder.build().expect("build")
     }
 
+    fn queue_with_health() -> CommandQueue {
+        CommandQueue::configured(
+            WorldOwner::new(),
+            vec![(Some(TypeId::of::<Health>()), false)],
+            TypeDirectory::default(),
+        )
+    }
+
     fn preflight(queue: &mut CommandQueue, world: &World) -> Result<(), FlushError> {
         // These queues are filled without the checks of the public commands.
         queue.recheck_all();
@@ -682,7 +797,6 @@ mod tests {
         let value = builder
             .register_component::<Health>(ComponentOptions::sparse())
             .unwrap();
-        let tag = builder.register_tag("tag").unwrap();
         let mut world = builder.build().unwrap();
         let live = world.spawn().unwrap();
         let tick = world.change_tick();
@@ -690,10 +804,6 @@ mod tests {
             (
                 value.index() as u32,
                 r#"WrongStorageKind { name: "component 0" }"#,
-            ),
-            (
-                tag.index() as u32,
-                r#"WrongStorageKind { name: "component 1" }"#,
             ),
             (
                 u32::MAX,
@@ -705,14 +815,10 @@ mod tests {
             commands.insert(live, Health(7)).unwrap();
             // Public enqueue rejects malformed inserts before they can reach flush.
             let queue = world.command_queue_mut();
-            if index == u32::MAX {
-                queue.push(CommandOp::InsertTag {
-                    entity: reserved,
-                    component_index: index,
-                });
-            } else {
-                queue.push_insert(reserved, index, Box::new(123_u32));
-            }
+            queue.push(CommandOp::InsertTag {
+                entity: reserved,
+                component_index: index,
+            });
             queue.recheck_all();
             assert_eq!(
                 world.flush(),
@@ -722,7 +828,7 @@ mod tests {
                 }))
             );
             assert_eq!(world.change_tick(), tick);
-            assert_eq!(world.command_queue_mut().checkpoint(), (0, 0));
+            assert_eq!(world.command_queue_mut().checkpoint(), 0);
             assert!(world.get::<Health>(live).unwrap().is_none());
             assert!(!world.allocator_is_reserved(reserved));
             assert!(!world.is_alive(reserved));
@@ -739,7 +845,7 @@ mod tests {
             world
                 .commands()
                 .unwrap()
-                .rollback_deferred_spawn(exhausted, (0, 0)),
+                .rollback_deferred_spawn(exhausted, 0),
             Err(WorldError::Allocator(
                 crate::world::WorldAllocatorError::GenerationOverflow
             ))
@@ -759,8 +865,8 @@ mod tests {
             Err(FlushError::CommandValidation { .. })
         ));
 
-        queue = CommandQueue::new();
-        queue.push_insert(stale, 0, Box::new(Health(1)));
+        queue = queue_with_health();
+        queue.enqueue_insert(stale, Health(1)).expect("queue");
         assert!(matches!(
             preflight(&mut queue, &world),
             Err(FlushError::CommandValidation { .. })
@@ -805,9 +911,9 @@ mod tests {
     fn preflight_overlay_preserves_order_and_generation_checks() {
         let mut world = world_with_health();
         let live = world.spawn().expect("live");
-        let mut queue = CommandQueue::new();
+        let mut queue = queue_with_health();
         queue.push(CommandOp::Despawn { entity: live });
-        queue.push_insert(live, 0, Box::new(Health(1)));
+        queue.enqueue_insert(live, Health(1)).expect("queue");
         assert_eq!(
             preflight(&mut queue, &world),
             Err(FlushError::CommandValidation {
@@ -901,7 +1007,7 @@ mod tests {
             .expect("dynamic value");
         queue.enqueue_tag(entity, 1).expect("tag");
         queue.enqueue_remove::<Health>(entity).expect("remove");
-        assert_eq!(queue.ops.len(), 4);
+        assert_eq!(queue.checkpoint(), 4);
 
         assert!(matches!(
             queue.enqueue_insert(entity, 3_u32),
@@ -936,7 +1042,10 @@ mod tests {
         typed_tag
             .enqueue_insert(entity, Marker)
             .expect("typed tag insert");
-        assert!(matches!(typed_tag.ops[0], CommandOp::InsertTag { .. }));
+        assert!(matches!(
+            typed_tag.batch.ops[0],
+            CommandOp::InsertTag { .. }
+        ));
 
         let scratch = typed_tag.take_preflight_scratch();
         typed_tag.restore_preflight_scratch(scratch);

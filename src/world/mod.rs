@@ -34,7 +34,7 @@ use alloc::format;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::any::{type_name, TypeId};
+use core::any::{type_name, Any, TypeId};
 use core::cell::{Cell, RefCell};
 
 use crate::command::{CommandOp, CommandQueue, ErasedComponentValue};
@@ -826,20 +826,17 @@ impl World {
     }
 
     pub(crate) fn commit_command_ops(&mut self, tick: ChangeTick) -> Result<usize, WorldError> {
-        let (mut ops, mut payloads) = self.command_queue.take_ops();
-        let count = ops.len();
-        let mut values = payloads.drain(..);
-        let result = (0..count).try_for_each(|at| {
-            ops[at].commit(self, tick, &mut values)?;
-            if let CommandOp::SpawnReserved { entity } = ops[at] {
-                self.place_spawned(entity, &ops[at + 1..]);
+        // An error or a panic drops the batch, which drops the remaining values in queue order.
+        let mut batch = self.command_queue.take_batch();
+        let count = batch.ops.len();
+        for at in 0..count {
+            batch.commit(at, self, tick)?;
+            if let CommandOp::SpawnReserved { entity } = batch.ops[at] {
+                self.place_spawned(entity, &batch.ops[at + 1..]);
             }
-            Ok(())
-        });
-        drop(values);
-        ops.clear();
-        self.command_queue.restore_ops((ops, payloads));
-        result.map(|()| count)
+        }
+        self.command_queue.restore_batch(batch);
+        Ok(count)
     }
 
     /// Follow cached archetype transitions for consecutive inserts into this spawn.
@@ -891,19 +888,12 @@ impl World {
         self.registry.is_tag(component_id) == Some(true)
     }
 
-    pub(crate) fn validate_component_payload(
-        &self,
-        component_index: u32,
-        type_id: TypeId,
-    ) -> Result<(), String> {
+    pub(crate) fn validate_tag(&self, component_index: u32) -> Result<(), String> {
         let index = component_index as usize;
-        let expected = if self.registry.entry_is_tag(index) {
-            Some(TypeId::of::<()>())
-        } else {
-            self.registry.type_id_for_index(index)
-        };
-        let kind = match expected {
-            Some(expected) if expected == type_id => return Ok(()),
+        if self.registry.entry_is_tag(index) {
+            return Ok(());
+        }
+        let kind = match self.registry.type_id_for_index(index) {
             Some(_) => "WrongStorageKind",
             None => "UnregisteredComponent",
         };
@@ -941,25 +931,26 @@ impl World {
         Ok(())
     }
 
-    /// The queue or bundle must validate the payload type before committing the row.
+    /// The queue or bundle must validate the payload type before committing the row. `store` writes
+    /// the value to its row and returns `true` when the row is new.
     pub(crate) fn commit_insert_erased(
         &mut self,
         entity: EntityId,
         component_index: u32,
-        value: Box<dyn ErasedComponentValue>,
         tick: ChangeTick,
+        store: impl FnOnce(&mut dyn Any, usize) -> bool,
     ) {
         let index = component_index as usize;
         let new = match self.registry.entry(index).kind() {
             ComponentKind::Tag => self.insert_tag_index(entity, index, tick),
             ComponentKind::Table => {
                 let (values, row) = self.archetypes.admit(entity, component_index, tick);
-                value.store(values, row)
+                store(values, row)
             }
             ComponentKind::Sparse => {
-                let store = self.sparse_stores[index].as_erased_mut();
-                let (rows, values) = store.expect("a sparse component has a store").parts();
-                let new = value.store(values, rows.admit(entity.slot(), tick));
+                let sparse = self.sparse_stores[index].as_erased_mut();
+                let (rows, values) = sparse.expect("a sparse component has a store").parts();
+                let new = store(values, rows.admit(entity.slot(), tick));
                 if new {
                     self.allocator.note_store(entity, index);
                 }
@@ -1013,7 +1004,8 @@ impl World {
         value: Box<dyn ErasedComponentValue>,
     ) -> Result<Option<()>, WorldError> {
         let tick = self.issue_change_tick()?;
-        self.commit_insert_erased(entity, component_id.index() as u32, value, tick);
+        let index = component_id.index() as u32;
+        self.commit_insert_erased(entity, index, tick, |values, row| value.store(values, row));
         Ok(None)
     }
 
@@ -1887,8 +1879,10 @@ mod tests {
         let mut world = test_world();
         let entity = world.spawn().expect("spawn");
         let marker_index = world.registry_id_of::<Marker>().expect("id").index() as u32;
-        let value = Box::new(Other(1));
-        world.commit_insert_erased(entity, marker_index, value, ChangeTick::from_raw(1));
+        let tick = ChangeTick::from_raw(1);
+        world.commit_insert_erased(entity, marker_index, tick, |values, row| {
+            Box::new(Other(1)).store(values, row)
+        });
     }
 
     #[test]
@@ -2072,7 +2066,7 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         let index = tag.index() as u32;
         let tick = ChangeTick::from_raw(1);
-        world.commit_insert_erased(entity, index, Box::new(()), tick);
+        world.commit_insert_erased(entity, index, tick, |_, _| true);
         assert!(world.has_tag(entity, &tag).expect("tagged"));
         world
             .commit_remove_index(entity, index, tick)

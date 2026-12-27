@@ -1,6 +1,9 @@
 use moirai::component::ComponentOptions;
-use moirai::world::{Bundle, BundleWriter, DynamicBundle, FlushError, WorldBuilder, WorldError};
-use std::cell::Cell;
+use moirai::world::{
+    Bundle, BundleWriter, DynamicBundle, FlushError, World, WorldBuilder, WorldError,
+};
+use std::cell::{Cell, RefCell};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -472,4 +475,120 @@ fn every_deferred_spawn_announces_its_table_components() {
         }
         assert_eq!(announced, spawned);
     }
+}
+
+/// Records its number when it is dropped. `KIND` makes distinct component types.
+struct Logged<const KIND: u8> {
+    id: u32,
+    panics: bool,
+    log: Rc<RefCell<Vec<u32>>>,
+}
+
+impl<const KIND: u8> Drop for Logged<KIND> {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.id);
+        if self.panics {
+            panic!("value {} panics", self.id);
+        }
+    }
+}
+
+struct RejectedAfterThree(Rc<RefCell<Vec<u32>>>);
+
+impl Bundle for RejectedAfterThree {
+    fn write(self, writer: &mut BundleWriter<'_>) -> Result<(), WorldError> {
+        writer.insert(logged::<1>(6, &self.0))?;
+        writer.insert(logged::<0>(7, &self.0))?;
+        writer.insert(logged::<1>(8, &self.0))?;
+        Err(WorldError::WrongStorageKind {
+            name: String::from("reject bundle"),
+        })
+    }
+}
+
+fn logged<const KIND: u8>(id: u32, log: &Rc<RefCell<Vec<u32>>>) -> Logged<KIND> {
+    Logged {
+        id,
+        panics: false,
+        log: Rc::clone(log),
+    }
+}
+
+#[test]
+fn queued_values_that_never_reach_the_world_drop_in_queue_order() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let drops = || log.take();
+    let build = || {
+        let mut builder = WorldBuilder::new();
+        builder
+            .register_component::<Logged<0>>(ComponentOptions::sparse())
+            .expect("sparse");
+        builder
+            .register_component::<Logged<1>>(ComponentOptions::table())
+            .expect("table");
+        let mut world = builder.build().expect("build");
+        let entity = world.spawn().expect("spawn");
+        (world, entity)
+    };
+    // Two types take turns, so dropping one type after the other gives another order.
+    let queue = |world: &mut World, entity, panicking: Option<u32>| {
+        let mut commands = world.commands().expect("commands");
+        for id in 1..=5 {
+            let panics = panicking == Some(id);
+            let log = Rc::clone(&log);
+            if id == 1 || id == 4 {
+                commands.insert(entity, Logged::<0> { id, panics, log })
+            } else {
+                commands.insert(entity, Logged::<1> { id, panics, log })
+            }
+            .expect("queue");
+        }
+    };
+
+    let (mut world, entity) = build();
+    queue(&mut world, entity, None);
+    world.discard_commands().expect("discard");
+    assert_eq!(drops(), [1, 2, 3, 4, 5]);
+
+    // A panicking destructor does not keep the values behind it.
+    queue(&mut world, entity, Some(2));
+    catch_unwind(AssertUnwindSafe(|| world.discard_commands())).expect_err("value 2 panics");
+    assert_eq!(drops(), [1, 2, 3, 4, 5]);
+    assert!(!world.has_pending_commands());
+
+    // A rejected bundle takes back its own values only.
+    queue(&mut world, entity, None);
+    world
+        .commands()
+        .expect("commands")
+        .insert_bundle(entity, RejectedAfterThree(Rc::clone(&log)))
+        .expect_err("reject");
+    assert_eq!(drops(), [6, 7, 8]);
+    world.flush().expect("flush");
+    assert_eq!(drops(), [2, 1, 3]);
+    assert_eq!(world.get::<Logged<0>>(entity).unwrap().unwrap().id, 4);
+    assert_eq!(world.get::<Logged<1>>(entity).unwrap().unwrap().id, 5);
+
+    // A replaced value that panics stops the commit in the middle.
+    world.despawn(entity).expect("despawn");
+    let entity = world.spawn().expect("spawn");
+    let mut first = logged::<1>(9, &log);
+    first.panics = true;
+    world.insert(entity, first).expect("insert");
+    drops();
+    queue(&mut world, entity, None);
+    catch_unwind(AssertUnwindSafe(|| world.flush())).expect_err("value 9 panics");
+    assert_eq!(drops(), [9, 3, 4, 5]);
+    assert_eq!(world.get::<Logged<0>>(entity).unwrap().unwrap().id, 1);
+    assert!(!world.has_pending_commands());
+
+    // The queue works again, and a world drops what is still queued.
+    queue(&mut world, entity, None);
+    world.flush().expect("flush");
+    assert_eq!(world.get::<Logged<0>>(entity).unwrap().unwrap().id, 4);
+    drops();
+    let (mut world, entity) = build();
+    queue(&mut world, entity, None);
+    drop(world);
+    assert_eq!(drops(), [1, 2, 3, 4, 5]);
 }

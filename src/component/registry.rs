@@ -152,10 +152,12 @@ fn type_bits(type_id: TypeId) -> u64 {
 struct TypeIdBits(u64);
 
 impl Hasher for TypeIdBits {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
 
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let mut word = [0; 8];
         for (to, &from) in word.iter_mut().zip(bytes) {
