@@ -5,7 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::any::{Any, TypeId};
+use core::any::{type_name, Any, TypeId};
 
 use crate::component::{
     ComponentId, ComponentOptions, ComponentRegistry, RegistrationError, StorageKind,
@@ -19,15 +19,13 @@ use crate::state::State;
 use crate::storage::{table_column_factory, ArchetypeStorage, SparseStore, TableColumnFactory};
 use crate::world::{World, WorldError, WorldEvents, WorldOwner};
 
-type ResourceRegistrar = fn(&mut ResourceStore);
-
 enum ComponentFactory {
     Sparse(fn() -> SparseStore),
     Table(TableColumnFactory),
 }
 
 struct ResourceSeed {
-    type_id: TypeId,
+    index: usize,
     value: Box<dyn Any>,
 }
 
@@ -55,7 +53,7 @@ pub struct WorldBuilder {
     registry: ComponentRegistry,
     sparse_factories: Vec<Option<fn() -> SparseStore>>,
     table_factories: Vec<Option<TableColumnFactory>>,
-    resource_registrars: Vec<ResourceRegistrar>,
+    resources: ResourceStore,
     resource_seeds: Vec<ResourceSeed>,
     event_registry: EventRegistry,
     lifecycle_registry: ComponentLifecycleRegistry,
@@ -70,7 +68,7 @@ impl WorldBuilder {
             registry: ComponentRegistry::new(),
             sparse_factories: Vec::new(),
             table_factories: Vec::new(),
-            resource_registrars: Vec::new(),
+            resources: ResourceStore::new(),
             resource_seeds: Vec::new(),
             event_registry: EventRegistry::new(),
             lifecycle_registry: ComponentLifecycleRegistry::new(),
@@ -140,22 +138,19 @@ impl WorldBuilder {
 
     /// Reserve a resource slot for `R` without seeding an initial value.
     pub fn register_resource<R: 'static>(&mut self) {
-        self.resource_registrars.push(|store| {
-            store.register::<R>();
-        });
+        self.resources.register::<R>();
     }
 
     /// Reserve [`State<S>`](crate::state::State) without seeding an initial value.
     pub fn register_state<S: Eq + 'static>(&mut self) {
-        self.resource_registrars
-            .push(ResourceStore::register_state::<S>);
+        self.register_resource::<State<S>>();
     }
 
     /// Registers `R` and installs `value` when the world is built.
     ///
     /// Repeated seeds for the same resource type are last-call-wins.
     pub fn insert_resource<R: 'static>(&mut self, value: R) -> &mut Self {
-        self.replace_resource_seed::<R>(Box::new(value));
+        self.seed_resource(TypeId::of::<R>(), type_name::<R>(), Box::new(value));
         self
     }
 
@@ -189,11 +184,6 @@ impl WorldBuilder {
             .map(|factory| factory.map_or_else(SparseStore::new_empty, |make| make()))
             .collect();
         let archetypes = ArchetypeStorage::new(self.table_factories);
-        let mut resources = ResourceStore::new();
-        for registrar in self.resource_registrars {
-            registrar(&mut resources);
-        }
-        let resources = resources.seal();
         let storage = EventStorage::from_retentions(self.event_registry.retentions());
         let events = WorldEvents {
             registry: self.event_registry,
@@ -205,17 +195,13 @@ impl WorldBuilder {
             self.registry.seal(),
             sparse_stores,
             archetypes,
-            resources,
+            self.resources.seal(),
             events,
         );
         for seed in self.resource_seeds {
-            // Registrars ran first; no scope or mutation can precede seeding.
-            let index = world
-                .resources
-                .index_of(seed.type_id)
-                .expect("registered seed");
+            // No scope or mutation can precede seeding.
             let tick = world.issue_change_tick()?;
-            world.resources.seed_vacant_at(index, seed.value, tick);
+            world.resources.seed_vacant_at(seed.index, seed.value, tick);
         }
         Ok(world)
     }
@@ -269,17 +255,14 @@ impl WorldBuilder {
         slots.push(Some(factory));
     }
 
-    fn replace_resource_seed<R: 'static>(&mut self, value: Box<dyn Any>) {
-        let type_id = TypeId::of::<R>();
-        if let Some(existing) = self
-            .resource_seeds
-            .iter_mut()
-            .find(|existing| existing.type_id == type_id)
-        {
-            existing.value = value;
-        } else {
-            self.register_resource::<R>();
-            self.resource_seeds.push(ResourceSeed { type_id, value });
+    /// Kept out of line, so that all resource types share the machine code.
+    #[inline(never)]
+    fn seed_resource(&mut self, type_id: TypeId, name: &'static str, value: Box<dyn Any>) {
+        let index = self.resources.register_type(type_id, name);
+        let mut seeds = self.resource_seeds.iter_mut();
+        match seeds.find(|seed| seed.index == index) {
+            Some(seed) => seed.value = value,
+            None => self.resource_seeds.push(ResourceSeed { index, value }),
         }
     }
 }

@@ -234,7 +234,7 @@ impl FixedAccumulator {
     fn overdue_plan(total: Duration, config: &FixedConfig) -> (FixedPlan, Duration) {
         let delta_nanos = config.delta().as_nanos();
         let total_nanos = total.as_nanos();
-        let due = total_nanos / delta_nanos;
+        let (due, remainder) = div_rem(total_nanos, delta_nanos);
         let run = config.max_substeps();
         let ordinary = FixedPlan {
             work: FixedWork::Steps(run),
@@ -249,7 +249,7 @@ impl FixedAccumulator {
                     }),
                     ..ordinary
                 },
-                duration_from_nanos(total_nanos % delta_nanos),
+                duration_from_nanos(remainder),
             ),
             FixedDebtPolicy::Preserve => {
                 let consumed = delta_nanos.saturating_mul(run as u128);
@@ -263,7 +263,7 @@ impl FixedAccumulator {
                         dropped: None,
                         coalesced: Some(FixedDebtCoalesced { steps: due }),
                     },
-                    duration_from_nanos(total_nanos % delta_nanos),
+                    duration_from_nanos(remainder),
                 )
             }
         }
@@ -291,11 +291,15 @@ impl FixedAccumulator {
 }
 
 fn duration_from_nanos(nanos: u128) -> Duration {
-    const NANOS_PER_SECOND: u128 = 1_000_000_000;
-    Duration::new(
-        (nanos / NANOS_PER_SECOND) as u64,
-        (nanos % NANOS_PER_SECOND) as u32,
-    )
+    let (seconds, nanos) = div_rem(nanos, 1_000_000_000);
+    Duration::new(seconds as u64, nanos as u32)
+}
+
+/// Kept out of line: a wide division takes hundreds of bytes of code on 32-bit targets.
+#[inline(never)]
+fn div_rem(value: u128, by: u128) -> (u128, u128) {
+    let quotient = value / by;
+    (quotient, value - quotient * by)
 }
 
 impl Default for FixedAccumulator {

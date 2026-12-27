@@ -126,7 +126,7 @@ impl ResourceStore {
         self.register_type(TypeId::of::<R>(), type_name::<R>())
     }
 
-    fn register_type(&mut self, type_id: TypeId, name: &'static str) -> usize {
+    pub fn register_type(&mut self, type_id: TypeId, name: &'static str) -> usize {
         let slots = &mut self.slots;
         if let Some(index) = slots.types.iter().position(|id| *id == type_id) {
             return index;
@@ -145,10 +145,6 @@ impl ResourceStore {
         let types = &self.slots.types;
         self.slots.directory = TypeDirectory::new(types.len(), &|index| Some(types[index]));
         self
-    }
-
-    pub fn register_state<S: Eq + 'static>(&mut self) {
-        self.register::<crate::state::State<S>>();
     }
 
     pub fn contains<R: 'static>(&self) -> bool {
