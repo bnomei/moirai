@@ -22,7 +22,8 @@ pub(crate) struct EventStorage {
 
 /// One event type's queue. Only [`EventStorage::admit`] hands one out for writing.
 pub(crate) struct EventChannel {
-    stored: Option<Stored>,
+    /// Boxed, because most channels of a program stay empty and clearing a frame walks over them.
+    stored: Option<Box<Stored>>,
     active_len: usize,
     next_sequence: u64,
     oldest_retained: u64,
@@ -305,15 +306,15 @@ impl EventStorage {
 impl Stored {
     #[cold]
     #[inline(never)]
-    fn new<E: 'static>() -> Self {
+    fn new<E: 'static>() -> Box<Self> {
         let event = TypeId::of::<E>();
-        if event == TypeId::of::<ComponentAdded>() {
+        Box::new(if event == TypeId::of::<ComponentAdded>() {
             Self::Added(Entries::new())
         } else if event == TypeId::of::<ComponentRemoved>() {
             Self::Removed(Entries::new())
         } else {
             Self::Other(Box::new(Entries::<E>::new()))
-        }
+        })
     }
 }
 
@@ -332,7 +333,7 @@ impl EventChannel {
 
     fn entries<E: 'static>(&self) -> Option<&Entries<E>> {
         // Each arm knows its type, so only `Other` has to ask for it.
-        match self.stored.as_ref()? {
+        match self.stored.as_deref()? {
             Stored::Added(entries) => (entries as &dyn Any).downcast_ref(),
             Stored::Removed(entries) => (entries as &dyn Any).downcast_ref(),
             Stored::Other(entries) => entries.downcast_ref(),
@@ -341,7 +342,7 @@ impl EventChannel {
 
     #[inline(always)]
     fn entries_mut<E: 'static>(&mut self) -> &mut Entries<E> {
-        match self.stored.get_or_insert_with(Stored::new::<E>) {
+        match &mut **self.stored.get_or_insert_with(Stored::new::<E>) {
             Stored::Added(entries) => (entries as &mut dyn Any).downcast_mut(),
             Stored::Removed(entries) => (entries as &mut dyn Any).downcast_mut(),
             Stored::Other(entries) => entries.downcast_mut(),
