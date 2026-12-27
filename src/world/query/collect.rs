@@ -137,11 +137,26 @@ fn collect_run(
             collect_masked(world, slots, stores, out)
         };
     }
-    let mut settled = *settled;
-    for &slot in slots {
-        // Rows without a match never have their entity put together.
-        if settled.passes(world, slot, plan) {
-            let entity = entity(slot);
+    collect_groups(world, plan, slots, *settled, window, out)
+}
+
+/// Terms in several words of store bits, and whatever has a window without known ticks.
+#[inline(never)]
+fn collect_groups(
+    world: &World,
+    plan: &ResolvedPlan,
+    slots: &[u32],
+    mut settled: Settled<'_>,
+    window: Option<Window>,
+    out: &mut Vec<EntityId>,
+) {
+    for slots in slots.chunks(32) {
+        let mut rows = settled.passing(world, slots, plan);
+        while rows != 0 {
+            let entity = world
+                .allocator
+                .row_entity(slots[rows.trailing_zeros() as usize]);
+            rows &= rows - 1;
             if window.map_or(true, |(since, captured_now)| {
                 entity_matches_temporal(world, entity, plan, since, captured_now)
             }) {
