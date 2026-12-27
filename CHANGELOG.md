@@ -2,6 +2,36 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.6.0 — 2026-12-27
+
+### Breaking changes
+
+- `ComponentReader<'w, T>` now caches a table column and is invariant in `'w`. Code that
+  shortened the world lifetime by coercing the reader no longer compiles. For helpers that
+  borrow a reader, use `&ComponentReader<'_, T>` instead of `&'a ComponentReader<'a, T>`.
+  If the helper returns a component reference, tie it to the world lifetime `'w`.
+
+### Fixed
+
+- Preparing queries with distinct exact-ID lists no longer grows the world's plan cache
+  indefinitely. The cache retains the eight most recently inserted exact-ID plans.
+  Eviction does not invalidate existing prepared queries or their cursors.
+
+### Changed
+
+- Queries use per-entity membership bits to test sparse components and tags in batches.
+  Filtered mutations can visit rows in place. Added-only queries skip scans when none of
+  the requested components gained rows in the change window.
+- Sparse membership columns grow on demand. The first insert at a high entity slot can
+  allocate and initialize a column through that slot. Budget for this when spawning many
+  empty entities before attaching components.
+- Deferred spawns reuse known archetype transitions to avoid moving the same row for each
+  table component. Event channels store payloads in typed queues and reuse cleared entries.
+- Resource access avoids redundant type checks. Query preparation, deferred inserts and
+  resource initialization share more code across types to reduce embedded binary size.
+- The [host benchmarks](README.md#performance) compare sparse asteroid and grass workloads
+  against 0.5.0. Rust 1.75 and `no_std + alloc` remain supported.
+
 ## 0.5.0 — 2026-12-23
 
 ### Added
@@ -51,7 +81,16 @@ All notable public API changes to Moirai are documented here. The crate follows 
 
 ### Host benchmarks
 
-The [performance table](README.md#performance) compares fresh builds of both versions on one
+| Selected workload | 0.3.0 | 0.4.0 | Time change |
+| --- | ---: | ---: | ---: |
+| Move 1,024 active asteroids and stage collision candidates | 23.89 µs | 10.51 µs | −56.0% |
+| Update 1,024 visible grass entities every fixed step | 27.00 µs | 14.67 µs | −45.7% |
+| Prepare a warm query for 256 exact IDs | 1.177 µs | 1.179 µs | +0.2% |
+| Walk all 256 results of that query | 3.565 µs | 0.757 µs | −78.8% |
+| Walk a prepared query for one exact ID | 67.34 ns | 49.84 ns | −26.0% |
+| Run a prepared two-component query on an empty world | 48.34 ns | 41.34 ns | −14.5% |
+
+The table compares fresh builds of both versions on one
 x86-64 Linux core using Rust 1.100.1, the default Cargo bench profile and default features.
 Each time is the median of 15 run medians, alternating version order, with Divan's OS timer,
 40 samples per run and two iterations per sample. These timings measure individual operations,

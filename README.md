@@ -11,35 +11,31 @@ Moirai is a small, deterministic, single-threaded entity-component-system librar
 and headless games. It combines checked world construction, validated schedules, prepared queries,
 typed events, fixed-step execution, diagnostics, and replay support in a `no_std + alloc` crate.
 
-**Status:** Moirai 0.5 is pre-1.0. The core API is usable, but minor `0.x` releases may make
-breaking public-API changes. CI checks the feature matrix, Rust 1.75 support, Rustdoc, dependency
-policy, source coverage, and benchmark compilation.
+**Upgrading from 0.5?** Moirai 0.6 changes how helpers can borrow a
+[`ComponentReader`](#read-one-component-across-known-entities). See the
+[changelog](CHANGELOG.md) for the migration and memory tradeoffs.
 
 **Single-threaded** · **`no_std + alloc` by default** · **zero runtime dependencies** ·
 **checked schedules** · **deterministic replay**
 
 ## Performance
 
-On an x86-64 Linux host, Moirai 0.4 took **56% less time** to move asteroids and **46% less
-time** to update grass. These timings cover individual operations with lifecycle events enabled,
-not whole game frames. Walking 256 exact IDs got faster, while preparing the query took about as long.
+Moirai 0.6 checks sparse component and tag membership in batches. Filtered updates can
+often visit matching rows directly, without building a temporary list of entity IDs.
 
-| Selected workload | 0.3.0 | 0.4.0 | Time change |
+| Sparse storage workload | 0.5.0 | 0.6.0 | Time change |
 | --- | ---: | ---: | ---: |
-| Move 1,024 active asteroids and stage collision candidates | 23.89 µs | 10.51 µs | −56.0% |
-| Update 1,024 visible grass entities every fixed step | 27.00 µs | 14.67 µs | −45.7% |
-| Prepare a warm query for 256 exact IDs | 1.177 µs | 1.179 µs | +0.2% |
-| Walk all 256 results of that query | 3.565 µs | 0.757 µs | −78.8% |
-| Walk a prepared query for one exact ID | 67.34 ns | 49.84 ns | −26.0% |
-| Run a prepared two-component query on an empty world | 48.34 ns | 41.34 ns | −14.5% |
+| Move 1,024 asteroids and stage collision candidates | 16.29 µs | 12.81 µs | −21.4% |
+| Same work with 1,024 active out of 4,096 | 22.10 µs | 17.00 µs | −23.1% |
+| Update 1,024 visible grass entities in a scheduled fixed step | 19.64 µs | 16.90 µs | −14.0% |
 
-Both game workloads use sparse storage. The grass timing includes a scratch-cache fix:
-0.3.0 could discard cached values between steps. See the [benchmark conditions](CHANGELOG.md#host-benchmarks)
-before comparing these times with other machines or earlier runs.
+These are individual operations on x86-64 Linux with lifecycle events enabled. Each time
+is the median of five run medians, alternating versions, using Rust 1.101.0 and default
+features. To run the same sparse workloads on your host:
 
-Version 0.5.0 adds [component readers](#read-one-component-across-known-entities) and reuses
-the ID buffers of prepared `Membership` and `Result` queries after structural changes.
-The table above measures 0.4.0, before these changes.
+```bash
+cargo bench --bench consumer_hot_paths -- --sample-count 100 --sample-size 8 sparse_sparse
+```
 
 ## When Moirai fits
 
@@ -72,7 +68,7 @@ This writes a dependency entry like:
 
 ```toml
 [dependencies]
-moirai = { package = "moirai-for-games", version = "0.5" }
+moirai = { package = "moirai-for-games", version = "0.6" }
 ```
 
 ### Run your first app
@@ -178,6 +174,11 @@ fn total_health(world: &World, ids: &[EntityId]) -> Result<u64, WorldError> {
 Creating a reader checks registration even for an empty list. Each read checks the ID
 and returns `None` for a missing value. Tags carry no value, so use `world.has_tag` for
 membership. Finish using the reader and its references before mutating the world.
+
+In 0.6 the reader caches the last table column it visited. If a helper takes a reader
+by reference, use `&ComponentReader<'_, Health>` so the borrow of the reader can be
+shorter than its borrow of the world. Ordinary calls to `world.reader()` and `get()`
+need no changes.
 
 ### Choose which components emit lifecycle events
 

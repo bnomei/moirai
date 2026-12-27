@@ -1,6 +1,6 @@
 [package]
 name = "moirai-for-games"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.75"
 description = "A small deterministic no_std ECS for constrained and headless games"
@@ -12,6 +12,7 @@ license = "MIT"
 keywords = ["ecs", "gamedev", "no-std", "deterministic", "embedded"]
 categories = ["game-development", "no-std", "embedded"]
 exclude = [
+    ".agents/**",
     ".github/**",
     ".gitignore",
     "AGENTS.md",
