@@ -40,17 +40,16 @@ impl std::error::Error for EntityScratchError {}
 struct DenseSlot<V> {
     generation: u32,
     value: Option<V>,
+    /// Position in the active list, while there is a value.
     active_index: usize,
 }
 
 impl<V> DenseSlot<V> {
-    const INACTIVE: usize = usize::MAX;
-
     const fn vacant() -> Self {
         Self {
             generation: 0,
             value: None,
-            active_index: Self::INACTIVE,
+            active_index: 0,
         }
     }
 }
@@ -108,6 +107,7 @@ impl<V> DenseEntityScratch<V> {
     }
 
     /// Inserts a value for a live entity, returning the value it replaced.
+    #[inline(always)]
     pub fn insert(
         &mut self,
         world: &World,
@@ -140,6 +140,7 @@ impl<V> DenseEntityScratch<V> {
     }
 
     /// Gets a shared reference for a live entity.
+    #[inline(always)]
     pub fn get<'a>(
         &'a self,
         world: &World,
@@ -150,6 +151,7 @@ impl<V> DenseEntityScratch<V> {
     }
 
     /// Gets a mutable reference for a live entity.
+    #[inline(always)]
     pub fn get_mut<'a>(
         &'a mut self,
         world: &World,
@@ -160,6 +162,7 @@ impl<V> DenseEntityScratch<V> {
     }
 
     /// Gets the existing value or inserts one produced by `insert`.
+    #[inline(always)]
     pub fn get_or_insert_with<'a>(
         &'a mut self,
         world: &World,
@@ -202,9 +205,10 @@ impl<V> DenseEntityScratch<V> {
         if slot.generation != entity.generation() {
             return Ok(None);
         }
-        let value = slot.value.take();
+        let (value, active_index) = (slot.value.take(), slot.active_index);
         if value.is_some() {
-            self.remove_active(entity.slot());
+            debug_assert_eq!(self.active[active_index], entity.slot());
+            self.remove_active(active_index);
         }
         Ok(value)
     }
@@ -222,12 +226,7 @@ impl<V> DenseEntityScratch<V> {
                 index += 1;
             } else {
                 let value = slot.value.take();
-                slot.active_index = DenseSlot::<V>::INACTIVE;
-                self.active.swap_remove(index);
-                if index < self.active.len() {
-                    let moved_slot = self.active[index] as usize;
-                    self.slots[moved_slot].active_index = index;
-                }
+                self.remove_active(index);
                 drop(value);
             }
         }
@@ -238,9 +237,7 @@ impl<V> DenseEntityScratch<V> {
     pub fn clear(&mut self) {
         while let Some(entity_slot) = self.active.pop() {
             let slot = &mut self.slots[entity_slot as usize];
-            let value = slot.value.take();
-            slot.active_index = DenseSlot::<V>::INACTIVE;
-            drop(value);
+            drop(slot.value.take());
         }
     }
 
@@ -254,11 +251,18 @@ impl<V> DenseEntityScratch<V> {
         self.active.is_empty()
     }
 
+    #[inline(always)]
     fn ensure_slot(&mut self, slot_index: usize) {
-        // Never shrink: higher slots may still own values and active-list entries.
         if self.slots.len() <= slot_index {
-            self.slots.resize_with(slot_index + 1, DenseSlot::vacant);
+            self.grow(slot_index);
         }
+    }
+
+    // Never shrink: higher slots may still own values and active-list entries.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, slot_index: usize) {
+        self.slots.resize_with(slot_index + 1, DenseSlot::vacant);
     }
 
     fn slot_value(&self, entity: EntityId) -> Option<&V> {
@@ -275,27 +279,20 @@ impl<V> DenseEntityScratch<V> {
             .and_then(|slot| slot.value.as_mut())
     }
 
-    fn remove_active(&mut self, entity_slot: u32) {
-        let slot_index = entity_slot as usize;
-        let active_index = self.slots[slot_index].active_index;
-        debug_assert_ne!(active_index, DenseSlot::<V>::INACTIVE);
-        debug_assert_eq!(self.active[active_index], entity_slot);
-        self.active.swap_remove(active_index);
-        self.slots[slot_index].active_index = DenseSlot::<V>::INACTIVE;
-        if active_index < self.active.len() {
-            let moved_slot = self.active[active_index] as usize;
-            self.slots[moved_slot].active_index = active_index;
+    /// Swap-removes an active-list entry whose value was taken.
+    fn remove_active(&mut self, index: usize) {
+        self.active.swap_remove(index);
+        if let Some(&moved) = self.active.get(index) {
+            self.slots[moved as usize].active_index = index;
         }
     }
 
+    #[inline(always)]
     fn validate_entity(&self, world: &World, entity: EntityId) -> Result<(), EntityScratchError> {
-        self.validate_world(world)?;
-        if world.allocator.is_alive(entity) {
+        if world.owner.token() == self.owner && world.allocator.is_alive(entity) {
             Ok(())
-        } else if world.allocator.is_reserved(entity) {
-            Err(EntityScratchError::EntityNotLive { entity })
         } else {
-            Err(EntityScratchError::StaleEntity { entity })
+            Err(reject(self.owner, world, entity))
         }
     }
 
@@ -305,6 +302,19 @@ impl<V> DenseEntityScratch<V> {
         } else {
             Err(EntityScratchError::WrongWorld)
         }
+    }
+}
+
+/// Why scratch storage bound to the world `owner` cannot access `entity` through `world`.
+#[cold]
+#[inline(never)]
+fn reject(owner: u32, world: &World, entity: EntityId) -> EntityScratchError {
+    if world.owner.token() != owner {
+        EntityScratchError::WrongWorld
+    } else if world.allocator.is_reserved(entity) {
+        EntityScratchError::EntityNotLive { entity }
+    } else {
+        EntityScratchError::StaleEntity { entity }
     }
 }
 
