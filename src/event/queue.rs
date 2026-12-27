@@ -20,9 +20,9 @@ pub(crate) struct EventStorage {
     dirty_frame_channels: [Vec<usize>; 2],
 }
 
-/// One event type's queue. Only [`EventStorage::admit`] hands one out for writing.
+/// Retention and sequence state for one event type.
 pub(crate) struct EventChannel {
-    /// Boxed, because most channels of a program stay empty and clearing a frame walks over them.
+    /// Allocate on first send. Frame cleanup only touches the channel metadata.
     stored: Option<Box<Stored>>,
     active_len: usize,
     next_sequence: u64,
@@ -32,12 +32,11 @@ pub(crate) struct EventChannel {
     queued_for_frame_clear: bool,
 }
 
-/// The active entries of a channel, oldest first, then recycled ones. The payload of a recycled entry
-/// is dropped when a later event takes its place.
+/// The first `active_len` entries are readable, oldest first. Recycled entries retain
+/// their payloads until overwritten or dropped with the channel.
 type Entries<E> = VecDeque<EventEntry<E>>;
 
-/// The [`Entries`] of a channel's event type, from its first event on. Structural changes send most
-/// events, so those types are known without a downcast.
+/// Lifecycle queues have concrete payload types. User-defined queues use type erasure.
 enum Stored {
     Added(Entries<ComponentAdded>),
     Removed(Entries<ComponentRemoved>),
@@ -49,8 +48,8 @@ struct EventEntry<E> {
     payload: E,
 }
 
-/// Up to this capacity, a full channel replaces its oldest payload at once. A larger one keeps it
-/// for one more event.
+/// Small bounded queues overwrite the oldest payload immediately. Larger queues
+/// recycle the evicted entry on the next send.
 const REPLACE_AT_ONCE_MAX: usize = 16;
 
 /// Explicit reader cursor policy when creating an [`EventReader`].
@@ -132,8 +131,7 @@ impl EventStorage {
         Err(self.refusal(index))
     }
 
-    /// The channel at `index`, with its sequence advanced for the event that the caller pushes next.
-    /// [`Self::refusal`] tells why there is none.
+    /// Reserve one sequence number. The caller must push exactly one payload on success.
     #[inline(always)]
     pub(crate) fn admit(&mut self, index: usize) -> Option<&mut EventChannel> {
         let channel = self.channels.get_mut(index)?;
@@ -156,7 +154,7 @@ impl EventStorage {
         Some(channel)
     }
 
-    /// [`Self::admit`] for all types that a program sends.
+    // Share the admission path across user-defined event types.
     #[inline(never)]
     fn admit_shared(&mut self, index: usize) -> Option<&mut EventChannel> {
         self.admit(index)
@@ -193,7 +191,7 @@ impl EventStorage {
             }
             return Ok(None);
         }
-        // A widened reader asks for another type than the channel holds.
+        // Covariance can widen E after the reader binds to a channel.
         let Some(entries) = channel.entries::<E>() else {
             return Err(unreadable(index));
         };
@@ -332,7 +330,6 @@ impl EventChannel {
     }
 
     fn entries<E: 'static>(&self) -> Option<&Entries<E>> {
-        // Each arm knows its type, so only `Other` has to ask for it.
         match self.stored.as_deref()? {
             Stored::Added(entries) => (entries as &dyn Any).downcast_ref(),
             Stored::Removed(entries) => (entries as &dyn Any).downcast_ref(),
@@ -350,7 +347,6 @@ impl EventChannel {
         .expect("a channel holds one type of event")
     }
 
-    /// Stores the event that this channel was admitted for.
     #[inline]
     pub(crate) fn push<E: 'static>(&mut self, payload: E) {
         match self.retention {
@@ -381,7 +377,7 @@ impl EventChannel {
         self.oldest_retained = self.before_first_active::<E>().unwrap_or(sequence);
     }
 
-    /// [`Self::push`] for a channel without a bound.
+    /// Append or reuse an entry. The caller handles any retention limit.
     #[inline(always)]
     pub(crate) fn push_unbounded<E: 'static>(&mut self, payload: E) {
         let (sequence, at) = (self.next_sequence, self.active_len);

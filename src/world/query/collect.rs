@@ -140,7 +140,7 @@ fn collect_run(
     collect_groups(world, plan, slots, *settled, window, out)
 }
 
-/// Terms in several words of store bits, and whatever has a window without known ticks.
+/// Collects in 32-row batches when sparse terms span words or temporal checks need per-entity lookup.
 #[inline(never)]
 fn collect_groups(
     world: &World,
@@ -166,8 +166,7 @@ fn collect_groups(
     }
 }
 
-/// The common loops of [`collect_run`], in functions of their own to keep more of what each row
-/// needs in registers.
+/// Collects rows whose remaining structural terms fit one store mask, with no change window.
 #[inline(never)]
 fn collect_masked(world: &World, slots: &[u32], stores: StoreFilter<'_>, out: &mut Vec<EntityId>) {
     let entity = world.allocator.row_entities();

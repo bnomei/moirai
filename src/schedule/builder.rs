@@ -814,7 +814,7 @@ fn collect_ordering_edges(
         }
     }
 
-    // A slice sort costs several KB of flash for each element type, a heap a few hundred bytes.
+    // Heap sort keeps the embedded build small and reuses the edge buffer.
     let mut edges = BinaryHeap::from(edges).into_sorted_vec();
     edges.dedup();
     Ok(edges)

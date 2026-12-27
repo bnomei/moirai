@@ -9,8 +9,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::TypeId;
 
-/// Channels a system declared. Emitted ones keep their event type, so a send finds its channel
-/// without searching the registry.
+/// A system's declared channels. Sends resolve by type; readers already carry a channel ID.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct EventAccess {
     pub emitted: Vec<(TypeId, EventId)>,
@@ -28,7 +27,7 @@ pub(crate) enum RunGuard {
 }
 
 impl RunGuard {
-    /// The declared channel for events of type `ty` in the world that `owner` names.
+    /// Reject stale channel IDs if a callback replaced the world.
     pub(crate) fn declared_emit(&self, ty: TypeId, owner: &super::WorldOwner) -> Option<&EventId> {
         let Self::Running {
             event_access: Some(access),

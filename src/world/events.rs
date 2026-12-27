@@ -186,7 +186,7 @@ impl World {
     }
 
     pub(crate) fn emit_component_added(&mut self, entity: EntityId, component_index: usize) {
-        // Suppressed notifications may never follow, but the row exists.
+        // Bundles defer notifications until commit, but `added` queries use the insertion tick.
         if let Some(tick) = self.last_added_ticks.get_mut(component_index) {
             *tick = self.change_tick;
         }
@@ -195,7 +195,6 @@ impl World {
         }
     }
 
-    /// Inlined into its two callers, which otherwise pass everything through a second call.
     #[inline(always)]
     pub(super) fn notify_component_added(&mut self, entity: EntityId, component_index: usize) {
         self.record_component_query_topology(entity, component_index);

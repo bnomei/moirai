@@ -63,7 +63,6 @@ impl CompiledSchedule {
         }
     }
 
-    /// Whether this is the Startup stage after its one successful run.
     pub fn is_finished_startup(&self, stage_index: usize) -> bool {
         self.startup_complete && self.startup_stage == Some(stage_index)
     }

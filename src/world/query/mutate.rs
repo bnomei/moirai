@@ -1,8 +1,9 @@
 //! Mutable query traversal across sparse and archetype component storage.
 //!
-//! Direct row visits require settled structural filters, no added/changed filters, matching runtime
-//! component types, and tick capacity for the whole traversal. Other paths prepare candidate ids
-//! first, preserving their order. Each acquired mutable component is stamped before its callback;
+//! Direct row visits require structural filters decidable from the driver and store bits,
+//! no added/changed filters, matching runtime component types, and sufficient tick capacity.
+//! Other paths first prepare candidate ids, preserving their order.
+//! Each acquired mutable component is stamped before its callback;
 //! callback errors retain prior writes and issued ticks rather than rolling them back.
 
 #![allow(dead_code)]
@@ -33,8 +34,8 @@ enum PreparedCandidates<'a> {
     Scratch(&'a [EntityId]),
 }
 
-/// Issues preflighted ticks from a local copy, which a visit loop can keep in a register. The
-/// world gets the last one back when this drops, also when a callback unwinds.
+/// Tracks preflighted ticks locally and writes the last issued tick back on drop,
+/// including during callback unwinding.
 struct Ticks<'a> {
     world: &'a mut ChangeTick,
     last: ChangeTick,
@@ -72,8 +73,7 @@ fn visit_passing(
     Ok(())
 }
 
-/// Stamps every row of one table or sparse store and calls `f` for it. Only a `TESTED` visit asks
-/// `test`, here and in [`PairVisitor`].
+/// Stamps and visits rows of one table or sparse store, applying `test` only when `TESTED`.
 #[inline(never)]
 fn visit_run<const TESTED: bool, T>(
     tick: &mut ChangeTick,
@@ -97,8 +97,7 @@ fn visit_run<const TESTED: bool, T>(
     Ok(())
 }
 
-/// Calls `f` for rows that have both components and stamps them. Only `STAMP_B` marks B changed.
-/// Each loop has a function of its own, which leaves it more registers.
+/// Visits matching rows with both components, stamping A and, when `STAMP_B`, B.
 struct PairVisitor<'a, const STAMP_B: bool, F> {
     effects: QueryEffects<'a>,
     test: RowTest<'a>,
@@ -520,7 +519,7 @@ impl World {
         Ok(())
     }
 
-    /// Visits both components of every driver row. Only a `STAMP_B` visit marks B changed.
+    /// Visits matching driver rows with both components; only `STAMP_B` marks B changed.
     #[inline(never)]
     fn visit_row_pairs<const STAMP_B: bool, A: 'static, B: 'static>(
         &mut self,

@@ -54,7 +54,7 @@ pub(crate) struct WorldEvents {
     pub lifecycle: ComponentLifecycleRegistry,
 }
 
-/// Changes the query log keeps before it first looks for ones that every cursor has seen.
+/// Minimum number of logged changes between cursor scans when the log drains completely.
 const QUERY_DELTA_PRUNE_MIN: usize = 64;
 
 // The enclosing world supplies the owner, but a lagging reader needs the generation
@@ -92,7 +92,7 @@ pub struct World {
     query_topology_revision: u64,
     query_entity_revision: u64,
     query_component_revisions: Vec<u64>,
-    /// No row of a component was added after its tick here.
+    /// Latest insertion tick per component, including rows since removed.
     last_added_ticks: Vec<ChangeTick>,
     query_delta_changes: VecDeque<QueryDeltaChange>,
     query_delta_prune_at: usize,
@@ -100,11 +100,11 @@ pub struct World {
     query_delta_cursors: Vec<Weak<Cell<u64>>>,
     membership_caches: Vec<crate::world::query::cache::MembershipCacheSlot>,
     result_caches: Vec<crate::world::query::result_cache::ResultCacheSlot>,
-    /// By component: how many archetypes its list has seen, and those with the component.
+    /// Per component: number of archetypes scanned and indices of matching archetypes.
     table_archetype_cache: Vec<(usize, Vec<usize>)>,
     query_resolve_scratch: RefCell<crate::world::query::plan_cache::QueryResolveScratch>,
     resolved_plan_cache: BTreeMap<u64, Rc<crate::world::query::plan::ResolvedPlan>>,
-    /// The last plans with exact ids, oldest first.
+    /// Exact-ID plans in insertion order, oldest first.
     exact_plans: VecDeque<Rc<crate::world::query::plan::ResolvedPlan>>,
 }
 
@@ -213,7 +213,7 @@ impl World {
         }
     }
 
-    /// Whether no row can match the plan's change window.
+    /// An added-only query can skip the scan if none of its components gained rows.
     pub(crate) fn window_is_empty(
         &self,
         plan: &query::plan::ResolvedPlan,
@@ -237,7 +237,6 @@ impl World {
         }
     }
 
-    /// Kept out of the bookkeeping that every structural change does.
     #[inline(never)]
     fn log_query_delta(&mut self, entity: EntityId, component_index: usize) {
         if self.query_delta_changes.len() >= self.query_delta_prune_at {
@@ -290,8 +289,8 @@ impl World {
         self.query_delta_next_sequence -= retained_start;
     }
 
-    /// Drops changes that every live cursor has seen. Asking all cursors on each change would cost
-    /// more than recording it, so the log first doubles past what they still need.
+    /// Keep changes from the slowest live cursor onward. Delay the next automatic
+    /// scan until the log doubles in length, subject to the minimum threshold.
     pub(crate) fn prune_query_delta_changes(&mut self) {
         let mut retain_from = self.query_delta_next_sequence;
         self.query_delta_cursors.retain(|cursor| {
@@ -584,9 +583,7 @@ impl World {
         }
     }
 
-    /// Where `type_id` lives, or nothing if the entity is not live or the type not registered.
-    ///
-    /// Keep the lookup out of each typed accessor to limit code size on small targets.
+    /// Resolve storage for a live entity and registered type. The component may be absent.
     #[inline(never)]
     fn place_of(&self, entity: EntityId, type_id: TypeId) -> Option<ComponentPlace> {
         if !self.allocator.is_alive(entity) {
@@ -793,8 +790,8 @@ impl World {
         result.map(|()| count)
     }
 
-    /// Appends the row of a new entity to the table that its next commands lead to, so that it
-    /// does not move once per component. Those commands then fill the columns.
+    /// Follow cached archetype transitions for consecutive inserts into this spawn.
+    /// Reserve the row once; the queued inserts fill its columns in order.
     ///
     /// Stops before a repeated component. Replacing its value can run a destructor, which must
     /// find every row complete.
@@ -804,7 +801,7 @@ impl World {
             .iter()
             .map_while(|op| op.component_added_to(entity))
             .take_while(|&index| {
-                // Components past the last bit share it, which only ends the path early.
+                // High indices share the last bit. A false duplicate only shortens the lookahead.
                 let before = added;
                 added |= 1 << index.min(usize::BITS - 1);
                 added != before
@@ -892,8 +889,7 @@ impl World {
         Ok(())
     }
 
-    /// Inserts a value whose type matches the component. Only writing the value depends on the
-    /// type, so queued insertions of all types share this machine code.
+    /// The queue or bundle must validate the payload type before committing the row.
     pub(crate) fn commit_insert_erased(
         &mut self,
         entity: EntityId,

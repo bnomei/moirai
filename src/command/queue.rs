@@ -26,7 +26,7 @@ pub(crate) struct CommandQueue {
     components: Vec<(Option<TypeId>, bool)>,
     directory: TypeDirectory,
     preflight_scratch: PreflightScratch,
-    /// [`Self::checkpoint`] before the first command whose target may have died in the queue.
+    /// Operation and payload offsets where preflight must resume validation.
     recheck_from: Option<(usize, usize)>,
 }
 
@@ -52,8 +52,7 @@ pub(crate) enum CommandOp {
 }
 
 pub(crate) trait ErasedComponentValue: Any {
-    /// Writes the value to the row that its component store admitted for it. Returns whether the
-    /// row is new; otherwise this drops the previous value.
+    /// Returns `true` for a new row. Replacing a value drops the old one here.
     fn store(self: Box<Self>, values: &mut dyn Any, row: usize) -> bool;
 }
 
@@ -106,15 +105,13 @@ impl CommandQueue {
         self.ops.push(op);
     }
 
-    /// Has every queued command checked again, after something else may have freed its target.
+    /// Invalidate the checked prefix after a target may have been freed outside the queue.
     pub(crate) fn recheck_all(&mut self) {
         if !self.ops.is_empty() {
             self.recheck_from = Some((0, 0));
         }
     }
 
-    /// Shared by all component types, like [`Self::find`]. Typed code only boxes the
-    /// value and names its type.
     #[inline(never)]
     pub(crate) fn push_insert(&mut self, entity: EntityId, component_index: u32, value: Payload) {
         // Acquire the op slot before publishing either length. The final push cannot grow.
@@ -139,7 +136,7 @@ impl CommandQueue {
             .unwrap_or(false)
     }
 
-    /// The slot of a component type, and whether it is a tag.
+    /// Returns the registration index and tag flag.
     #[inline(never)]
     fn find(&self, wanted: TypeId) -> Option<(u32, bool)> {
         if let Some(index) = self.directory.candidate(wanted) {
@@ -258,8 +255,8 @@ impl CommandQueue {
         }
     }
 
-    /// Every command was checked when it was queued, so only those since the first despawn can
-    /// have lost their target.
+    /// Targets are valid when queued. Replay from the first despawn unless an external
+    /// change invalidated the entire batch via [`Self::recheck_all`].
     pub fn preflight(
         &self,
         world: &World,
@@ -389,7 +386,6 @@ impl CommandOp {
         }
     }
 
-    /// The component that this command adds, if it adds one to `target`.
     pub(crate) fn component_added_to(&self, target: EntityId) -> Option<u32> {
         match *self {
             Self::Insert {

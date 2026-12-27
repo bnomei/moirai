@@ -29,8 +29,7 @@ struct Slot {
 pub(crate) struct EntityAllocator {
     owner: u32,
     slots: Vec<Slot>,
-    /// The generation of each live slot, and 0 for others. No entity has generation 0, so one
-    /// lookup decides whether an id is alive.
+    /// Current generation for live slots; zero for all other states. Entity generations are nonzero.
     live: Vec<u32>,
     stores: StoreBits,
     free: Vec<u32>,
@@ -147,7 +146,7 @@ impl EntityAllocator {
         self.row_entities()(slot)
     }
 
-    /// [`Self::row_entity`] for a loop, which then looks the column up only once.
+    /// Reconstructs handles from populated storage slots under [`Self::row_entity`]'s preconditions.
     #[inline(always)]
     pub(crate) fn row_entities(&self) -> impl Fn(u32) -> EntityId + '_ {
         let (owner, live) = (self.owner, &self.live[..]);

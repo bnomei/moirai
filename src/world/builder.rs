@@ -255,7 +255,7 @@ impl WorldBuilder {
         slots.push(Some(factory));
     }
 
-    /// Kept out of line, so that all resource types share the machine code.
+    /// Replace a duplicate seed in place to preserve registration order.
     #[inline(never)]
     fn seed_resource(&mut self, type_id: TypeId, name: &'static str, value: Box<dyn Any>) {
         let index = self.resources.register_type(type_id, name);

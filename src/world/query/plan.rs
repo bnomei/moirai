@@ -10,8 +10,7 @@ use core::{cell::OnceCell, fmt, ops::Deref};
 use crate::entity::EntityId;
 use crate::query::ExactIdPolicy;
 
-// Only the exact-ID setter references the sorter. Games using natural traversal
-// can leave it out of their linked image without sorting at authoring time.
+/// Caller-ordered exact ids and the deferred duplicate-index builder.
 #[derive(Clone)]
 pub(crate) struct ExactInput {
     ordered: Vec<EntityId>,
@@ -72,7 +71,7 @@ fn second_positions(ids: &[EntityId]) -> Box<[usize]> {
     if ids.windows(2).all(|pair| pair[0] < pair[1]) {
         return Box::default();
     }
-    // Repeated handles share a bucket, and few others do, so most lists leave nothing to sort.
+    // Repeated handles must share a bucket. Collisions only add candidates to the full-handle sort.
     let mut buckets = vec![0u8; (ids.len() * 4).next_power_of_two()];
     let mask = buckets.len() - 1;
     for id in ids {

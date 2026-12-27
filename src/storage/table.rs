@@ -20,7 +20,7 @@ pub(crate) trait ErasedTableColumn: Any {
     fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    /// The ticks, and the `Vec<T>` of values for [`put`].
+    /// Splits row-aligned ticks from the component's `Vec<T>` for [`put`].
     fn parts(&mut self) -> (&mut Ticks, &mut dyn Any);
     fn mark_changed(&mut self, row: usize, tick: ChangeTick);
     fn added_tick(&self, row: usize) -> Option<ChangeTick>;
@@ -35,8 +35,7 @@ pub(crate) struct TypedTableColumn<T: 'static> {
     ticks: Ticks,
 }
 
-/// The added and changed tick of every row, kept in step with the values by table columns and
-/// sparse sets. One copy of the machine code serves all component types.
+/// Added and changed ticks, kept row-aligned with values by table columns and sparse sets.
 #[derive(Default)]
 pub(crate) struct Ticks {
     pub added: Vec<u64>,
@@ -64,7 +63,8 @@ impl Ticks {
         destination.changed.push(self.changed.swap_remove(row));
     }
 
-    /// Marks a row changed, and added as well if it never was. A row past the end is new.
+    /// Marks a row changed, initializing its added tick when both stored ticks are zero.
+    /// A row beyond the current ticks appends one entry to each tick vector.
     pub fn stamp(&mut self, row: usize, tick: ChangeTick) {
         let tick = tick.raw();
         if row >= self.added.len() {
@@ -79,8 +79,8 @@ impl Ticks {
     }
 }
 
-/// Writes a value to its row, which is past the end for a new one, and returns what it replaces.
-/// Of an insertion only this depends on the component type.
+/// Replaces an existing row or appends a value when `row` is out of bounds.
+/// `values` must be a `Vec<T>`; callers keep row metadata aligned with the write.
 pub(crate) fn put<T: 'static>(values: &mut dyn Any, row: usize, value: T) -> Option<T> {
     let values = values
         .downcast_mut::<Vec<T>>()
@@ -103,7 +103,7 @@ pub(crate) struct Cells<'a, T> {
 }
 
 impl<'a, T> Cells<'a, T> {
-    /// Both slices have the same length. Cut to it, so that one bounds check covers both.
+    /// Restricts changed ticks to the value rows; panics if there are too few ticks.
     pub(crate) fn new(data: &'a mut [T], changed: &'a mut [u64]) -> Self {
         let changed = &mut changed[..data.len()];
         Self { data, changed }

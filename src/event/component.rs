@@ -2,6 +2,8 @@
 //!
 //! Enabled components have paired [`ComponentAdded`] and [`ComponentRemoved`] channels.
 //! Disabled indices have no channels, including holes before later enabled components.
+//! Both channels use frame retention. Exhausting a channel's sequence numbers stops
+//! notifications without rolling back the structural change.
 
 use alloc::vec::Vec;
 
@@ -81,8 +83,6 @@ impl ComponentLifecycleRegistry {
         Ok(())
     }
 
-    /// The builder gives lifecycle channels frame retention, so no push looks for a bound. A channel
-    /// that ran out of sequence numbers is closed and takes no more events.
     #[inline(always)]
     pub fn emit_added(
         &self,

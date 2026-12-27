@@ -12,8 +12,6 @@ impl FnvHasher {
     }
 }
 
-// All inlined, so that a loop over many ids keeps the state in a register. Each step waits for the
-// one before, which takes several times as long through memory.
 impl Hasher for FnvHasher {
     #[inline]
     fn finish(&self) -> u64 {

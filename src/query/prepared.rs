@@ -108,7 +108,7 @@ pub struct PreparedQuery2<A: 'static, B: 'static> {
 struct Binding {
     owner: WorldOwner,
     plan: Rc<ResolvedPlan>,
-    /// The topology revision that plan and ids have caught up with. Zero precedes them all.
+    /// Last validated topology revision; 0 forces validation on the first execution.
     caught_up_with: u64,
     materialization: Materialization,
     mutation_scratch: Vec<EntityId>,
@@ -373,7 +373,6 @@ impl World {
 }
 
 impl Binding {
-    /// Takes the spec, so that not every typed caller has to drop it.
     #[inline(never)]
     fn new(
         world: &mut World,
@@ -394,7 +393,7 @@ impl Binding {
         Ok((binding, second))
     }
 
-    /// Catches up with the world and opens the window.
+    /// Validates ownership, refreshes structural state, and captures the execution window.
     fn start<'c>(
         &mut self,
         world: &World,
@@ -428,7 +427,6 @@ impl Binding {
         Ok(())
     }
 
-    /// Inlined, so that the reading is built where the iterator takes it from.
     #[inline(always)]
     fn read<'w, 'c>(
         &'w mut self,
@@ -448,8 +446,7 @@ impl Binding {
         ))
     }
 
-    /// The listed ids to read, if any. Otherwise brings the list of tables up to date that a table
-    /// driver needs.
+    /// Returns structurally validated ids, or refreshes the table driver's archetype list.
     #[inline(never)]
     fn read_from(&self, world: &mut World) -> Option<&[EntityId]> {
         let materialized = self.materialization.validated_read_ids(&self.plan);

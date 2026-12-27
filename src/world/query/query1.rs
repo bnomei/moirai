@@ -31,8 +31,9 @@ impl World {
     }
 
     /// Validates a one-off read and captures its change window before borrowing its sources.
-    /// `plan` must be present in this world's resolved-plan cache. Refreshed cache ids replace
-    /// storage traversal; table archetypes are prepared only for an uncached table driver.
+    /// `plan` must be present in this world's general or exact-id plan cache.
+    /// Refreshed cache ids replace storage traversal; table archetypes are prepared only
+    /// for an uncached table driver.
     pub(crate) fn read_query<'w, 'c>(
         &'w mut self,
         plan: &ResolvedPlan,

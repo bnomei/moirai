@@ -40,6 +40,8 @@ impl<'world, R: 'static> ResourceScopeGuard<'world, R> {
         f(self.resource.as_ref().map(ScopedResource::get), self.world)
     }
 
+    // Both return paths forget the guard after restoration. Even on error, it must
+    // release the scope and retain no owned value that still needs to be dropped.
     fn restore(&mut self) -> Result<(), WorldError> {
         if !self.active {
             return Ok(());
@@ -126,7 +128,6 @@ impl World {
         let mut guard = ResourceScopeGuard::new(self, taken, changed);
         let result = guard.call_mut(f);
         let restored = guard.restore();
-        // The guard has nothing left to do, and nothing left to drop.
         core::mem::forget(guard);
         restored.map(|()| result)
     }
@@ -142,7 +143,6 @@ impl World {
         let mut guard = ResourceScopeGuard::new(self, taken, None);
         let result = guard.call_ref(f);
         let restored = guard.restore();
-        // The guard has nothing left to do, and nothing left to drop.
         core::mem::forget(guard);
         restored.map(|()| result)
     }

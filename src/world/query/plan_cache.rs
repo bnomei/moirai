@@ -9,8 +9,7 @@ use crate::world::World;
 use super::plan::{ResolvedPlan, TraversalSource};
 use super::spec::{prepare_query, resolve_entities, ComponentType, SecondComponent};
 
-/// Specs come from code and are few, but a list of exact ids may never come back. The cache keeps
-/// only this many plans with such lists.
+/// Bounds cached exact-id plans so distinct caller-supplied lists cannot accumulate indefinitely.
 const EXACT_PLANS_KEPT: usize = 8;
 
 /// Reusable buffers for query spec index resolution.
@@ -79,7 +78,7 @@ impl World {
         Ok((plan, index, is_table))
     }
 
-    /// Resolves a query for one or two components. Queries of all types share this code.
+    /// Resolves and caches a typed query plan from runtime component identities.
     #[inline(never)]
     pub(crate) fn resolve_plan(
         &mut self,

@@ -93,7 +93,7 @@ fn bind<T: 'static>(column: &mut dyn ErasedTableColumn) -> Option<Cells<'_, T>> 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Signature {
     components: Vec<u32>,
-    /// Bit i is set for each component i below 32, which answers for most components at once.
+    /// Bit `i` records membership of component index `i` below 32.
     low: u32,
 }
 
@@ -112,7 +112,7 @@ impl Signature {
         }
     }
 
-    /// Asked once per table. Every loop over tables would otherwise carry its own copy.
+    /// Checks table terms only; sparse terms are evaluated against per-entity membership.
     #[inline(never)]
     fn satisfies(&self, terms: &[Term]) -> bool {
         terms
@@ -120,8 +120,6 @@ impl Signature {
             .all(|term| !term.table || self.contains(term.index) == term.wanted)
     }
 
-    /// [`Self::position`] for code that asks once per table or structural change. One shared copy
-    /// saves about 200 bytes in each caller.
     #[inline(never)]
     fn column(&self, component_index: u32) -> Option<usize> {
         self.position(component_index)
@@ -182,8 +180,8 @@ impl Drop for RowRemoval<'_> {
     }
 }
 
-/// Where a row goes when one component is added to an archetype that lacks it, or removed from one
-/// that has it. Archetypes are append-only, so an edge stays valid once found.
+/// Cached transition that adds an absent component or removes a present one.
+/// Archetype indices are append-only, so cached destinations remain valid.
 #[derive(Clone, Copy)]
 struct Edge {
     component: u32,
@@ -202,9 +200,9 @@ pub(crate) struct ArchetypeStorage {
     // Bit i is set exactly while entity_slots[i] is nonempty. Shared by every driver.
     occupied: Vec<usize>,
     locations: Vec<Option<Location>>,
-    /// Edges found so far, by source archetype. There are few per archetype.
+    /// Cached transitions by source archetype and changed component.
     edges: Vec<Vec<Edge>>,
-    /// Edges of entities without table components.
+    /// Cached transitions from the empty table signature.
     root_edges: Vec<Edge>,
 }
 
@@ -233,9 +231,8 @@ impl ArchetypeStorage {
         put(values, row, value)
     }
 
-    /// Marks a component of `entity` changed at `tick`, and returns the values of its column and
-    /// the row for [`put`], which the caller has to call next. The row of a new component is past
-    /// the end.
+    /// Establishes the component's row and stamps its ticks before returning values for [`put`].
+    /// The caller must write the value next; a new component's row is at the column's end.
     pub(crate) fn admit(
         &mut self,
         entity: EntityId,
@@ -248,8 +245,8 @@ impl ArchetypeStorage {
         (values, row)
     }
 
-    /// The archetype, column and row for a component of `entity`. Moves the entity first if it
-    /// lacks the component. The row is then past the end of that column.
+    /// Resolves a component's cell, relocating the entity if the component is absent.
+    /// A newly added cell is at the column's end and must be filled by the caller.
     fn find_cell(&mut self, entity: EntityId, component: u32) -> (usize, usize, usize) {
         let location = self.location(entity);
         if let Some(location) = location {
@@ -510,7 +507,7 @@ impl ArchetypeStorage {
         self.signatures.len()
     }
 
-    /// Appends the archetypes from `first` on that have the component. Returns how many exist.
+    /// Append matches starting at `first`. Return the total signature count as the next scan offset.
     #[inline(never)]
     pub(crate) fn extend_with_component(
         &self,
@@ -689,9 +686,9 @@ impl ArchetypeStorage {
         edge
     }
 
-    /// Appends a row for an entity without table components to the table that adding `path` in
-    /// order leads to, as far as the transitions are known. The caller adds those components next,
-    /// which fills the columns.
+    /// Preallocates an entity row using the longest cached transition prefix of `path`.
+    /// Requires an entity without table components; the caller must insert the path's values
+    /// next to fill the columns.
     pub(crate) fn place(&mut self, entity: EntityId, path: impl Iterator<Item = u32>) {
         if self.root_edges.is_empty() {
             return;
@@ -722,8 +719,8 @@ impl ArchetypeStorage {
         location.row()
     }
 
-    /// Takes a row out of its archetype's slot list, repairing the slot that fills the gap. The
-    /// caller settles the columns and the location of the removed entity.
+    /// Swap-removes a slot and repairs the moved slot's location and archetype occupancy.
+    /// The caller must settle the columns and the removed entity's location.
     fn detach_slot(&mut self, source: Location) {
         let archetype = source.archetype as usize;
         let row = source.row() as usize;
@@ -736,8 +733,8 @@ impl ArchetypeStorage {
         }
     }
 
-    /// Drops the values of a detached row, or hands the only one to `output`. The slot is settled
-    /// before a component destructor can unwind.
+    /// Clears a detached entity's location before removing its column values.
+    /// `output` is valid only for a single-column row; removal completes during unwinding.
     fn drop_row(&mut self, entity: EntityId, source: Location, output: Option<&mut dyn Any>) {
         self.locations[entity.slot() as usize] = None;
         RowRemoval {
@@ -770,7 +767,7 @@ impl ArchetypeStorage {
         } else {
             (&mut high[0], &mut low[to])
         };
-        // Signatures are sorted, so the columns line up once the edge's own is left out.
+        // Sorted signatures align retained columns on either side of the changed component.
         let removes = old.len() > new.len();
         let (old_low, old_high) = old.split_at_mut(column);
         let (new_low, new_high) = new.split_at_mut(column);

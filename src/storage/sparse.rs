@@ -12,7 +12,7 @@ use crate::storage::table::{Cells, Ticks};
 use crate::time::ChangeTick;
 
 // The allocator never issues slot u32::MAX. With at most one row per slot,
-// the largest possible zero-based dense index is u32::MAX - 1.
+// this sentinel always fails the dense slice's bounds check.
 const NO_ROW: u32 = u32::MAX;
 
 /// Entity-indexed sparse array with dense iteration and change tracking.
@@ -22,8 +22,7 @@ pub(crate) struct SparseSet<T> {
     data: Vec<T>,
 }
 
-/// Everything about the rows of a [`SparseSet`] but their values. One copy of the machine code
-/// serves the sets of all component types.
+/// Slot-to-row mapping, dense membership, and row-aligned ticks for a [`SparseSet`].
 pub(crate) struct Rows {
     sparse: Vec<u32>,
     dense: Vec<u32>,
@@ -31,8 +30,8 @@ pub(crate) struct Rows {
 }
 
 impl Rows {
-    /// The row of `slot`, marked changed at `tick`. A new row is past the end of the values, for
-    /// the caller to fill.
+    /// Marks an existing row changed or appends membership and ticks for a new row.
+    /// The caller must fill the corresponding value before accessing the set again.
     pub(crate) fn admit(&mut self, slot: u32, tick: ChangeTick) -> usize {
         let row = match self.sparse.get_mut(slot as usize) {
             Some(row) => row,
@@ -51,7 +50,7 @@ impl Rows {
         new
     }
 
-    /// Gives up the row of `slot`. The last row takes its place, as in [`Vec::swap_remove`].
+    /// Swap-removes membership and ticks; the caller must swap-remove the value at the returned row.
     #[inline(never)]
     fn remove(&mut self, slot: u32) -> Option<usize> {
         let row = self.sparse.get_mut(slot as usize)?;
@@ -70,8 +69,7 @@ impl Rows {
     }
 }
 
-/// The values of a [`SparseSet`] by entity slot, for loops over many slots. Unlike the set, its
-/// slices can stay in registers. Lookups do not validate an entity's generation.
+/// Slot-indexed value slices from a [`SparseSet`], without entity generation validation.
 pub(crate) struct SlotValues<'a, T> {
     sparse: &'a [u32],
     data: &'a [T],
@@ -80,22 +78,20 @@ pub(crate) struct SlotValues<'a, T> {
 impl<'a, T> SlotValues<'a, T> {
     #[inline(always)]
     pub(crate) fn get(&self, slot: u32) -> Option<&'a T> {
-        // NO_ROW is past the end of every store, so one bounds check rejects it too.
         self.data.get(*self.sparse.get(slot as usize)? as usize)
     }
 }
 
-/// [`SlotValues`] for writing, with the changed ticks.
+/// Slot-indexed mutable values and row-aligned changed ticks.
 pub(crate) struct SlotCells<'a, T> {
     sparse: &'a [u32],
     cells: Cells<'a, T>,
 }
 
 impl<T> SlotCells<'_, T> {
-    /// The value of `slot` and its changed tick, which stays as it is.
+    /// Borrows a slot's value and changed tick without stamping or validating generation.
     #[inline(always)]
     pub(crate) fn row(&mut self, slot: u32) -> Option<(&mut T, &mut u64)> {
-        // NO_ROW is past the end of every store, so one bounds check rejects it too.
         self.cells.row(*self.sparse.get(slot as usize)? as usize)
     }
 
@@ -158,7 +154,7 @@ impl<T> SparseSet<T> {
         self.rows.dense.get(index).copied()
     }
 
-    /// The rows, and the values for [`put`].
+    /// Splits row metadata from values so the caller can admit a row and write its value.
     pub(crate) fn parts(&mut self) -> (&mut Rows, &mut Vec<T>) {
         (&mut self.rows, &mut self.data)
     }
@@ -169,7 +165,6 @@ impl<T> SparseSet<T> {
 
     /// Looks up a populated slot without validating its entity generation.
     pub(crate) fn at_slot(&self, slot: u32) -> Option<&T> {
-        // NO_ROW is past the end of every store, so one bounds check rejects it too.
         self.data
             .get(*self.rows.sparse.get(slot as usize)? as usize)
     }
@@ -179,8 +174,8 @@ impl<T> SparseSet<T> {
         (index != NO_ROW).then_some(index as usize)
     }
 
-    /// The row of every slot, past the end for absent ones, and the added or changed tick of
-    /// every row.
+    /// Returns the slot-to-row mapping and row-aligned added or changed ticks.
+    /// Absent slots within the mapping contain `NO_ROW`.
     pub(crate) fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
         (&self.rows.sparse, self.rows.ticks.of(added))
     }
@@ -219,7 +214,6 @@ impl<T> SparseSet<T> {
 
     /// Borrows a slot's value and changed tick without stamping it or validating generation.
     pub(crate) fn slot_mut(&mut self, slot: u32) -> Option<(&mut T, &mut u64)> {
-        // NO_ROW is past the end of every store, so one bounds check rejects it too.
         let index = *self.rows.sparse.get(slot as usize)? as usize;
         let changed = &mut self.rows.ticks.changed;
         Some((self.data.get_mut(index)?, &mut changed[index]))
@@ -245,9 +239,8 @@ impl<T> SparseSet<T> {
     }
 }
 
-/// Extends a column that has one entry per entity slot. Slots come one after another, so this adds
-/// some more at once. Filling all that is allocated would hold up the frame in which a large column
-/// doubles.
+/// Initializes through an absent `slot`, with at most 63 extra entries from spare capacity.
+/// Requires `slot >= column.len()`; new entries contain `empty`.
 #[cold]
 #[inline(never)]
 pub(crate) fn grow_to<T: Copy>(column: &mut Vec<T>, slot: usize, empty: T) -> &mut T {

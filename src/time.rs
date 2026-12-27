@@ -213,8 +213,8 @@ impl FixedAccumulator {
     }
 
     fn substep_plan(total: Duration, config: &FixedConfig) -> (FixedPlan, Duration) {
-        // Divisions of whole nanoseconds are slow on small targets, and every step that this loop
-        // counts is about to run.
+        // Count up to the substep cap without u128 division. Only overdue frames
+        // need the full interval count for the debt policy.
         let (mut run, mut remainder) = (0, total);
         while let Some(rest) = remainder.checked_sub(config.delta()) {
             if run == config.max_substeps() {
@@ -295,7 +295,6 @@ fn duration_from_nanos(nanos: u128) -> Duration {
     Duration::new(seconds as u64, nanos as u32)
 }
 
-/// Kept out of line: a wide division takes hundreds of bytes of code on 32-bit targets.
 #[inline(never)]
 fn div_rem(value: u128, by: u128) -> (u128, u128) {
     let quotient = value / by;

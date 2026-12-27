@@ -21,11 +21,11 @@ pub(crate) trait ErasedSparseStorage {
     fn added_tick(&self, entity: EntityId) -> Option<ChangeTick>;
     fn changed_tick(&self, entity: EntityId) -> Option<ChangeTick>;
     fn dense_slots(&self) -> &[u32];
-    /// The dense row of every slot, and the added or changed tick of every dense row.
+    /// Returns the slot-to-row mapping and row-aligned added or changed ticks.
     fn ticks(&self, added: bool) -> (&[u32], &[u64]);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
-    /// The rows, and the `Vec<T>` of values for [`put`](crate::storage::put).
+    /// Splits row metadata from the component's `Vec<T>` for [`put`](crate::storage::put).
     fn parts(&mut self) -> (&mut Rows, &mut dyn Any);
 }
 
@@ -189,11 +189,11 @@ impl TagSparseStorage {
     }
 }
 
-/// The sparse stores, including tags, that hold a row for each entity slot, with a bit per store.
-/// Every insertion and removal is recorded, so a bit is as good as a look into its store.
+/// Exact sparse-store membership by entity slot, including tags.
+/// Callers must record every insertion and removal before queries or user destructors run.
 ///
-/// A word covers `usize::BITS` components. Each word has its own column, so that a filter only
-/// reads what it tests. A column ends at some point after the last slot with a row.
+/// Each column holds one word per initialized slot and covers `usize::BITS` component indices.
+/// Slots beyond a column's length have no membership bits in that word.
 pub(crate) struct StoreBits(Box<[Vec<usize>]>);
 
 impl StoreBits {
@@ -202,7 +202,7 @@ impl StoreBits {
         Self((0..words).map(|_| Vec::new()).collect())
     }
 
-    /// The word of a component, and its bit in there.
+    /// Returns the word index and bit mask for a component index.
     #[inline(always)]
     pub fn place(index: usize) -> (usize, usize) {
         let bits = usize::BITS as usize;
@@ -237,7 +237,7 @@ impl StoreBits {
         self.0.len()
     }
 
-    /// The stores of one word that hold a row for `slot`, in ascending order.
+    /// Returns member store indices from one word in ascending order.
     pub fn indices(&self, slot: u32, word: usize) -> impl Iterator<Item = usize> {
         let mut rest = stores_at(&self.0[word], slot);
         core::iter::from_fn(move || {
@@ -285,7 +285,7 @@ impl StoreTest {
     }
 }
 
-/// A [`StoreTest`] with the bits that it reads, for one comparison per entity.
+/// A [`StoreTest`] bound to its membership column.
 #[derive(Clone, Copy)]
 pub(crate) struct StoreFilter<'w> {
     column: &'w [usize],
@@ -312,7 +312,7 @@ impl StoreFilter<'_> {
         stores_at(self.column, slot) & self.test.mask == self.test.wanted
     }
 
-    /// Which of up to 32 `slots` pass: bit i stands for `slots[i]`.
+    /// Returns a mask of passing slots; bit `i` represents `slots[i]`. Accepts at most 32 slots.
     #[inline(always)]
     pub fn passing(&self, slots: &[u32]) -> u32 {
         let last_first = slots.iter().rev();

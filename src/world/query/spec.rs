@@ -82,7 +82,7 @@ fn resolve_terms(registry: &ComponentRegistry, scratch: &QueryResolveScratch) ->
     .collect()
 }
 
-/// All that planning a query needs to know of a component type.
+/// Runtime component identity for registry lookup and query error messages.
 #[derive(Clone, Copy)]
 pub(crate) struct ComponentType {
     id: TypeId,
@@ -120,7 +120,6 @@ pub(super) fn prepare_query<'a>(
     Ok((prepared, second))
 }
 
-// Keep type-independent planning shared across typed query instantiations.
 #[inline(never)]
 fn prepare_for_components<'a>(
     world: &World,

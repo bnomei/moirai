@@ -20,8 +20,7 @@ pub(crate) struct ResourceStore {
     locked: Vec<TypeId>,
 }
 
-/// Which slot each type has. Kept apart from the entries, so that finding out why one is vacant
-/// needs no borrow of them.
+/// Stable type-to-slot mapping and scope state, borrowable independently of resource values.
 struct Slots {
     types: Vec<TypeId>,
     names: Vec<&'static str>,
@@ -30,8 +29,6 @@ struct Slots {
 }
 
 impl Slots {
-    /// Kept out of line, so that typed accessors share the machine code on targets with
-    /// limited flash.
     #[inline(never)]
     fn index_of(&self, type_id: TypeId) -> Option<usize> {
         match self.directory.candidate(type_id) {
@@ -40,7 +37,7 @@ impl Slots {
         }
     }
 
-    /// The slot of a registered type. An unregistered type can get the slot of another.
+    /// Returns a candidate slot; callers must validate the value's type before access.
     #[inline(always)]
     fn likely(&self, type_id: TypeId) -> Option<usize> {
         match self.directory.likely(type_id) {
@@ -55,7 +52,7 @@ impl Slots {
             .search(type_id, self.types.len(), |index| Some(self.types[index]))
     }
 
-    /// Why a type has no value to change: `Ok` if its slot is vacant.
+    /// Reports tick exhaustion first, otherwise checks registration and scope access.
     #[cold]
     #[inline(never)]
     fn refuse(&self, poisoned: bool, type_id: TypeId, name: &str) -> Result<(), WorldError> {
@@ -65,7 +62,7 @@ impl Slots {
         self.absent(type_id, name)
     }
 
-    /// Why a type has no value: `Ok` if its slot is vacant.
+    /// Accepts registered, unscoped types; the caller has already found no matching value.
     #[inline(never)]
     fn absent(&self, type_id: TypeId, name: &str) -> Result<(), WorldError> {
         match self.index_of(type_id) {
@@ -255,7 +252,7 @@ impl ResourceStore {
 
     pub fn get<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
         let type_id = TypeId::of::<R>();
-        // The downcast proves the type, so finding the slot leaves that comparison out.
+        // The candidate is unverified until the value downcasts to R.
         let found = self.likely(type_id);
         if let Some(value) = found.and_then(|entry| entry.value.downcast_ref()) {
             return Ok(Some(value));
@@ -281,13 +278,12 @@ impl ResourceStore {
                 *poisoned = true;
             }
         }
-        // One call for every refusal keeps typed callers small.
         self.slots
             .refuse(*poisoned, type_id, type_name::<R>())
             .map(|()| None)
     }
 
-    /// The present entry of a registered type. An unregistered type can get the entry of another.
+    /// Returns an occupied candidate entry whose value still requires type validation.
     #[inline(never)]
     fn likely(&self, type_id: TypeId) -> Option<&ResourceEntry> {
         self.entries[self.slots.likely(type_id)?].as_ref()
@@ -350,7 +346,7 @@ impl ResourceStore {
     }
 }
 
-/// [`ResourceStore::likely`] for writing. Leaves the slots free for a caller that finds nothing.
+/// Borrows a candidate entry without borrowing slot metadata; its value still needs type validation.
 #[inline(never)]
 fn likely_mut<'a>(
     slots: &Slots,
@@ -360,7 +356,6 @@ fn likely_mut<'a>(
     entries[slots.likely(type_id)?].as_mut()
 }
 
-// Keep error construction and type-name allocation out of generic accessors.
 #[cold]
 #[inline(never)]
 fn inaccessible(registered: bool, name: &str) -> WorldError {

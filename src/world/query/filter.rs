@@ -41,8 +41,7 @@ pub(crate) enum WindowTicks<'w> {
 }
 
 impl WindowTicks<'_> {
-    /// How many rows from `from` on lie in the window without a gap, if the ticks are known by row.
-    /// Counts to 32 at most.
+    /// Counts up to 32 consecutive in-window rows from `from`; returns 0 without row-aligned ticks.
     pub(crate) fn stretch(self, from: usize, window: &Window) -> usize {
         let Self::Run(ticks) = self else { return 0 };
         let next = ticks[from..].iter().take(32);
@@ -86,8 +85,8 @@ impl World {
         }
     }
 
-    /// The first row at or after `from` whose tick lies in the window, or the end of the run.
-    /// Changed rows tend to come in stretches, so the first is tested without a call.
+    /// Finds the first in-window row at or after `from`, or the run's end.
+    /// Unknown ticks leave `from` unchanged; the caller must apply the full temporal test.
     #[inline(always)]
     pub(crate) fn next_in_window(
         &self,
@@ -154,8 +153,7 @@ impl World {
         entity.is_some_and(|entity| settled.passes(self, entity.slot(), plan))
     }
 
-    /// Which of up to 32 rows from `from` on match: bit i stands for the row `from + i`. Nothing
-    /// here depends on the component types, so all queries share it.
+    /// Matching-row mask for up to 32 candidates: bit i denotes row `from + i`.
     #[inline(never)]
     pub(crate) fn matching_rows(
         &self,
@@ -210,9 +208,9 @@ pub(crate) struct Settled<'w> {
     masked: bool,
     /// Sparse terms that are decided together.
     stores: StoreFilter<'w>,
-    /// The archetype of the last row, or `NO_TABLE`, and whether it satisfies the table terms.
-    /// Rows of one archetype tend to follow each other.
+    /// Cached archetype, or `NO_TABLE` for an entity without table components.
     last: u32,
+    /// Whether the cached archetype satisfies the remaining table terms.
     admitted: bool,
 }
 
@@ -271,14 +269,14 @@ fn pass_others(
     rows
 }
 
-/// The terms that a traversal leaves open.
+/// Structural predicates not guaranteed by the driver or column lookups.
 struct OpenTerms {
-    /// Decides the sparse terms of one word.
     stores: StoreTest,
-    /// Whether there are no sparse terms in other words.
+    /// True when `stores` covers all remaining sparse terms.
     masked: bool,
-    /// Whether there are table terms, and whether one of them requires its component.
+    /// Whether any table terms remain unsettled.
     tables: bool,
+    /// Whether an unsettled table term requires a component.
     wanted_table: bool,
 }
 
@@ -295,14 +293,14 @@ impl<'w> Settled<'w> {
         admitted: true,
     };
 
-    /// For ids that passed every structural term when they were collected.
+    /// For IDs that passed every structural term during collection.
     pub(crate) const TERMS: Self = Self {
         tables: true,
         masked: true,
         ..Self::NOTHING
     };
 
-    /// Decides every term, for entities that no driver has vouched for. Build it once per list.
+    /// Check all structural terms when the source list guarantees no component membership.
     pub(crate) fn unvouched(world: &'w World, plan: &ResolvedPlan) -> Self {
         Self::NOTHING.with_stores(world, plan)
     }
@@ -328,8 +326,7 @@ impl<'w> Settled<'w> {
         Some(settled.with_stores(world, plan))
     }
 
-    /// The test that decides whether a driver row with the `covered` components matches, if store
-    /// bits are enough for it and the plan has no change window.
+    /// Build a store-bit filter only if it can decide every remaining predicate.
     pub(crate) fn row_test(
         plan: &ResolvedPlan,
         covered: [usize; 2],
@@ -355,7 +352,7 @@ impl<'w> Settled<'w> {
         (!open.tables).then_some(test)
     }
 
-    /// Whether a row inside the change window matches.
+    /// Whether every structural term is settled, leaving only the change window to test.
     pub(crate) fn only_window(&self) -> bool {
         self.tables && self.masked && self.stores.is_any()
     }
@@ -369,8 +366,6 @@ impl<'w> Settled<'w> {
         !self.tables
     }
 
-    /// Kept out of [`Self::open`], so its answer never passes through memory. An iterator that
-    /// copies it from there right away would stall.
     #[inline(never)]
     fn settles_all(self, plan: &ResolvedPlan) -> bool {
         plan.terms.iter().all(|term| self.settles(term))
@@ -523,7 +518,6 @@ pub(crate) fn entity_matches(
 
 /// Matches any selected tick in `(since, captured_now]`. Plans may request added
 /// or changed ticks, never both. These ticks are independent of lifecycle channels.
-/// Most windows are read straight from a tick column, so loops keep this out of line.
 #[inline(never)]
 pub(crate) fn entity_matches_temporal(
     world: &World,

@@ -40,20 +40,20 @@ impl Rows<'_> {
         }
     }
 
-    /// Only ids from the caller can be dead.
+    /// Only caller-supplied IDs need a liveness check.
     #[inline(always)]
     pub(crate) fn is_live(self, world: &World, entity: EntityId) -> bool {
         !matches!(self, Self::Exact(_)) || world.is_alive(entity)
     }
 }
 
-/// Where a walk finds one component of its candidates.
+/// Component lookup by driver row, sparse slot, or archetype location.
 enum Place<'w, T: 'static> {
     /// In the current run, by row. Empty when no storage of this type exists.
     Run(&'w [T]),
     /// In a sparse store, by slot.
     Sparse(&'w TypedSparseStorage<T>),
-    /// In the table of the entity's archetype. Keeps the column of the last one it met.
+    /// In the entity's archetype table, with the last archetype's column cached.
     Table { archetype: u32, values: &'w [T] },
 }
 
@@ -63,7 +63,6 @@ struct Column<'w, T: 'static> {
 }
 
 impl<'w, T: 'static> Column<'w, T> {
-    /// A column that finds nothing until it is resolved.
     #[inline(always)]
     fn new(index: usize, is_table: bool) -> Self {
         let place = if is_table {
@@ -77,7 +76,7 @@ impl<'w, T: 'static> Column<'w, T> {
         Self { index, place }
     }
 
-    /// Finds the store of a sparse component. Its rows are the run if it is the `driver`.
+    /// The sparse driver shares the traversal's row order. Other stores require a slot lookup.
     fn resolve(&mut self, world: &'w World, driver: Option<usize>) {
         if let Place::Run(values) = &mut self.place {
             match world.typed_sparse_store(self.index) {
@@ -112,7 +111,7 @@ trait Columns<'w> {
 
     fn type_key() -> usize;
 
-    /// The components, the only one twice.
+    /// Component indices, repeating the index for a single-component query.
     fn indices(&self) -> [usize; 2];
 
     fn resolve(&mut self, world: &'w World, driver: Option<usize>);
@@ -206,56 +205,47 @@ impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) 
     }
 }
 
-/// The tests left for each candidate, and the ticks that can rule out rows of the current run first.
-/// Kept together so that a walk with nothing to test does not have to fill them in.
+/// Remaining predicates and temporal lookup state for the current run.
 struct Open<'w> {
     settled: Settled<'w>,
-    /// Whether a row inside the change window matches.
+    /// All structural terms are settled; only the change window remains.
     only_window: bool,
     ticks: WindowTicks<'w>,
-    /// Rows that passed but were not read yet, out of the 32 that end before [`Reading::row`]: bit
-    /// i stands for the i-th. Without known ticks, rows are tested in groups of 32.
+    /// Pending matches: bit i denotes row `Reading::row - 32 + i`.
+    /// Short temporal stretches occupy the high bits to preserve this mapping.
     passing: u32,
 }
 
-/// A traversal in progress: the current run of candidates and the tables still to visit. Holds
-/// what does not depend on the component types.
+/// Type-independent traversal state for the current run and remaining archetype tables.
 ///
-/// The first poll finds the candidates. Until then a reading is a few words, which callers can
-/// move for nothing; a full one costs them more than visiting some rows. The world stays borrowed
-/// in between, so the delay cannot be observed.
+/// Candidates and predicates are initialized on the first poll. The world remains borrowed
+/// throughout, so deferred initialization sees the same storage and ticks.
 pub(crate) struct Reading<'w, 'c> {
     world: &'w World,
     plan: &'w ResolvedPlan,
     window: Window,
     cursor: Option<&'c mut QueryCursor>,
     pending: Option<Source<'w>>,
-    /// What each candidate still has to pass, if anything.
     open: Option<Open<'w>>,
     rows: Rows<'w>,
     row: usize,
     archetypes: &'w [usize],
 }
 
-/// Where a reading gets its candidates.
 #[derive(Clone, Copy)]
 enum Source<'w> {
-    /// From the driver that the plan names.
     Driver,
-    /// Live ids with structural terms already validated; only the change window remains. They come
-    /// from a refreshed cache or a strictly preflighted exact-id list, in stored order.
+    /// A refreshed cache or validated exact-ID list supplies live matches in traversal order.
+    /// The iterator still applies the change window.
     Listed(&'w [EntityId]),
 }
 
-/// A traversal and the components it reads.
 struct Walk<'w, 'c, C> {
     reading: Reading<'w, 'c>,
     columns: C,
     /// Type-change key for the resolved columns; 0 for widening-safe slices or a stopped walk.
     bound: usize,
-    /// The key of a walk that found its candidates and has no `open`, else 0. One comparison tells
-    /// [`Self::next`] that nothing but the components is left to test and that the walk was not
-    /// widened.
+    /// Type-change key when candidates are initialized and no predicates remain; otherwise 0.
     ready: usize,
 }
 
@@ -289,13 +279,11 @@ impl<'w, 'c> Reading<'w, 'c> {
         }
     }
 
-    /// Finds the rows or tables to visit and what they still have to pass, in code that all
-    /// component types share. Returns whether there are any. Rows whose components are `covered`
-    /// need no test for them.
+    /// Initializes candidates and remaining predicates; returns whether candidates exist.
+    /// Required `covered` components are checked when fetched rather than by the filter.
     #[inline(never)]
     fn find_candidates(&mut self, source: Source<'w>, covered: [usize; 2]) -> bool {
         let (world, plan) = (self.world, self.plan);
-        // No row can match the change window of an idle query, which spares it the rest.
         if world.window_is_empty(plan, self.window.0, self.window.1) {
             return false;
         }
@@ -334,8 +322,7 @@ impl<'w, 'c> Reading<'w, 'c> {
         true
     }
 
-    /// Moves to the next table with rows and returns its archetype. Without one the walk is
-    /// exhausted, which commits its cursor. All component types share this code.
+    /// Advances to a nonempty matching table, or commits the cursor on exhaustion.
     #[inline(never)]
     fn next_table(&mut self) -> Option<usize> {
         while let Some((&archetype, rest)) = self.archetypes.split_first() {
@@ -386,12 +373,10 @@ impl<'w, 'c> Reading<'w, 'c> {
         }
         let row = open.passing.trailing_zeros() as usize;
         open.passing &= open.passing - 1;
-        // A stretch of changed rows can end before row 32.
         Some(self.row + row - 32)
     }
 
-    /// [`Self::next_passing`] past the rows that were tested already. Known ticks decide the change
-    /// window for a stretch of rows at once. All component types share this code.
+    /// Finds another match after the buffered rows, batching predicates or contiguous window ticks.
     #[inline(never)]
     fn find_passing(&mut self) -> Option<usize> {
         let open = self.open.as_mut()?;
@@ -426,7 +411,6 @@ impl<'w, 'c> Reading<'w, 'c> {
             }
             self.row = row + 1;
             if open.only_window {
-                // Changed rows tend to come in stretches. The next ones need no call of their own.
                 let more = open.ticks.stretch(self.row, &self.window);
                 if more != 0 {
                     open.passing = u32::MAX << (32 - more);
@@ -454,8 +438,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         }
     }
 
-    /// Reads the next candidate of the current run, or returns `None` at its end. Candidates still
-    /// have to pass `open`, and rows without every component yield nothing.
+    /// Reads an unfiltered candidate; outer `None` ends the run, inner `None` skips a missing row.
     #[inline(always)]
     fn step(&mut self) -> Option<Option<(EntityId, C::Item)>> {
         let row = self.reading.row;
@@ -495,7 +478,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
                 return true;
             }
         }
-        // Most walks have one run and no cursor, and end here.
         if self.reading.archetypes.is_empty() && self.reading.cursor.is_none() {
             return false;
         }
@@ -506,8 +488,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         true
     }
 
-    /// Most candidates match when nothing is left to test, so the first is read without entering a
-    /// loop: the setup that a loop moves ahead of itself would cost more than the read.
     #[inline(always)]
     fn next(&mut self) -> Option<(EntityId, C::Item)> {
         if self.ready == C::type_key() {
@@ -522,7 +502,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     fn search(&mut self) -> Option<(EntityId, C::Item)> {
         self.stop_if_widened();
         loop {
-            // One read of the components serves tested and plain rows.
             while let Some((row, entity)) = self.reading.next_candidate() {
                 let world = self.reading.world;
                 if let Some(item) = self.columns.get(world, row, entity.slot()) {
@@ -557,8 +536,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         }
     }
 
-    /// Rows that need a test have their own function. Next to them, the compiler would decide where
-    /// a component lies for every plain row instead of once.
     #[inline(never)]
     fn fold_open<Acc>(
         &mut self,
@@ -573,7 +550,6 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         acc
     }
 
-    /// Kept apart from [`Self::fold`] so the loops have the registers to themselves.
     #[inline(never)]
     fn fold_run<Acc>(
         &mut self,

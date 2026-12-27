@@ -94,7 +94,7 @@ impl RequestedName<'_> {
     }
 }
 
-/// What an entity holds of a component, and where.
+/// Component membership and payload storage policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ComponentKind {
     /// Membership in a sparse store.
@@ -137,11 +137,11 @@ impl ComponentEntry {
     }
 }
 
-/// Bits of a type ID that a bucket keeps above the registration slot.
+/// Upper bucket bits reserved for the type tag; lower bits hold the registration slot.
 const TAG: u32 = 0xffff_0000;
 const EMPTY: u32 = u32::MAX;
 
-/// A type ID already is a hash, so its own bits choose the bucket and tag it.
+/// Derives bucket and tag bits from the type ID's hash representation.
 #[inline(always)]
 fn type_bits(type_id: TypeId) -> u64 {
     let mut bits = TypeIdBits(0);
@@ -171,12 +171,10 @@ impl Hasher for TypeIdBits {
 pub(crate) struct TypeDirectory(Box<[u32]>);
 
 impl TypeDirectory {
-    /// Builds the index at seal time. A type whose tag also belongs to a neighbor would find
-    /// that one, which more buckets nearly always resolve. The index stays empty if they do not,
-    /// if a bucket cannot name every entry, or if memory runs out.
+    /// Builds an index only if `likely` resolves every registered type to its original slot.
+    /// Retries with larger tables, falling back to an empty index if none passes validation.
     pub(crate) fn new(len: usize, type_at: &dyn Fn(usize) -> Option<TypeId>) -> Self {
         let typed = |index| type_at(index).map(|type_id| (index, type_id));
-        // Colliding types cost a second search on many lookups, so most buckets stay empty.
         let count = 4 * (0..len).filter_map(typed).count();
         [1, 2, 4]
             .into_iter()
@@ -208,8 +206,8 @@ impl TypeDirectory {
         Self(buckets.into_boxed_slice())
     }
 
-    /// The first entry to compare with `type_id`, nearly always the right one. It can also belong
-    /// to another type or lie past the end of the registry.
+    /// Returns an unverified slot from the initial bucket.
+    /// Callers must check both registry bounds and the full type ID.
     #[inline(always)]
     pub(crate) fn candidate(&self, type_id: TypeId) -> Option<usize> {
         let mask = self.0.len().checked_sub(1)?;
@@ -218,8 +216,9 @@ impl TypeDirectory {
         ))
     }
 
-    /// The entry of a registered type. An unregistered one can get the entry of another type, so
-    /// this suits callers with a proof of their own. An empty index finds nothing.
+    /// Returns the original slot for a registered type when the index is populated.
+    /// Unregistered types may match another type's tag; callers must establish registration
+    /// or validate the result. An empty index returns `None`.
     #[inline(always)]
     pub(crate) fn likely(&self, type_id: TypeId) -> Option<usize> {
         let mask = self.0.len().checked_sub(1)?;
@@ -240,9 +239,6 @@ impl TypeDirectory {
 
     /// Resolves collisions against the full type ID, or scans a registry without an index.
     /// `type_at` must use the registration order of the registry that built this directory.
-    ///
-    /// Registries test the candidate first and keep this call out of line. It needs registers
-    /// that the usual hit would otherwise save for nothing.
     pub(crate) fn search(
         &self,
         type_id: TypeId,
@@ -401,8 +397,6 @@ impl ComponentRegistry {
         self.entries.get(index).and_then(|entry| entry.type_id)
     }
 
-    /// Keep one copy of the search across generic callers. The non-generic
-    /// world lookup can inline `find_type` directly.
     #[inline(never)]
     pub(crate) fn index_of_type(&self, type_id: TypeId) -> Option<usize> {
         self.find_type(type_id).map(|(index, _)| index)

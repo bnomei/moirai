@@ -13,6 +13,9 @@ use crate::storage::TypedSparseStorage;
 /// Create one with [`World::reader`] when you already have entity IDs. The reader
 /// borrows the world immutably. Returned references borrow the world directly,
 /// so they can outlive the reader but must expire before the next mutable borrow.
+///
+/// The reader caches a table column for the duration of `'w`, making it invariant
+/// in `'w`. Borrow the reader for a shorter lifetime rather than shortening `'w`.
 pub struct ComponentReader<'w, T: 'static> {
     world: &'w World,
     storage: Storage<'w, T>,
@@ -24,7 +27,7 @@ enum Storage<'w, T: 'static> {
     Sparse(&'w TypedSparseStorage<T>),
     Table {
         index: u32,
-        /// Archetype of the last value read, and its column. Neighboring entities tend to share it.
+        /// Reuse the column while successive entities belong to the same archetype.
         last: Cell<(u32, &'w [T])>,
     },
     Tag,
@@ -89,7 +92,6 @@ impl<'w, T: 'static> ComponentReader<'w, T> {
         })
     }
 
-    /// Kept out of [`Self::get`], so that sparse reads stay small enough to inline.
     #[inline(never)]
     fn table_value(
         &self,
