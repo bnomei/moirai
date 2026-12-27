@@ -211,6 +211,7 @@ impl ResourceStore {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn seed_vacant_at(&mut self, index: usize, value: Box<dyn Any>, tick: ChangeTick) {
         debug_assert_eq!(value.as_ref().type_id(), self.slots.types[index]);
         let slot = &mut self.entries[index];
@@ -223,8 +224,7 @@ impl ResourceStore {
     }
 
     pub fn insert_at<R: 'static>(&mut self, index: usize, value: R, tick: ChangeTick) -> Option<R> {
-        let slot = &mut self.entries[index];
-        if let Some(entry) = slot.as_mut() {
+        if let Some(entry) = &mut self.entries[index] {
             let stored = entry
                 .value
                 .downcast_mut::<R>()
@@ -233,11 +233,7 @@ impl ResourceStore {
             entry.changed = tick;
             return Some(previous);
         }
-        *slot = Some(ResourceEntry {
-            value: Box::new(value),
-            added: tick,
-            changed: tick,
-        });
+        self.seed_vacant_at(index, Box::new(value), tick);
         None
     }
 
