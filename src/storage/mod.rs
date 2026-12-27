@@ -14,4 +14,5 @@ pub(crate) use archetype::{table_column_factory, ArchetypeStorage, TableColumnFa
 pub(crate) use erased::{
     SparseStore, StoreBits, StoreFilter, TagSparseStorage, TypedSparseStorage,
 };
+pub(crate) use sparse::SlotCells;
 pub(crate) use table::Cells;

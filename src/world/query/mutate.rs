@@ -13,7 +13,7 @@ use core::any::{type_name, TypeId};
 
 use crate::entity::EntityId;
 use crate::query::{QueryEffects, QueryError, QueryParams, QuerySpec};
-use crate::storage::{Cells, SparseStore, TypedSparseStorage};
+use crate::storage::{Cells, SlotCells, SparseStore, TypedSparseStorage};
 use crate::time::ChangeTick;
 use crate::world::World;
 
@@ -52,20 +52,109 @@ impl Drop for Ticks<'_> {
     }
 }
 
-/// Visits the driver rows whose entity also has a value in the sparse store `beside` them.
-#[inline(always)]
-fn visit_beside<X, Y: 'static, E>(
+/// Stamps every row of one table or sparse store and calls `f` for it.
+#[inline(never)]
+fn visit_run<T>(
+    tick: &mut ChangeTick,
+    effects: &mut QueryEffects<'_>,
     slots: &[u32],
-    rows: Cells<'_, X>,
-    beside: &mut TypedSparseStorage<Y>,
-    mut visit: impl FnMut(u32, (&mut X, &mut u64), (&mut Y, &mut u64)) -> Result<(), E>,
-) -> Result<(), E> {
-    for (&slot, row) in slots.iter().zip(rows.rows()) {
-        if let Some(other) = beside.slot_mut(slot) {
-            visit(slot, row, other)?;
-        }
+    cells: Cells<'_, T>,
+    f: &mut impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    let mut ticks = Ticks::new(tick);
+    for (&slot, (value, changed)) in slots.iter().zip(cells.rows()) {
+        *changed = ticks.last.issue_preflighted().raw();
+        f(effects.row_entity(slot), value, effects)?;
     }
     Ok(())
+}
+
+/// Calls `f` for rows that have both components and stamps them. Only `STAMP_B` marks B changed.
+/// Each loop has a function of its own, which leaves it more registers.
+struct PairVisitor<'a, const STAMP_B: bool, F> {
+    effects: QueryEffects<'a>,
+    f: F,
+}
+
+impl<const STAMP_B: bool, F> PairVisitor<'_, STAMP_B, F> {
+    #[inline(always)]
+    fn visit<A, B>(
+        &mut self,
+        tick: ChangeTick,
+        slot: u32,
+        (a, changed_a): (&mut A, &mut u64),
+        (b, changed_b): (&mut B, &mut u64),
+    ) -> Result<(), QueryError>
+    where
+        F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    {
+        *changed_a = tick.raw();
+        if STAMP_B {
+            *changed_b = tick.raw();
+        }
+        (self.f)(self.effects.row_entity(slot), a, b, &mut self.effects)
+    }
+
+    /// The rows of a table with both components.
+    #[inline(never)]
+    fn table<A, B>(
+        &mut self,
+        tick: &mut ChangeTick,
+        slots: &[u32],
+        a: Cells<'_, A>,
+        b: Cells<'_, B>,
+    ) -> Result<(), QueryError>
+    where
+        F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    {
+        let mut ticks = Ticks::new(tick);
+        for ((&slot, a), b) in slots.iter().zip(a.rows()).zip(b.rows()) {
+            self.visit(ticks.last.issue_preflighted(), slot, a, b)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of A whose entity also has B.
+    #[inline(never)]
+    fn rows_of_a<A, B>(
+        &mut self,
+        tick: &mut ChangeTick,
+        slots: &[u32],
+        a: Cells<'_, A>,
+        mut b: SlotCells<'_, B>,
+    ) -> Result<(), QueryError>
+    where
+        F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    {
+        let mut ticks = Ticks::new(tick);
+        for (&slot, a) in slots.iter().zip(a.rows()) {
+            if let Some(b) = b.row(slot) {
+                self.visit(ticks.last.issue_preflighted(), slot, a, b)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of B whose entity also has A.
+    #[inline(never)]
+    fn rows_of_b<A, B>(
+        &mut self,
+        tick: &mut ChangeTick,
+        slots: &[u32],
+        b: Cells<'_, B>,
+        mut a: SlotCells<'_, A>,
+    ) -> Result<(), QueryError>
+    where
+        F: FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+    {
+        let mut ticks = Ticks::new(tick);
+        for (&slot, b) in slots.iter().zip(b.rows()) {
+            if let Some(a) = a.row(slot) {
+                self.visit(ticks.last.issue_preflighted(), slot, a, b)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl PreparedCandidates<'_> {
@@ -347,21 +436,15 @@ impl World {
             &self.run_guard,
             owner,
         );
-        let mut ticks = Ticks::new(&mut self.change_tick);
-        let mut visit = |slots: &[u32], cells: Cells<'_, T>| {
-            for (&slot, (value, changed)) in slots.iter().zip(cells.rows()) {
-                *changed = ticks.last.issue_preflighted().raw();
-                f(effects.row_entity(slot), value, &mut effects)?;
-            }
-            Ok(())
-        };
+        let tick = &mut self.change_tick;
         if !plan.primary_is_table {
             let store = self.sparse_stores[plan.primary_index].typed_mut::<T>();
             let (slots, cells) = store.expect(CHECKED).rows_mut();
-            return visit(slots, cells);
+            return visit_run(tick, &mut effects, slots, cells, &mut f);
         }
         for table in self.archetypes.tables_mut(&plan.terms) {
-            visit(table.slots, table.column(plan.primary_index))?;
+            let (slots, cells) = (table.slots, table.column(plan.primary_index));
+            visit_run(tick, &mut effects, slots, cells, &mut f)?;
         }
         Ok(())
     }
@@ -373,26 +456,20 @@ impl World {
         plan: &ResolvedPlan,
         index_b: usize,
         second_is_table: bool,
-        mut f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
+        f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let owner = self.owner_token();
-        let mut effects = QueryEffects::from_parts(
-            &mut self.command_queue,
-            &mut self.allocator,
-            &mut self.events,
-            &self.run_guard,
-            owner,
-        );
-        let mut ticks = Ticks::new(&mut self.change_tick);
-        let mut visit =
-            |slot, (a, changed_a): (&mut A, &mut u64), (b, changed_b): (&mut B, &mut u64)| {
-                let tick = ticks.last.issue_preflighted().raw();
-                *changed_a = tick;
-                if STAMP_B {
-                    *changed_b = tick;
-                }
-                f(effects.row_entity(slot), a, b, &mut effects)
-            };
+        let mut visitor = PairVisitor::<STAMP_B, _> {
+            effects: QueryEffects::from_parts(
+                &mut self.command_queue,
+                &mut self.allocator,
+                &mut self.events,
+                &self.run_guard,
+                owner,
+            ),
+            f,
+        };
+        let tick = &mut self.change_tick;
         let index_a = plan.primary_index;
         let stores = &mut self.sparse_stores;
         let archetypes = &mut self.archetypes;
@@ -401,10 +478,8 @@ impl World {
             (true, true) => {
                 for table in archetypes.tables_mut(&plan.terms) {
                     let slots = table.slots;
-                    let (a, b) = table.column_pair(index_a, index_b);
-                    for ((&slot, a), b) in slots.iter().zip(a.rows()).zip(b.rows()) {
-                        visit(slot, a, b)?;
-                    }
+                    let (a, b) = table.column_pair::<A, B>(index_a, index_b);
+                    visitor.table(tick, slots, a, b)?;
                 }
                 Ok(())
             }
@@ -413,36 +488,42 @@ impl World {
                 if matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index_a)
                 {
                     let (slots, rows) = a.rows_mut();
-                    visit_beside(slots, rows, b, visit)
+                    visitor.rows_of_a(tick, slots, rows, b.by_slot_mut())
                 } else {
                     let (slots, rows) = b.rows_mut();
-                    visit_beside(slots, rows, a, |slot, b, a| visit(slot, a, b))
+                    visitor.rows_of_b(tick, slots, rows, a.by_slot_mut())
                 }
             }
             (true, false) => {
                 let b = stores[index_b].typed_mut::<B>().expect(CHECKED);
                 if tables {
                     for table in archetypes.tables_mut(&plan.terms) {
-                        visit_beside(table.slots, table.column(index_a), b, &mut visit)?;
+                        let (slots, rows) = (table.slots, table.column::<A>(index_a));
+                        visitor.rows_of_a(tick, slots, rows, b.by_slot_mut())?;
                     }
                     Ok(())
                 } else {
                     let (slots, rows) = b.rows_mut();
-                    archetypes.visit_slots(index_a, slots, rows, |slot, b, a| visit(slot, a, b))
+                    let mut ticks = Ticks::new(tick);
+                    archetypes.visit_slots(index_a, slots, rows, |slot, b, a: (&mut A, _)| {
+                        visitor.visit(ticks.last.issue_preflighted(), slot, a, b)
+                    })
                 }
             }
             (false, true) => {
                 let a = stores[index_a].typed_mut::<A>().expect(CHECKED);
                 if tables {
                     for table in archetypes.tables_mut(&plan.terms) {
-                        visit_beside(table.slots, table.column(index_b), a, |slot, b, a| {
-                            visit(slot, a, b)
-                        })?;
+                        let (slots, rows) = (table.slots, table.column::<B>(index_b));
+                        visitor.rows_of_b(tick, slots, rows, a.by_slot_mut())?;
                     }
                     Ok(())
                 } else {
                     let (slots, rows) = a.rows_mut();
-                    archetypes.visit_slots(index_b, slots, rows, visit)
+                    let mut ticks = Ticks::new(tick);
+                    archetypes.visit_slots(index_b, slots, rows, |slot, a, b: (&mut B, _)| {
+                        visitor.visit(ticks.last.issue_preflighted(), slot, a, b)
+                    })
                 }
             }
         }
@@ -579,9 +660,10 @@ impl World {
             &self.run_guard,
             owner,
         );
+        let mut ticks = Ticks::new(&mut self.change_tick);
         let mut rows = core::iter::once((first, first_tick)).chain(rest.iter().map(|&entity| {
             // Preflight covered every row.
-            (entity, self.change_tick.issue_preflighted())
+            (entity, ticks.last.issue_preflighted())
         }));
         if is_table {
             return self.archetypes.visit_cells::<true, _, _>(
@@ -598,9 +680,10 @@ impl World {
             .get_mut(index)
             .and_then(|store| store.typed_mut::<T>())
             .ok_or_else(|| wrong_storage(index))?;
+        let mut store = store.by_slot_mut();
         rows.try_for_each(|(entity, tick)| {
             let value = store
-                .get_mut_with_tick(entity, tick)
+                .stamp(entity.slot(), tick)
                 .ok_or_else(|| missing::<T>(entity))?;
             f(entity, value, &mut effects)
         })
@@ -629,9 +712,10 @@ impl World {
             &self.run_guard,
             owner,
         );
+        let mut ticks = Ticks::new(&mut self.change_tick);
         let mut rows = core::iter::once((first, first_tick)).chain(rest.iter().map(|&entity| {
             // Preflight covered every row.
-            (entity, self.change_tick.issue_preflighted())
+            (entity, ticks.last.issue_preflighted())
         }));
 
         match (primary_is_table, second_is_table) {
@@ -641,12 +725,13 @@ impl World {
                     primary_index,
                     second_index,
                 )?;
+                let (mut store_a, mut store_b) = (store_a.by_slot_mut(), store_b.by_slot_mut());
                 rows.try_for_each(|(entity, tick)| {
                     let a = store_a
-                        .get_mut_with_tick(entity, tick)
+                        .stamp(entity.slot(), tick)
                         .ok_or_else(|| missing::<A>(entity))?;
                     let b = store_b
-                        .get_mut_with_tick(entity, tick)
+                        .stamp(entity.slot(), tick)
                         .ok_or_else(|| missing::<B>(entity))?;
                     f(entity, a, b, &mut effects)
                 })
@@ -663,12 +748,13 @@ impl World {
                     .get_mut(primary_index)
                     .and_then(|store| store.typed_mut::<A>())
                     .ok_or_else(|| wrong_storage(primary_index))?;
+                let mut store = store.by_slot_mut();
                 self.archetypes.visit_cells::<true, _, _>(
                     second_index as u32,
                     rows,
                     |entity, tick, value| {
                         let a = store
-                            .get_mut_with_tick(entity, tick)
+                            .stamp(entity.slot(), tick)
                             .ok_or_else(|| missing::<A>(entity))?;
                         let b = value.ok_or_else(|| missing::<B>(entity))?;
                         f(entity, a, b, &mut effects)
@@ -681,13 +767,14 @@ impl World {
                     .get_mut(second_index)
                     .and_then(|store| store.typed_mut::<B>())
                     .ok_or_else(|| wrong_storage(second_index))?;
+                let mut store = store.by_slot_mut();
                 self.archetypes.visit_cells::<true, _, _>(
                     primary_index as u32,
                     rows,
                     |entity, tick, value| {
                         let a = value.ok_or_else(|| missing::<A>(entity))?;
                         let b = store
-                            .get_mut_with_tick(entity, tick)
+                            .stamp(entity.slot(), tick)
                             .ok_or_else(|| missing::<B>(entity))?;
                         f(entity, a, b, &mut effects)
                     },
@@ -743,10 +830,11 @@ impl World {
             QueryEffects::from_parts(command_queue, allocator, events, run_guard, owner);
         let mut visit = |entity, a: &mut A, b: &B| f(entity, a, b, &mut effects);
         let mut first_tick = Some(first_tick);
+        let mut ticks = Ticks::new(&mut self.change_tick);
         let mut rows = entities.iter().map(|&entity| {
             // Preflight covered every row.
             let tick = first_tick.take();
-            let tick = tick.unwrap_or_else(|| self.change_tick.issue_preflighted());
+            let tick = tick.unwrap_or_else(|| ticks.last.issue_preflighted());
             (entity, tick)
         });
 
@@ -757,11 +845,14 @@ impl World {
                     primary_index,
                     second_index,
                 )?;
+                let (mut store_a, store_b) = (store_a.by_slot_mut(), store_b.by_slot());
                 rows.try_for_each(|(entity, tick)| {
                     let a = store_a
-                        .get_mut_with_tick(entity, tick)
+                        .stamp(entity.slot(), tick)
                         .ok_or_else(|| missing::<A>(entity))?;
-                    let b = store_b.get(entity).ok_or_else(|| missing::<B>(entity))?;
+                    let b = store_b
+                        .get(entity.slot())
+                        .ok_or_else(|| missing::<B>(entity))?;
                     visit(entity, a, b)
                 })
             }
@@ -777,12 +868,13 @@ impl World {
                     .get_mut(primary_index)
                     .and_then(|store| store.typed_mut::<A>())
                     .ok_or_else(|| wrong_storage(primary_index))?;
+                let mut store = store.by_slot_mut();
                 self.archetypes.visit_cells::<false, _, _>(
                     second_index as u32,
                     rows,
                     |entity, tick, value| {
                         let a = store
-                            .get_mut_with_tick(entity, tick)
+                            .stamp(entity.slot(), tick)
                             .ok_or_else(|| missing::<A>(entity))?;
                         let b = value.ok_or_else(|| missing::<B>(entity))?;
                         visit(entity, a, b)
@@ -795,11 +887,14 @@ impl World {
                     .get(second_index)
                     .and_then(|store| store.typed::<B>())
                     .ok_or_else(|| missing::<B>(entities[0]))?;
+                let store = store.by_slot();
                 self.archetypes.visit_cells::<true, _, _>(
                     primary_index as u32,
                     rows,
                     |entity, _, value| {
-                        let b = store.get(entity).ok_or_else(|| missing::<B>(entity))?;
+                        let b = store
+                            .get(entity.slot())
+                            .ok_or_else(|| missing::<B>(entity))?;
                         let a = value.ok_or_else(|| missing::<A>(entity))?;
                         visit(entity, a, b)
                     },

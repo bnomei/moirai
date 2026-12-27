@@ -25,6 +25,44 @@ pub(crate) struct SparseSet<T> {
     changed: Vec<u64>,
 }
 
+/// The values of a [`SparseSet`] by entity slot, for loops over many slots. Unlike the set, its
+/// slices can stay in registers. Lookups do not validate an entity's generation.
+pub(crate) struct SlotValues<'a, T> {
+    sparse: &'a [u32],
+    data: &'a [T],
+}
+
+impl<'a, T> SlotValues<'a, T> {
+    #[inline(always)]
+    pub(crate) fn get(&self, slot: u32) -> Option<&'a T> {
+        // NO_ROW is past the end of every store, so one bounds check rejects it too.
+        self.data.get(*self.sparse.get(slot as usize)? as usize)
+    }
+}
+
+/// [`SlotValues`] for writing, with the changed ticks.
+pub(crate) struct SlotCells<'a, T> {
+    sparse: &'a [u32],
+    cells: Cells<'a, T>,
+}
+
+impl<T> SlotCells<'_, T> {
+    /// The value of `slot` and its changed tick, which stays as it is.
+    #[inline(always)]
+    pub(crate) fn row(&mut self, slot: u32) -> Option<(&mut T, &mut u64)> {
+        // NO_ROW is past the end of every store, so one bounds check rejects it too.
+        self.cells.row(*self.sparse.get(slot as usize)? as usize)
+    }
+
+    /// The value of `slot`, marked changed at `tick`.
+    #[inline(always)]
+    pub(crate) fn stamp(&mut self, slot: u32, tick: ChangeTick) -> Option<&mut T> {
+        let (value, changed) = self.row(slot)?;
+        *changed = tick.raw();
+        Some(value)
+    }
+}
+
 /// Dense `(slot, value)` iterator over one [`SparseSet`].
 #[allow(dead_code)]
 pub(crate) struct SparseIter<'a, T> {
@@ -55,6 +93,18 @@ impl<T> SparseSet<T> {
     /// The dense rows: the slot of each, with its value and changed tick.
     pub(crate) fn rows_mut(&mut self) -> (&[u32], Cells<'_, T>) {
         (&self.dense, Cells::new(&mut self.data, &mut self.changed))
+    }
+
+    pub(crate) fn by_slot(&self) -> SlotValues<'_, T> {
+        let (sparse, data) = (&self.sparse, &self.data);
+        SlotValues { sparse, data }
+    }
+
+    pub(crate) fn by_slot_mut(&mut self) -> SlotCells<'_, T> {
+        SlotCells {
+            sparse: &self.sparse,
+            cells: Cells::new(&mut self.data, &mut self.changed),
+        }
     }
 
     pub fn dense_slot(&self, index: usize) -> Option<u32> {
@@ -123,12 +173,6 @@ impl<T> SparseSet<T> {
         // NO_ROW is past the end of every store, so one bounds check rejects it too.
         let index = *self.sparse.get(slot as usize)? as usize;
         Some((self.data.get_mut(index)?, &mut self.changed[index]))
-    }
-
-    pub fn get_mut_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> Option<&mut T> {
-        let (value, changed) = self.slot_mut(entity.slot())?;
-        *changed = tick.raw();
-        Some(value)
     }
 
     pub fn contains_slot(&self, entity: EntityId) -> bool {

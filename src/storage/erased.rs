@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::entity::EntityId;
-use crate::storage::sparse::SparseSet;
+use crate::storage::sparse::{SlotCells, SlotValues, SparseSet};
 use crate::storage::table::Cells;
 use crate::time::ChangeTick;
 
@@ -56,8 +56,12 @@ impl<T: 'static> TypedSparseStorage<T> {
         self.set.rows_mut()
     }
 
-    pub fn get_mut_with_tick(&mut self, entity: EntityId, tick: ChangeTick) -> Option<&mut T> {
-        self.set.get_mut_with_tick(entity, tick)
+    pub(crate) fn by_slot(&self) -> SlotValues<'_, T> {
+        self.set.by_slot()
+    }
+
+    pub(crate) fn by_slot_mut(&mut self) -> SlotCells<'_, T> {
+        self.set.by_slot_mut()
     }
 
     pub fn remove(&mut self, entity: EntityId) -> Option<T> {
@@ -460,7 +464,7 @@ mod tests {
         let tick = ChangeTick::from_raw(1);
         let typed = store.typed_mut::<i32>().expect("typed");
         typed.insert_with_tick(entity(1), 7, tick);
-        *typed.get_mut_with_tick(entity(1), tick).expect("mut") = 9;
+        *typed.by_slot_mut().stamp(1, tick).expect("mut") = 9;
         assert_eq!(typed.values().first(), Some(&9));
         assert_eq!(store.sparse_added_tick(entity(1)), Some(tick));
         assert_eq!(store.sparse_changed_tick(entity(1)), Some(tick));
@@ -519,7 +523,7 @@ mod tests {
         assert_eq!(erased.len(), 0);
         let typed = store.typed_mut::<i32>().expect("typed");
         typed.insert_with_tick(entity(6), 3, tick);
-        *typed.get_mut_with_tick(entity(6), tick).expect("mut") = 4;
+        *typed.by_slot_mut().stamp(6, tick).expect("mut") = 4;
         assert_eq!(store.sparse_changed_tick(entity(6)), Some(tick));
     }
 

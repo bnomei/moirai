@@ -34,7 +34,7 @@ pub(crate) struct TypedTableColumn<T: 'static> {
 }
 
 /// Row-aligned value and changed-tick slices shared by table and sparse query visitors.
-/// Construct with equal-length slices. Access does not stamp changes unless `stamp` is used;
+/// Access does not stamp changes unless `stamp` is used;
 /// callers of `rows`, `row`, and `get` own the query's change-detection policy.
 pub(crate) struct Cells<'a, T> {
     data: &'a mut [T],
@@ -42,7 +42,9 @@ pub(crate) struct Cells<'a, T> {
 }
 
 impl<'a, T> Cells<'a, T> {
+    /// Both slices have the same length. Cut to it, so that one bounds check covers both.
     pub(crate) fn new(data: &'a mut [T], changed: &'a mut [u64]) -> Self {
+        let changed = &mut changed[..data.len()];
         Self { data, changed }
     }
 
