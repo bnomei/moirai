@@ -25,6 +25,15 @@ impl EntityId {
         }
     }
 
+    /// Slot and generation, without the owner.
+    pub(crate) const fn packed(self) -> u64 {
+        self.packed
+    }
+
+    pub(crate) const fn from_packed(owner: u32, packed: u64) -> Self {
+        Self { owner, packed }
+    }
+
     pub(crate) const fn owner(self) -> u32 {
         self.owner
     }

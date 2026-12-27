@@ -14,6 +14,6 @@ pub use component::{ComponentAdded, ComponentRemoved};
 pub use queue::{EventReader, EventReaderStart};
 pub use registry::{EventId, EventOptions, EventRegistrationError, EventRetention};
 
-pub(crate) use component::ComponentLifecycleRegistry;
+pub(crate) use component::{ComponentLifecycleRegistry, LifecycleKind};
 pub(crate) use queue::EventStorage;
 pub(crate) use registry::EventRegistry;

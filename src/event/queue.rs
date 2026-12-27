@@ -6,24 +6,41 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::any::{Any, TypeId};
+use core::any::Any;
 use core::marker::PhantomData;
 
-use crate::event::component::{ComponentAdded, ComponentRemoved};
-use crate::event::registry::{EventId, EventRetention};
+use crate::entity::EntityId;
+use crate::event::component::{LifecycleChannel, LifecycleKind};
+use crate::event::registry::{EventId, EventRegistry, EventRetention};
 use crate::operation::StageOperation;
 use crate::world::{EventReadError, WorldError, WorldOwner};
 
-#[allow(dead_code)]
 pub(crate) struct EventStorage {
-    channels: Vec<EventChannel>,
+    channels: Vec<Channel>,
     dirty_frame_channels: [Vec<usize>; 2],
+    /// Additions and removals by component.
+    lifecycle: Vec<[LifecycleChannel; 2]>,
+    /// Lifecycle channels with notifications since the last cleanup.
+    dirty_lifecycle: Vec<(u32, LifecycleKind)>,
+}
+
+/// Source of one registered event.
+enum Channel {
+    Sent(EventChannel),
+    Lifecycle(LifecycleKind, u32),
+}
+
+/// What a channel retains: positions after `oldest_retained`, up to `active_len`.
+pub(crate) struct Span {
+    pub oldest_retained: u64,
+    pub active_len: usize,
+    pub closed: bool,
 }
 
 /// Retention and sequence state for one event channel.
 pub(crate) struct EventChannel {
     /// Allocate on first send. Frame cleanup only touches the channel metadata.
-    stored: Option<Box<Stored>>,
+    stored: Option<Box<dyn Any>>,
     active_len: usize,
     next_sequence: u64,
     oldest_retained: u64,
@@ -35,13 +52,6 @@ pub(crate) struct EventChannel {
 /// The first `active_len` entries are readable, oldest first. Recycled entries retain
 /// their payloads until overwritten or dropped with the channel.
 type Entries<E> = VecDeque<EventEntry<E>>;
-
-/// Lifecycle payload types use dedicated variants; other payload types use type erasure.
-enum Stored {
-    Added(Entries<ComponentAdded>),
-    Removed(Entries<ComponentRemoved>),
-    Other(Box<dyn Any>),
-}
 
 struct EventEntry<E> {
     sequence: u64,
@@ -82,10 +92,23 @@ fn unreadable(index: usize) -> EventReadError {
 }
 
 impl EventStorage {
-    pub fn from_retentions(retentions: impl Iterator<Item = EventRetention>) -> Self {
+    pub fn from_registry(registry: &EventRegistry) -> Self {
+        let mut lifecycle = Vec::<[LifecycleChannel; 2]>::new();
+        let channels = registry.channels().map(|channel| match channel {
+            Ok(retention) => Channel::Sent(EventChannel::new(retention)),
+            Err((kind, component)) => {
+                if lifecycle.len() <= component {
+                    lifecycle.resize_with(component + 1, Default::default);
+                }
+                lifecycle[component][kind as usize].open();
+                Channel::Lifecycle(kind, component as u32)
+            }
+        });
         Self {
-            channels: retentions.map(EventChannel::new).collect(),
+            channels: channels.collect(),
             dirty_frame_channels: Default::default(),
+            lifecycle,
+            dirty_lifecycle: Vec::new(),
         }
     }
 
@@ -94,16 +117,20 @@ impl EventStorage {
         Self {
             channels: Vec::with_capacity(capacity),
             dirty_frame_channels: Default::default(),
+            lifecycle: Vec::new(),
+            dirty_lifecycle: Vec::new(),
         }
     }
 
     #[cfg(test)]
     pub fn ensure_channel(&mut self, index: usize, retention: EventRetention) {
         while self.channels.len() <= index {
-            self.channels
-                .push(EventChannel::new(EventRetention::Manual));
+            let channel = EventChannel::new(EventRetention::Manual);
+            self.channels.push(Channel::Sent(channel));
         }
-        let channel = &mut self.channels[index];
+        let Channel::Sent(channel) = &mut self.channels[index] else {
+            panic!("a lifecycle channel keeps its retention");
+        };
         if channel.retention == retention {
             return;
         }
@@ -124,17 +151,30 @@ impl EventStorage {
 
     #[inline]
     pub fn send<E: 'static>(&mut self, index: usize, event: E) -> Result<(), WorldError> {
-        if let Some(channel) = self.admit_shared(index) {
+        if let Some(channel) = self.admit(index) {
             channel.push(event);
             return Ok(());
         }
         Err(self.refusal(index))
     }
 
-    /// Reserve one sequence number. The caller must push exactly one payload on success.
+    /// Notifies readers of a component, unless its lifecycle events are disabled.
     #[inline(always)]
-    pub(crate) fn admit(&mut self, index: usize) -> Option<&mut EventChannel> {
-        let channel = self.channels.get_mut(index)?;
+    pub(crate) fn notify(&mut self, kind: LifecycleKind, entity: EntityId, component: usize) {
+        if let Some(channels) = self.lifecycle.get_mut(component) {
+            if channels[kind as usize].notify(entity) {
+                self.dirty_lifecycle.push((component as u32, kind));
+            }
+        }
+    }
+
+    /// Reserve one sequence number. The caller must push exactly one payload on success.
+    // Avoid duplicating sequence and retention checks for every event type.
+    #[inline(never)]
+    fn admit(&mut self, index: usize) -> Option<&mut EventChannel> {
+        let Channel::Sent(channel) = self.channels.get_mut(index)? else {
+            return None;
+        };
         if channel.closed {
             return None;
         }
@@ -152,12 +192,6 @@ impl EventStorage {
         }
         channel.next_sequence = sequence;
         Some(channel)
-    }
-
-    // Avoid duplicating sequence and retention checks for every event type.
-    #[inline(never)]
-    fn admit_shared(&mut self, index: usize) -> Option<&mut EventChannel> {
-        self.admit(index)
     }
 
     #[cold]
@@ -180,26 +214,36 @@ impl EventStorage {
         let Some(channel) = self.channels.get(index) else {
             return Err(unreadable(index));
         };
-        let Some(behind) = reader.cursor.checked_sub(channel.oldest_retained) else {
-            let dropped = channel.oldest_retained - reader.cursor;
-            reader.cursor = channel.oldest_retained;
+        let span = self.span(channel);
+        let Some(behind) = reader.cursor.checked_sub(span.oldest_retained) else {
+            let dropped = span.oldest_retained - reader.cursor;
+            reader.cursor = span.oldest_retained;
             return Err(EventReadError::Lagged { dropped });
         };
-        if behind >= channel.active_len as u64 {
-            if channel.closed {
+        if behind >= span.active_len as u64 {
+            if span.closed {
                 return Err(EventReadError::ChannelClosed);
             }
             return Ok(None);
         }
+        let at = behind as usize;
+        let found = match channel {
+            Channel::Sent(channel) => channel.entries::<E>().map(|entries| {
+                let entry = entries
+                    .get(at)
+                    .expect("active event position must be present");
+                (entry.sequence, entry.payload.clone())
+            }),
+            &Channel::Lifecycle(kind, component) => {
+                let channel = &self.lifecycle[component as usize][kind as usize];
+                let event = channel.read(at, &reader.owner, component, kind);
+                event.map(|event| (reader.cursor + 1, event))
+            }
+        };
         // Covariance can widen E after the reader binds to a channel.
-        let Some(entries) = channel.entries::<E>() else {
+        let Some((sequence, event)) = found else {
             return Err(unreadable(index));
         };
-        let entry = entries
-            .get(behind as usize)
-            .expect("active event position must be present");
-        let sequence = entry.sequence;
-        let event = entry.payload.clone();
         let cached = reader
             .last_payload
             .get_or_insert_with(|| Box::new(None::<E>))
@@ -226,11 +270,16 @@ impl EventStorage {
                 .ok_or_else(|| WorldError::UnregisteredEvent {
                     name: alloc::format!("event {}", event_id.index()),
                 })?;
-        let cursor = match start {
-            EventReaderStart::OldestRetained => channel
+        let cursor = match (channel, start) {
+            (Channel::Sent(channel), EventReaderStart::OldestRetained) => channel
                 .before_first_active::<E>()
                 .unwrap_or(channel.oldest_retained),
-            EventReaderStart::FromNow => channel.next_sequence,
+            (Channel::Sent(channel), EventReaderStart::FromNow) => channel.next_sequence,
+            (Channel::Lifecycle(..), start) => {
+                let span = self.span(channel);
+                let now = start == EventReaderStart::FromNow;
+                span.oldest_retained + if now { span.active_len as u64 } else { 0 }
+            }
         };
         Ok(EventReader {
             owner,
@@ -239,6 +288,20 @@ impl EventStorage {
             last_payload: None,
             _marker: PhantomData,
         })
+    }
+
+    #[inline(always)]
+    fn span(&self, channel: &Channel) -> Span {
+        match channel {
+            Channel::Sent(channel) => Span {
+                oldest_retained: channel.oldest_retained,
+                active_len: channel.active_len,
+                closed: channel.closed,
+            },
+            &Channel::Lifecycle(kind, component) => {
+                self.lifecycle[component as usize][kind as usize].span()
+            }
+        }
     }
 
     pub fn fork_reader<E: Clone + 'static>(
@@ -282,38 +345,45 @@ impl EventStorage {
         next_sequence: u64,
         closed: bool,
     ) {
-        if let Some(channel) = self.channels.get_mut(index) {
-            if channel.active_len == 0 {
-                channel.oldest_retained = next_sequence;
+        match self.channels.get_mut(index) {
+            Some(Channel::Sent(channel)) => {
+                if channel.active_len == 0 {
+                    channel.oldest_retained = next_sequence;
+                }
+                channel.next_sequence = next_sequence;
+                channel.closed = closed;
             }
-            channel.next_sequence = next_sequence;
-            channel.closed = closed;
+            Some(&mut Channel::Lifecycle(kind, component)) => {
+                self.lifecycle[component as usize][kind as usize]
+                    .set_state_for_test(next_sequence, closed);
+            }
+            None => {}
         }
     }
 
     pub fn clear_frame(&mut self, operation: StageOperation) {
-        for index in self.dirty_frame_channels[operation as usize].drain(..) {
-            let channel = &mut self.channels[index];
-            channel.active_len = 0;
-            channel.oldest_retained = channel.next_sequence;
-            channel.queued_for_frame_clear = false;
+        let sent = &mut self.dirty_frame_channels[operation as usize];
+        for &index in sent.iter() {
+            if let Channel::Sent(channel) = &mut self.channels[index] {
+                channel.active_len = 0;
+                channel.oldest_retained = channel.next_sequence;
+                channel.queued_for_frame_clear = false;
+            }
+        }
+        sent.clear();
+        if operation == StageOperation::Update {
+            for &(component, kind) in &self.dirty_lifecycle {
+                self.lifecycle[component as usize][kind as usize].clear();
+            }
+            self.dirty_lifecycle.clear();
         }
     }
 }
 
-impl Stored {
-    #[cold]
-    #[inline(never)]
-    fn new<E: 'static>() -> Box<Self> {
-        let event = TypeId::of::<E>();
-        Box::new(if event == TypeId::of::<ComponentAdded>() {
-            Self::Added(Entries::new())
-        } else if event == TypeId::of::<ComponentRemoved>() {
-            Self::Removed(Entries::new())
-        } else {
-            Self::Other(Box::new(Entries::<E>::new()))
-        })
-    }
+#[cold]
+#[inline(never)]
+fn new_entries<E: 'static>() -> Box<dyn Any> {
+    Box::new(Entries::<E>::new())
 }
 
 impl EventChannel {
@@ -330,25 +400,19 @@ impl EventChannel {
     }
 
     fn entries<E: 'static>(&self) -> Option<&Entries<E>> {
-        match self.stored.as_deref()? {
-            Stored::Added(entries) => (entries as &dyn Any).downcast_ref(),
-            Stored::Removed(entries) => (entries as &dyn Any).downcast_ref(),
-            Stored::Other(entries) => entries.downcast_ref(),
-        }
+        self.stored.as_deref()?.downcast_ref()
     }
 
     #[inline(always)]
     fn entries_mut<E: 'static>(&mut self) -> &mut Entries<E> {
-        match &mut **self.stored.get_or_insert_with(Stored::new::<E>) {
-            Stored::Added(entries) => (entries as &mut dyn Any).downcast_mut(),
-            Stored::Removed(entries) => (entries as &mut dyn Any).downcast_mut(),
-            Stored::Other(entries) => entries.downcast_mut(),
-        }
-        .expect("a channel holds one type of event")
+        self.stored
+            .get_or_insert_with(new_entries::<E>)
+            .downcast_mut()
+            .expect("a channel holds one type of event")
     }
 
     #[inline]
-    pub(crate) fn push<E: 'static>(&mut self, payload: E) {
+    fn push<E: 'static>(&mut self, payload: E) {
         match self.retention {
             EventRetention::Bounded(capacity) => self.push_bounded(capacity, payload),
             _ => self.push_unbounded(payload),
@@ -379,7 +443,7 @@ impl EventChannel {
 
     /// Append or reuse an entry. The caller handles any retention limit.
     #[inline(always)]
-    pub(crate) fn push_unbounded<E: 'static>(&mut self, payload: E) {
+    fn push_unbounded<E: 'static>(&mut self, payload: E) {
         let (sequence, at) = (self.next_sequence, self.active_len);
         let entries = self.entries_mut::<E>();
         if let Some(entry) = entries.get_mut(at) {
@@ -455,6 +519,15 @@ mod tests {
 
     #[derive(Clone, Debug, PartialEq)]
     struct Other(u32);
+
+    impl EventStorage {
+        fn sent(&mut self, index: usize) -> &mut EventChannel {
+            match &mut self.channels[index] {
+                Channel::Sent(channel) => channel,
+                Channel::Lifecycle(..) => panic!("event {index} is not sent"),
+            }
+        }
+    }
 
     #[test]
     fn storage_send_read_fork_and_map_errors() {
@@ -568,7 +641,7 @@ mod tests {
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
         storage.send(event_id.index(), Damage(1)).expect("open");
-        storage.channels[event_id.index()].closed = true;
+        storage.sent(event_id.index()).closed = true;
         assert!(matches!(
             storage.send(event_id.index(), Damage(2)),
             Err(WorldError::EventChannelClosed)
@@ -647,7 +720,7 @@ mod tests {
 
         storage.clear_frame(StageOperation::Update);
         storage.set_channel_state_for_test(event_id.index(), 7, false);
-        assert_eq!(storage.channels[0].oldest_retained, 7);
+        assert_eq!(storage.sent(0).oldest_retained, 7);
         storage.set_channel_state_for_test(99, 8, false);
     }
 
@@ -843,7 +916,7 @@ mod tests {
         storage.send(event_id.index(), Damage(1)).expect("one");
         storage.send(event_id.index(), Damage(2)).expect("two");
         storage.send(event_id.index(), Damage(3)).expect("three");
-        let channel = &storage.channels[event_id.index()];
+        let channel = storage.sent(event_id.index());
         assert_eq!(channel.active_len, 2);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(2));
 
@@ -913,7 +986,7 @@ mod tests {
                 .expect("overflowing send");
         }
 
-        let channel = &storage.channels[event_id.index()];
+        let channel = storage.sent(event_id.index());
         assert_eq!(channel.active_len, capacity);
         assert_eq!(
             channel.entries::<Damage>().map(VecDeque::len),
@@ -1023,17 +1096,17 @@ mod tests {
         for value in 0..4 {
             storage.send(event_id.index(), Damage(value)).expect("send");
         }
-        let channel = &storage.channels[event_id.index()];
+        let channel = storage.sent(event_id.index());
         assert_eq!(channel.active_len, 4);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
 
         storage.clear_frame(StageOperation::Update);
-        let channel = &storage.channels[event_id.index()];
+        let channel = storage.sent(event_id.index());
         assert_eq!(channel.active_len, 0);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
 
         storage.send(event_id.index(), Damage(9)).expect("reuse");
-        let channel = &storage.channels[event_id.index()];
+        let channel = storage.sent(event_id.index());
         assert_eq!(channel.active_len, 1);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
         let first = channel.entries::<Damage>().and_then(VecDeque::front);

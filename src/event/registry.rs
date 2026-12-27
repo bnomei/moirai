@@ -176,8 +176,14 @@ impl EventRegistry {
         self.entries.len()
     }
 
-    pub fn retentions(&self) -> impl Iterator<Item = EventRetention> + '_ {
-        self.entries.iter().map(|entry| entry.options.retention())
+    /// Retention of each event, or the component whose lifecycle it reports.
+    pub fn channels(
+        &self,
+    ) -> impl Iterator<Item = Result<EventRetention, (LifecycleKind, usize)>> + '_ {
+        self.entries.iter().map(|entry| match entry.name {
+            EventName::Ordinary(_) => Ok(entry.options.retention()),
+            EventName::Lifecycle(kind, component) => Err((kind, component)),
+        })
     }
 
     pub fn register<E: Clone + 'static>(

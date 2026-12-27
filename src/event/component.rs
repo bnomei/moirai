@@ -6,10 +6,11 @@
 //! notifications without rolling back the structural change.
 
 use alloc::vec::Vec;
+use core::any::Any;
 
 use crate::component::ComponentId;
 use crate::entity::EntityId;
-use crate::event::queue::EventStorage;
+use crate::event::queue::Span;
 use crate::event::registry::{EventId, EventOptions, EventRegistrationError, EventRegistry};
 use crate::operation::StageOperation;
 use crate::world::WorldOwner;
@@ -36,6 +37,75 @@ pub struct ComponentRemoved {
 pub(crate) enum LifecycleKind {
     Added,
     Removed,
+}
+
+/// Entities that gained, or lost, one component since the last frame cleanup, oldest first.
+/// Their notifications share the component, and follow each other in sequence.
+#[derive(Default)]
+pub(crate) struct LifecycleChannel {
+    entities: Vec<u64>,
+    /// Sequence numbers left when the frame began; always 0 without notifications.
+    left: u64,
+    closed: bool,
+}
+
+impl LifecycleChannel {
+    pub fn open(&mut self) {
+        self.left = u64::MAX;
+    }
+
+    /// Sends a notification, unless the channel has no sequence number left.
+    /// Returns whether it is the first one of its frame.
+    #[inline(always)]
+    pub fn notify(&mut self, entity: EntityId) -> bool {
+        let sent = self.entities.len();
+        if sent as u64 == self.left {
+            self.closed = true;
+            return false;
+        }
+        self.entities.push(entity.packed());
+        sent == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.left -= self.entities.len() as u64;
+        self.entities.clear();
+    }
+
+    pub fn span(&self) -> Span {
+        Span {
+            oldest_retained: u64::MAX - self.left,
+            active_len: self.entities.len(),
+            closed: self.closed,
+        }
+    }
+
+    /// The notification at a position, if `E` is the payload type of the channel.
+    pub fn read<E: Clone + 'static>(
+        &self,
+        at: usize,
+        owner: &WorldOwner,
+        component: u32,
+        kind: LifecycleKind,
+    ) -> Option<E> {
+        let entity = EntityId::from_packed(owner.token(), self.entities[at]);
+        let component = ComponentId::new(owner.clone(), component);
+        match kind {
+            LifecycleKind::Added => cast(ComponentAdded { entity, component }),
+            LifecycleKind::Removed => cast(ComponentRemoved { entity, component }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_state_for_test(&mut self, next_sequence: u64, closed: bool) {
+        assert!(self.entities.is_empty());
+        self.left = u64::MAX - next_sequence;
+        self.closed = closed;
+    }
+}
+
+fn cast<E: Clone + 'static>(event: impl Any) -> Option<E> {
+    (&event as &dyn Any).downcast_ref().cloned()
 }
 
 pub(crate) struct ComponentLifecycleRegistry {
@@ -83,48 +153,6 @@ impl ComponentLifecycleRegistry {
         Ok(())
     }
 
-    #[inline(always)]
-    pub fn emit_added(
-        &self,
-        storage: &mut EventStorage,
-        owner: &WorldOwner,
-        entity: EntityId,
-        component_index: usize,
-    ) {
-        let Some(event_index) = self
-            .added_event_indices
-            .get(component_index)
-            .and_then(|id| *id)
-        else {
-            return;
-        };
-        let component = ComponentId::new(owner.clone(), component_index as u32);
-        if let Some(channel) = storage.admit(event_index as usize) {
-            channel.push_unbounded(ComponentAdded { entity, component });
-        }
-    }
-
-    #[inline(always)]
-    pub fn emit_removed(
-        &self,
-        storage: &mut EventStorage,
-        owner: &WorldOwner,
-        entity: EntityId,
-        component_index: usize,
-    ) {
-        let Some(event_index) = self
-            .removed_event_indices
-            .get(component_index)
-            .and_then(|id| *id)
-        else {
-            return;
-        };
-        let component = ComponentId::new(owner.clone(), component_index as u32);
-        if let Some(channel) = storage.admit(event_index as usize) {
-            channel.push_unbounded(ComponentRemoved { entity, component });
-        }
-    }
-
     pub fn added_event_id(&self, owner: &WorldOwner, component_index: usize) -> Option<EventId> {
         self.added_event_indices
             .get(component_index)
@@ -170,7 +198,9 @@ impl Default for ComponentLifecycleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::component::ComponentId;
+    use crate::event::queue::{EventReader, EventStorage};
+    use crate::event::EventReaderStart;
+    use crate::world::EventReadError;
 
     #[test]
     fn default_registry_has_no_slots() {
@@ -192,66 +222,89 @@ mod tests {
         assert_eq!(events.len(), 2);
     }
 
-    #[test]
-    fn emit_without_lifecycle_channel_is_noop() {
-        let owner = WorldOwner::new();
-        let lifecycle = ComponentLifecycleRegistry::new();
-        let mut storage = EventStorage::new(0);
-        let entity = EntityId::from_parts(0, 1);
-        lifecycle.emit_added(&mut storage, &owner, entity, 0);
-        lifecycle.emit_removed(&mut storage, &owner, entity, 0);
+    fn reader<E: Clone + 'static>(
+        storage: &EventStorage,
+        owner: &WorldOwner,
+        id: EventId,
+    ) -> EventReader<E> {
+        storage
+            .create_reader(owner.clone(), id, EventReaderStart::OldestRetained)
+            .expect("reader")
     }
 
     #[test]
-    fn register_component_opens_sparse_lifecycle_slots() {
+    fn notifying_without_a_channel_is_noop() {
+        let mut storage = EventStorage::new(0);
+        let entity = EntityId::from_parts(0, 1);
+        storage.notify(LifecycleKind::Added, entity, 0);
+        storage.notify(LifecycleKind::Removed, entity, 0);
+    }
+
+    #[test]
+    fn registered_components_notify_beside_a_gap() {
         let owner = WorldOwner::new();
         let mut registry = EventRegistry::new();
         let mut lifecycle = ComponentLifecycleRegistry::new();
         lifecycle
             .register_component(&mut registry, &owner, 4)
             .expect("register");
-        let mut storage = EventStorage::from_retentions(registry.retentions());
         assert!(lifecycle.added_event_id(&owner, 3).is_none());
         assert!(lifecycle.removed_event_id(&owner, 3).is_none());
-        let entity = EntityId::from_parts(0, 1);
-        let component = ComponentId::new(owner.clone(), 4);
         let added = lifecycle.added_event_id(&owner, 4).expect("added");
-        storage
-            .send(
-                added.index(),
-                ComponentAdded {
-                    entity,
-                    component: component.clone(),
-                },
-            )
-            .expect("send added");
+        let removed = lifecycle.removed_event_id(&owner, 4).expect("removed");
+
+        let mut storage = EventStorage::from_registry(&registry);
+        let entity = |slot| EntityId::from_owned_parts(owner.token(), slot, 7);
+        let component = ComponentId::new(owner.clone(), 4);
+        for index in [3, 4] {
+            storage.notify(LifecycleKind::Added, entity(1), index);
+            storage.notify(LifecycleKind::Removed, entity(2), index);
+        }
+        let mut added = reader(&storage, &owner, added);
+        let expected = ComponentAdded {
+            entity: entity(1),
+            component: component.clone(),
+        };
+        assert_eq!(storage.read_next(&mut added), Ok(Some(&expected)));
+        assert_eq!(storage.read_next(&mut added), Ok(None));
+        let mut wrong = reader::<ComponentAdded>(&storage, &owner, removed.clone());
+        assert!(storage.read_next(&mut wrong).is_err());
+        let mut removed = reader(&storage, &owner, removed);
+        let expected = ComponentRemoved {
+            entity: entity(2),
+            component,
+        };
+        assert_eq!(storage.read_next(&mut removed), Ok(Some(&expected)));
+        assert_eq!(storage.read_next(&mut removed), Ok(None));
     }
 
     #[test]
-    fn storage_opens_registered_lifecycle_events() {
+    fn an_exhausted_channel_closes_after_its_last_notification() {
         let owner = WorldOwner::new();
         let mut registry = EventRegistry::new();
         let mut lifecycle = ComponentLifecycleRegistry::new();
         lifecycle
             .register_component(&mut registry, &owner, 0)
             .expect("register");
-        let mut storage = EventStorage::from_retentions(registry.retentions());
-        let entity = EntityId::from_parts(0, 1);
-        let component = ComponentId::new(owner.clone(), 0);
-        let added = lifecycle.added_event_id(&owner, 0).expect("added");
-        storage
-            .send(
-                added.index(),
-                ComponentAdded {
-                    entity,
-                    component: component.clone(),
-                },
-            )
-            .expect("send added");
-        let removed = lifecycle.removed_event_id(&owner, 0).expect("removed");
-        storage
-            .send(removed.index(), ComponentRemoved { entity, component })
-            .expect("send removed");
+        let id = lifecycle.added_event_id(&owner, 0).expect("added");
+        let mut storage = EventStorage::from_registry(&registry);
+        storage.set_channel_state_for_test(id.index(), u64::MAX - 2, false);
+        let mut slow = reader::<ComponentAdded>(&storage, &owner, id.clone());
+        let mut fast = reader::<ComponentAdded>(&storage, &owner, id);
+        for slot in 0..3 {
+            assert_eq!(storage.read_next(&mut fast), Ok(None));
+            storage.notify(LifecycleKind::Added, EntityId::from_parts(slot, 1), 0);
+            if slot < 2 {
+                let event = storage.read_next(&mut fast).expect("open").expect("event");
+                assert_eq!(event.entity.slot(), slot);
+            }
+        }
+        let closed = Err(EventReadError::ChannelClosed);
+        assert_eq!(storage.read_next(&mut fast), closed);
+        storage.clear_frame(StageOperation::Update);
+        let lagged = Err(EventReadError::Lagged { dropped: 2 });
+        assert_eq!(storage.read_next(&mut slow), lagged);
+        assert_eq!(storage.read_next(&mut slow), closed);
 
         lifecycle.clear_added_event_for_test(0);
         lifecycle.clear_removed_event_for_test(0);

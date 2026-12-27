@@ -184,7 +184,7 @@ impl WorldBuilder {
             .map(|factory| factory.map_or_else(SparseStore::new_empty, |make| make()))
             .collect();
         let archetypes = ArchetypeStorage::new(self.table_factories);
-        let storage = EventStorage::from_retentions(self.event_registry.retentions());
+        let storage = EventStorage::from_registry(&self.event_registry);
         let events = WorldEvents {
             registry: self.event_registry,
             storage,

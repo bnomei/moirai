@@ -6,8 +6,10 @@
 use core::any::{type_name, TypeId};
 
 use crate::entity::EntityId;
-use crate::event::{ComponentAdded, ComponentRemoved, EventReader, EventReaderStart};
-use crate::world::{EventReadError, World, WorldError, WorldEvents};
+use crate::event::{
+    ComponentAdded, ComponentRemoved, EventReader, EventReaderStart, LifecycleKind,
+};
+use crate::world::{EventReadError, World, WorldError};
 
 impl World {
     /// Send one instance of registered event `E`.
@@ -198,10 +200,8 @@ impl World {
     #[inline(always)]
     pub(super) fn notify_component_added(&mut self, entity: EntityId, component_index: usize) {
         self.record_component_query_topology(entity, component_index);
-        let WorldEvents {
-            lifecycle, storage, ..
-        } = &mut self.events;
-        lifecycle.emit_added(storage, &self.owner, entity, component_index);
+        let kind = LifecycleKind::Added;
+        self.events.storage.notify(kind, entity, component_index);
     }
 
     pub(crate) fn emit_component_removed(&mut self, entity: EntityId, component_index: usize) {
@@ -213,10 +213,8 @@ impl World {
     #[inline(always)]
     pub(super) fn notify_component_removed(&mut self, entity: EntityId, component_index: usize) {
         self.record_component_query_topology(entity, component_index);
-        let WorldEvents {
-            lifecycle, storage, ..
-        } = &mut self.events;
-        lifecycle.emit_removed(storage, &self.owner, entity, component_index);
+        let kind = LifecycleKind::Removed;
+        self.events.storage.notify(kind, entity, component_index);
     }
 }
 
