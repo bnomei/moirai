@@ -4,7 +4,8 @@ use core::num::NonZeroU32;
 
 use crate::entity::EntityId;
 use crate::query::{
-    decode_delta_row, encode_delta_row, Query1, QueryError, QueryParams, QuerySpec, Reading,
+    decode_delta_row, encode_delta_row, KnownRows, Query1, QueryError, QueryParams, QuerySpec,
+    Reading,
 };
 use crate::world::World;
 
@@ -62,7 +63,7 @@ impl World {
         }
 
         let world = &*self;
-        let materialized = match &cached {
+        let listed = match &cached {
             Some(source) => Some(world.cached_query_entities(source, plan.fingerprint)?),
             None => None,
         };
@@ -70,12 +71,14 @@ impl World {
             .cached_plan(plan.fingerprint)
             .expect("plan was just resolved");
         let window = (since, captured_now);
+        let known = KnownRows::default();
         Ok(Reading::new(
             world,
             plan,
             window,
             params.cursor,
-            materialized,
+            listed,
+            known,
         ))
     }
 

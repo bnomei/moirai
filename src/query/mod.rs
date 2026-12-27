@@ -27,7 +27,7 @@ pub use effects::{QueryCommands, QueryEffects};
 pub(crate) use entity::{EntityRef, QueryEntities, QueryIds};
 pub use error::QueryError;
 pub use exact_id::ExactIdPolicy;
-pub(crate) use iter::Reading;
+pub(crate) use iter::{KnownRows, Reading};
 pub use iter::{Query1, Query2};
 pub(crate) use params::QueryParams;
 pub(crate) use prepared::{decode_delta_row, encode_delta_row};

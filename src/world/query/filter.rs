@@ -225,7 +225,7 @@ pub(crate) struct RowTest<'p> {
 }
 
 impl RowTest<'_> {
-    const ANY: Self = Self {
+    pub(crate) const ANY: Self = Self {
         stores: StoreTest::ANY,
         others: &[],
         covered: [u32::MAX; 2],

@@ -6,6 +6,9 @@ use moirai::world::{World, WorldBuilder};
 struct Position(i32);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct Speed(i32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Marker;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,6 +19,9 @@ fn world() -> World {
     builder
         .register_component::<Position>(ComponentOptions::sparse())
         .expect("register Position");
+    builder
+        .register_component::<Speed>(ComponentOptions::sparse())
+        .expect("register Speed");
     builder
         .register_component::<Marker>(ComponentOptions::sparse())
         .expect("register Marker");
@@ -224,6 +230,100 @@ fn membership_supports_sparse_table_query2_with_repeatable_results() {
         let mut actual = first_read;
         actual.sort_unstable_by_key(|(_, position, _)| *position);
         assert_eq!(actual, vec![(first, 1, 10), (second, 2, 20)]);
+    }
+}
+
+/// Stores filled in the same order hold a pair at one row, but ids listed for a filter do not.
+#[test]
+fn sparse_pairs_keep_their_own_values_in_every_policy_while_rows_align_and_after() {
+    let policies = [
+        QueryPolicy::Prepared,
+        QueryPolicy::Membership,
+        QueryPolicy::DeltaMembership,
+        QueryPolicy::Result,
+    ];
+    let filters = [
+        QuerySpec::new(),
+        QuerySpec::new().with::<Marker>(),
+        QuerySpec::new().without::<Marker>(),
+    ];
+    for (policy, spec) in policies
+        .iter()
+        .flat_map(|p| filters.iter().map(move |f| (*p, f)))
+    {
+        let mut world = world();
+        let entities: Vec<_> = (0..6)
+            .map(|value| {
+                let entity = world.spawn().expect("spawn");
+                world.insert(entity, Position(value)).expect("Position");
+                world.insert(entity, Speed(value * 10)).expect("Speed");
+                if value % 2 == 1 {
+                    world.insert(entity, Marker).expect("Marker");
+                }
+                entity
+            })
+            .collect();
+        let mut query = world
+            .prepare_query2::<Position, Speed>(spec.clone(), policy)
+            .expect("prepare");
+        let members = |world: &mut World| -> Vec<(i32, i32)> {
+            let mut plain = world
+                .prepare_query1::<Position>(spec.clone(), QueryPolicy::Prepared)
+                .expect("prepare positions");
+            let found: Vec<_> = plain
+                .iter(world, QueryWindow::All)
+                .expect("positions")
+                .map(|(entity, position)| (entity, position.0))
+                .collect();
+            let mut pairs: Vec<_> = found
+                .into_iter()
+                .filter_map(|(entity, position)| {
+                    let speed = world.get::<Speed>(entity).expect("live")?.0;
+                    Some((position, speed))
+                })
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        };
+
+        // Aligned, then with the last speed moved to the first row, then with fewer positions.
+        for step in 0..3 {
+            match step {
+                1 => assert!(world.remove::<Speed>(entities[0]).expect("live").is_some()),
+                2 => {
+                    for entity in &entities[2..4] {
+                        world.remove::<Position>(*entity).expect("live");
+                    }
+                }
+                _ => {}
+            }
+            let expected = members(&mut world);
+            assert!(!expected.is_empty());
+
+            let mut stepped = Vec::new();
+            for (_, position, speed) in query.iter(&mut world, QueryWindow::All).expect("read") {
+                stepped.push((position.0, speed.0));
+            }
+            let mut folded = Vec::new();
+            query
+                .iter(&mut world, QueryWindow::All)
+                .expect("read")
+                .for_each(|(_, position, speed)| folded.push((position.0, speed.0)));
+            let mut written = Vec::new();
+            query
+                .for_each_mut_mut(&mut world, QueryWindow::All, |_, position, speed| {
+                    written.push((position.0, speed.0));
+                    speed.0 += 1;
+                    Ok(())
+                })
+                .expect("write");
+            assert_eq!(folded, stepped, "{policy:?} step {step}");
+            assert_eq!(written, stepped, "{policy:?} step {step}");
+            stepped.sort_unstable();
+            assert_eq!(stepped, expected, "{policy:?} step {step}");
+            let bumped: Vec<_> = expected.iter().map(|&(p, s)| (p, s + 1)).collect();
+            assert_eq!(members(&mut world), bumped, "{policy:?} step {step}");
+        }
     }
 }
 

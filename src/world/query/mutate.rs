@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::any::{type_name, TypeId};
 
 use crate::entity::EntityId;
-use crate::query::{QueryEffects, QueryError, QueryParams, QuerySpec};
+use crate::query::{KnownRows, QueryEffects, QueryError, QueryParams, QuerySpec};
 use crate::storage::{Cells, SlotCells, SparseStore, TypedSparseStorage};
 use crate::time::ChangeTick;
 use crate::world::World;
@@ -351,17 +351,19 @@ impl World {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_each_mut_resolved<T: 'static>(
         &mut self,
         plan: &super::plan::ResolvedPlan,
         materialized: Option<&[EntityId]>,
+        known: KnownRows,
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
         f: impl FnMut(EntityId, &mut T, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         if materialized.is_none() && self.holds::<T>(plan.primary_index) {
-            if let Some(test) = self.test_in_place(plan, [plan.primary_index; 2]) {
+            if let Some(test) = self.test_in_place(plan, known, [plan.primary_index; 2]) {
                 return self.visit_rows(plan, &test, f);
             }
         }
@@ -381,6 +383,7 @@ impl World {
         second_index: usize,
         second_is_table: bool,
         materialized: Option<&[EntityId]>,
+        known: KnownRows,
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
@@ -395,9 +398,10 @@ impl World {
             && self.holds::<A>(plan.primary_index)
             && self.holds::<B>(second_index)
         {
-            if let Some(test) = self.test_in_place(plan, [plan.primary_index, second_index]) {
+            let queried = [plan.primary_index, second_index];
+            if let Some(test) = self.test_in_place(plan, known, queried) {
                 let second = (second_index, second_is_table);
-                return self.visit_row_pairs::<true, _, _>(plan, second, test, f);
+                return self.visit_row_pairs::<true, _, _>(plan, second, known, test, f);
             }
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
@@ -418,6 +422,7 @@ impl World {
         second_index: usize,
         second_is_table: bool,
         materialized: Option<&[EntityId]>,
+        known: KnownRows,
         scratch: &mut Vec<EntityId>,
         since: ChangeTick,
         captured_now: ChangeTick,
@@ -432,12 +437,13 @@ impl World {
             && self.holds::<A>(plan.primary_index)
             && self.holds::<B>(second_index)
         {
-            if let Some(test) = self.test_in_place(plan, [plan.primary_index, second_index]) {
+            let queried = [plan.primary_index, second_index];
+            if let Some(test) = self.test_in_place(plan, known, queried) {
                 let second = (second_index, second_is_table);
                 let f = |entity, a: &mut A, b: &mut B, effects: &mut QueryEffects<'_>| {
                     f(entity, a, b, effects)
                 };
-                return self.visit_row_pairs::<false, _, _>(plan, second, test, f);
+                return self.visit_row_pairs::<false, _, _>(plan, second, known, test, f);
             }
         }
         let candidates = self.prepared_candidates(plan, materialized, since, captured_now, scratch);
@@ -464,6 +470,7 @@ impl World {
     fn test_in_place<'p>(
         &self,
         plan: &'p ResolvedPlan,
+        known: KnownRows,
         queried: [usize; 2],
     ) -> Option<RowTest<'p>> {
         let tables = match plan.traversal {
@@ -474,6 +481,9 @@ impl World {
         // The row count is unknown here, but no world holds more than u32::MAX entities.
         if self.mutation_poisoned || !self.change_tick.can_advance_n(u32::MAX as usize) {
             return None;
+        }
+        if known.all_match && !plan.windowed() {
+            return Some(RowTest::ANY);
         }
         Settled::row_test(plan, queried, tables)
     }
@@ -523,6 +533,7 @@ impl World {
         &mut self,
         plan: &ResolvedPlan,
         (index_b, second_is_table): (usize, bool),
+        known: KnownRows,
         test: RowTest<'_>,
         f: impl FnMut(EntityId, &mut A, &mut B, &mut QueryEffects<'_>) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
@@ -558,8 +569,18 @@ impl World {
             }
             (false, false) => {
                 let (a, b) = split_sparse_stores_mut::<A, B>(stores, index_a, index_b)?;
-                if matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index_a)
-                {
+                let a_drives = matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index_a);
+                if known.aligned {
+                    let ((slots_a, a), (slots_b, b)) = (a.rows_mut(), b.rows_mut());
+                    let rows = slots_a.len().min(slots_b.len());
+                    debug_assert_eq!(slots_a[..rows], slots_b[..rows]);
+                    let slots = if a_drives { slots_a } else { slots_b };
+                    if test.is_any() {
+                        visitor.table::<false, _, _>(tick, slots, a, b)
+                    } else {
+                        visitor.table::<true, _, _>(tick, slots, a, b)
+                    }
+                } else if a_drives {
                     let (slots, rows) = a.rows_mut();
                     if test.is_any() {
                         visitor.rows_of_a::<false, _, _>(tick, slots, rows, b.by_slot_mut())
@@ -2046,6 +2067,7 @@ mod tests {
                 plan.primary_index,
                 plan.primary_is_table,
                 None,
+                KnownRows::default(),
                 &mut scratch,
                 ChangeTick::ZERO,
                 now,

@@ -11,12 +11,13 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
 use crate::entity::EntityId;
-use crate::query::{Query1, Query2, QueryCursor, QueryEffects, QueryError, QuerySpec, Reading};
+use crate::query::{
+    KnownRows, Query1, Query2, QueryCursor, QueryEffects, QueryError, QuerySpec, Reading,
+};
 use crate::time::ChangeTick;
 use crate::world::query::cache::QueryTopologySnapshot;
 use crate::world::query::collect::{
-    collect_query1_entities, collect_query1_entities_into, collect_query1_structural_members,
-    collect_query1_structural_members_into,
+    collect_query1_structural_members, collect_query1_structural_members_into,
 };
 use crate::world::query::filter::{
     entity_matches_structural, validate_exact_availability, validate_exact_ids, Settled,
@@ -111,14 +112,18 @@ struct Binding {
     /// Last validated topology revision; 0 forces validation on the first execution.
     caught_up_with: u64,
     materialization: Materialization,
+    /// As of the last catch-up.
+    known: KnownRows,
     mutation_scratch: Vec<EntityId>,
 }
 
-/// The second component of a pair, and the revisions of both when their driver was chosen.
+/// The second component of a pair, and the revisions of both when their driver was chosen and
+/// when the rows of their stores were compared.
 struct Second {
     index: usize,
     is_table: bool,
     driver_revisions: (u64, u64),
+    aligned_revisions: (u64, u64),
 }
 
 struct Run<'c> {
@@ -129,14 +134,34 @@ struct Run<'c> {
 
 enum Materialization {
     Prepared,
-    Membership(MaterializedSet),
+    Listed(MaterializedSet),
     DeltaMembership(DeltaSet),
-    Result(MaterializedSet),
 }
 
 struct MaterializedSet {
     topology: QueryTopologySnapshot,
     ids: Vec<EntityId>,
+}
+
+impl MaterializedSet {
+    /// Collects the matching ids, or returns whether every row of the plan's sparse driver matches.
+    /// The list would then repeat the store's rows, which keep their order until the driver's
+    /// component revision changes.
+    fn collect(&mut self, world: &World, plan: &ResolvedPlan) -> bool {
+        let mut terms = plan.terms.iter();
+        match plan.traversal {
+            TraversalSource::Sparse { component_index }
+                if terms.all(|term| term.wanted && term.index as usize == component_index) =>
+            {
+                true
+            }
+            _ => {
+                collect_query1_structural_members_into(world, plan, &mut self.ids);
+                matches!(plan.traversal, TraversalSource::Sparse { component_index }
+                    if world.query_component_population(component_index, false) == self.ids.len())
+            }
+        }
+    }
 }
 
 // Both dense lists hold at most one row per allocator slot. The allocator's
@@ -178,12 +203,12 @@ impl Materialization {
             return Err(QueryError::MovingChangeWindow);
         }
 
-        let topology = || QueryTopologySnapshot::capture(world, plan);
         Ok(match policy {
             QueryPolicy::Prepared => Self::Prepared,
-            QueryPolicy::Membership => Self::Membership(MaterializedSet {
-                topology: topology(),
-                ids: collect_query1_structural_members(world, plan),
+            // A result has no change window, so it holds the same rows as a membership.
+            QueryPolicy::Membership | QueryPolicy::Result => Self::Listed(MaterializedSet {
+                topology: QueryTopologySnapshot::capture(world, plan),
+                ids: Vec::new(),
             }),
             QueryPolicy::DeltaMembership => {
                 let ids = collect_query1_structural_members(world, plan);
@@ -197,21 +222,24 @@ impl Materialization {
                     cursor: world.register_query_delta_cursor(),
                 })
             }
-            QueryPolicy::Result => Self::Result(MaterializedSet {
-                topology: topology(),
-                ids: collect_query1_entities(world, plan, ChangeTick::ZERO, world.change_tick()),
-            }),
         })
     }
 
-    fn refresh(&mut self, world: &World, plan: &ResolvedPlan) {
+    /// Whether a structural change since the last execution can affect the rows or their driver.
+    fn is_stale(&mut self, world: &World) -> bool {
+        match self {
+            Self::Listed(set) => topology_changed(&mut set.topology, world),
+            _ => true,
+        }
+    }
+
+    /// Returns whether every row of the plan's sparse driver matches, which leaves no ids to list.
+    fn refresh(&mut self, world: &World, plan: &ResolvedPlan) -> bool {
         match self {
             Self::Prepared => {}
-            Self::Membership(set) => {
-                if topology_changed(&mut set.topology, world) {
-                    collect_query1_structural_members_into(world, plan, &mut set.ids);
-                    set.topology.refresh_typed_revisions(world);
-                }
+            Self::Listed(set) => {
+                set.topology.refresh_typed_revisions(world);
+                return set.collect(world, plan);
             }
             Self::DeltaMembership(set) => {
                 let revision = world.query_topology_revision();
@@ -233,32 +261,17 @@ impl Materialization {
                     set.topology_revision = revision;
                 }
             }
-            Self::Result(set) => {
-                if topology_changed(&mut set.topology, world) {
-                    let now = world.change_tick();
-                    collect_query1_entities_into(world, plan, ChangeTick::ZERO, now, &mut set.ids);
-                    set.topology.refresh_typed_revisions(world);
-                }
-            }
         }
+        false
     }
 
-    fn ids(&self) -> Option<&[EntityId]> {
+    /// The listed ids, unless the rows of the sparse driver stand for them.
+    fn ids(&self, known: KnownRows) -> Option<&[EntityId]> {
         match self {
             Self::Prepared => None,
-            Self::Membership(set) | Self::Result(set) => Some(&set.ids),
+            Self::Listed(set) => (!known.all_match).then_some(&set.ids),
             Self::DeltaMembership(set) => Some(&set.ids),
         }
-    }
-
-    fn validated_read_ids<'a>(&'a self, plan: &'a ResolvedPlan) -> Option<&'a [EntityId]> {
-        if let TraversalSource::Exact { ids } = &plan.traversal {
-            // Strict preflight checked every structural predicate, in caller order.
-            // The iterator borrows the world until it releases this slice.
-            return (plan.exact_id_policy == Some(crate::query::ExactIdPolicy::ErrorOnUnavailable))
-                .then(|| ids.ordered().as_ref());
-        }
-        self.ids()
     }
 }
 
@@ -363,6 +376,7 @@ impl World {
                 is_table,
                 // The smaller component set may have changed since the plan was cached.
                 driver_revisions: (u64::MAX, u64::MAX),
+                aligned_revisions: (u64::MAX, u64::MAX),
             },
             marker: PhantomData,
         })
@@ -380,9 +394,15 @@ impl Binding {
     ) -> Result<(Self, SecondComponent), QueryError> {
         let (plan, second) = world.resolve_plan(&spec, first, second)?;
         validate_exact_ids(world, &plan)?;
+        let mut materialization = Materialization::build(world, &plan, policy)?;
+        let known = KnownRows {
+            all_match: materialization.refresh(world, &plan),
+            aligned: false,
+        };
         let binding = Self {
             owner: world.owner_token(),
-            materialization: Materialization::build(world, &plan, policy)?,
+            materialization,
+            known,
             plan,
             caught_up_with: 0,
             mutation_scratch: Vec::new(),
@@ -415,11 +435,14 @@ impl Binding {
 
     #[inline(never)]
     fn catch_up(&mut self, world: &World, second: Option<&mut Second>) -> Result<(), QueryError> {
+        let stale = self.materialization.is_stale(world);
         if let Some(second) = second {
-            self.choose_driver(world, second);
+            self.compare_stores(world, second, stale);
         }
         validate_exact_availability(world, &self.plan)?;
-        self.materialization.refresh(world, &self.plan);
+        if stale {
+            self.known.all_match = self.materialization.refresh(world, &self.plan);
+        }
         self.caught_up_with = world.query_topology_revision();
         Ok(())
     }
@@ -432,30 +455,32 @@ impl Binding {
         second: Option<&mut Second>,
     ) -> Result<Reading<'w, 'c>, QueryError> {
         let run = self.start(world, window, second)?;
-        let materialized = self.read_from(world);
+        let listed = self.read_from(world);
         let window = (run.since, run.captured_now);
         Ok(Reading::new(
-            world,
-            &self.plan,
-            window,
-            run.cursor,
-            materialized,
+            world, &self.plan, window, run.cursor, listed, self.known,
         ))
     }
 
     /// Returns structurally validated ids, or refreshes the table driver's archetype list.
     #[inline(never)]
     fn read_from(&self, world: &mut World) -> Option<&[EntityId]> {
-        let materialized = self.materialization.validated_read_ids(&self.plan);
-        if let (None, TraversalSource::Table { component_index }) =
-            (materialized, &self.plan.traversal)
-        {
+        if let TraversalSource::Exact { ids } = &self.plan.traversal {
+            // Strict preflight checked every structural predicate, in caller order.
+            // The iterator borrows the world until it releases this slice.
+            let strict = Some(crate::query::ExactIdPolicy::ErrorOnUnavailable);
+            return (self.plan.exact_id_policy == strict).then(|| ids.ordered().as_ref());
+        }
+        let ids = self.materialization.ids(self.known);
+        if let (None, TraversalSource::Table { component_index }) = (ids, &self.plan.traversal) {
             world.ensure_table_archetypes(*component_index);
         }
-        materialized
+        ids
     }
 
-    fn choose_driver(&mut self, world: &World, second: &mut Second) {
+    /// Finds out which component of a pair has fewer entities, and whether their rows align.
+    /// Rows that are not `stale` also keep the driver whose order they have.
+    fn compare_stores(&mut self, world: &World, second: &mut Second, stale: bool) {
         if matches!(self.plan.traversal, TraversalSource::Exact { .. }) {
             return;
         }
@@ -464,7 +489,16 @@ impl Binding {
             world.query_component_topology_revision(self.plan.primary_index),
             world.query_component_topology_revision(second.index),
         );
-        if second.driver_revisions == revisions {
+        if second.aligned_revisions != revisions {
+            let slots = |index| world.sparse_dense_slots(index).unwrap_or_default();
+            let (a, b) = (slots(self.plan.primary_index), slots(second.index));
+            let rows = a.len().min(b.len());
+            // Entities spawned with both components keep their stores in the same order.
+            self.known.aligned =
+                !self.plan.primary_is_table && !second.is_table && a[..rows] == b[..rows];
+            second.aligned_revisions = revisions;
+        }
+        if !stale || second.driver_revisions == revisions {
             return;
         }
 
@@ -539,7 +573,8 @@ impl<T: 'static> PreparedQuery1<T> {
         let run = binding.start(world, window, None)?;
         world.for_each_mut_resolved(
             &binding.plan,
-            binding.materialization.ids(),
+            binding.materialization.ids(binding.known),
+            binding.known,
             &mut binding.mutation_scratch,
             run.since,
             run.captured_now,
@@ -620,7 +655,8 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
             &binding.plan,
             self.second.index,
             self.second.is_table,
-            binding.materialization.ids(),
+            binding.materialization.ids(binding.known),
+            binding.known,
             &mut binding.mutation_scratch,
             run.since,
             run.captured_now,
@@ -644,7 +680,8 @@ impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
             &binding.plan,
             self.second.index,
             self.second.is_table,
-            binding.materialization.ids(),
+            binding.materialization.ids(binding.known),
+            binding.known,
             &mut binding.mutation_scratch,
             run.since,
             run.captured_now,
