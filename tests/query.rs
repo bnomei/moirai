@@ -45,43 +45,55 @@ fn widened_queries_do_not_yield_previously_bound_columns() {
     type General = for<'a> fn(&'a u8);
     type Static = fn(&'static u8);
 
-    for (storage, policy) in [
-        (ComponentOptions::table(), QueryPolicy::Prepared),
-        (ComponentOptions::table(), QueryPolicy::Membership),
-        (ComponentOptions::sparse(), QueryPolicy::Membership),
+    for (storage, policy, filtered) in [
+        (ComponentOptions::table(), QueryPolicy::Prepared, false),
+        (ComponentOptions::table(), QueryPolicy::Membership, false),
+        (ComponentOptions::sparse(), QueryPolicy::Membership, false),
+        (ComponentOptions::sparse(), QueryPolicy::Membership, true),
     ] {
+        let spec = || match filtered {
+            true => QuerySpec::new().without::<Position>(),
+            false => QuerySpec::new(),
+        };
         let mut builder = WorldBuilder::new();
         builder.register_component::<General>(storage).unwrap();
         builder
             .register_component::<u8>(ComponentOptions::table())
             .unwrap();
+        builder
+            .register_component::<Position>(ComponentOptions::sparse())
+            .unwrap();
         let mut world = builder.build().unwrap();
+        let excluded = world.spawn_bundle((Position(1), 42u8)).unwrap();
+        world.insert::<General>(excluded, |_| {}).unwrap();
         for _ in 0..3 {
             let id = world.spawn().unwrap();
             world.insert::<General>(id, |_| {}).unwrap();
             world.insert(id, 42u8).unwrap();
         }
-        let mut q1 = world
-            .prepare_query1::<General>(QuerySpec::new(), policy)
-            .unwrap();
+        let mut q1 = world.prepare_query1::<General>(spec(), policy).unwrap();
         for prefix in [0, 1] {
             let mut it = q1.iter(&mut world, QueryWindow::All).unwrap();
             assert_eq!(it.by_ref().take(prefix).count(), prefix);
             let widened: moirai::Query1<'_, '_, Static> = it;
             assert_eq!(widened.count(), 0);
         }
-        let mut q2 = world
-            .prepare_query2::<u8, General>(QuerySpec::new(), policy)
-            .unwrap();
+        if policy == QueryPolicy::Membership {
+            let mut widened: moirai::PreparedQuery1<Static> =
+                world.prepare_query1::<General>(spec(), policy).unwrap();
+            for _ in 0..3 {
+                let read = widened.iter(&mut world, QueryWindow::All);
+                assert_eq!(read.unwrap().count(), 0);
+            }
+        }
+        let mut q2 = world.prepare_query2::<u8, General>(spec(), policy).unwrap();
         for prefix in [0, 1] {
             let mut it = q2.iter(&mut world, QueryWindow::All).unwrap();
             assert_eq!(it.by_ref().take(prefix).count(), prefix);
             let widened: moirai::Query2<'_, '_, u8, Static> = it;
             assert_eq!(widened.count(), 0);
         }
-        let mut q2 = world
-            .prepare_query2::<General, u8>(QuerySpec::new(), policy)
-            .unwrap();
+        let mut q2 = world.prepare_query2::<General, u8>(spec(), policy).unwrap();
         let it = q2.iter(&mut world, QueryWindow::All).unwrap();
         let widened: moirai::Query2<'_, '_, Static, u8> = it;
         assert_eq!(widened.count(), 0);

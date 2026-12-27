@@ -136,6 +136,13 @@ impl EntityAllocator {
         id.owner() == self.owner && self.live.get(id.slot() as usize) == Some(&id.generation())
     }
 
+    /// The entity that lives in a slot, if any.
+    #[inline]
+    pub(crate) fn live_id(&self, slot: u32) -> Option<EntityId> {
+        let &generation = self.live.get(slot as usize)?;
+        (generation != 0).then(|| EntityId::from_owned_parts(self.owner, slot, generation))
+    }
+
     /// Reconstructs the live handle for a slot taken from component storage.
     ///
     /// The caller must supply a populated storage slot, not an arbitrary or reserved slot.

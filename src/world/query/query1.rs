@@ -1,12 +1,7 @@
 //! Typed read-source preparation and structural delta collection.
 
-use core::num::NonZeroU32;
-
 use crate::entity::EntityId;
-use crate::query::{
-    decode_delta_row, encode_delta_row, KnownRows, Query1, QueryError, QueryParams, QuerySpec,
-    Reading,
-};
+use crate::query::{KnownRows, Query1, QueryError, QueryParams, QuerySpec, Reading};
 use crate::world::World;
 
 use super::cached_source::QueryCachedSource;
@@ -132,47 +127,23 @@ impl World {
         cursor
     }
 
-    /// A lone remaining log record is returned directly when relevant; larger batches are
-    /// deduplicated into `entities`. Only buffered rows have reverse entries to clear next time.
-    pub(crate) fn collect_query_delta_entities(
-        &self,
+    /// Slots with a change to a component of `plan` since `cursor`, oldest first and possibly
+    /// repeated. Moves the cursor to the end of the log.
+    pub(crate) fn changed_delta_slots<'a>(
+        &'a self,
         cursor: &core::cell::Cell<u64>,
-        plan: &ResolvedPlan,
-        entities: &mut alloc::vec::Vec<EntityId>,
-        reverse: &mut alloc::vec::Vec<Option<NonZeroU32>>,
-    ) -> Option<EntityId> {
-        for entity in entities.drain(..) {
-            reverse[entity.slot() as usize] = None;
-        }
+        plan: &'a ResolvedPlan,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let offset = self.query_delta_offset(cursor.replace(self.query_delta_next_sequence));
+        self.query_delta_changes
+            .range(offset..)
+            .filter(|change| plan_depends_on_component(plan, change.component_index))
+            .map(|change| change.slot)
+    }
 
-        let offset = self.query_delta_offset(cursor.get());
-        if self.query_delta_changes.len() - offset == 1 {
-            let change = self.query_delta_changes[offset];
-            cursor.set(self.query_delta_next_sequence);
-            return plan_depends_on_component(plan, change.component_index as usize)
-                .then(|| change.entity(&self.owner));
-        }
-        for &change in self.query_delta_changes.range(offset..) {
-            if !plan_depends_on_component(plan, change.component_index as usize) {
-                continue;
-            }
-
-            let entity = change.entity(&self.owner);
-            let slot = change.slot as usize;
-            if reverse.len() <= slot {
-                reverse.resize(slot + 1, None);
-            }
-            if let Some(row) = reverse[slot] {
-                // Slot reuse can put multiple generations in the retained log.
-                // Only the most recent generation can determine final membership.
-                entities[decode_delta_row(row)] = entity;
-            } else {
-                reverse[slot] = Some(encode_delta_row(entities.len()));
-                entities.push(entity);
-            }
-        }
-        cursor.set(self.query_delta_next_sequence);
-        None
+    /// The entity that lives in a slot, if any.
+    pub(crate) fn live_id(&self, slot: u32) -> Option<EntityId> {
+        self.allocator.live_id(slot)
     }
 
     pub(crate) fn query_component_population(
@@ -215,10 +186,9 @@ impl World {
     }
 }
 
-fn plan_depends_on_component(plan: &ResolvedPlan, component_index: usize) -> bool {
-    plan.terms
-        .iter()
-        .any(|term| term.index as usize == component_index)
+#[inline]
+fn plan_depends_on_component(plan: &ResolvedPlan, component_index: u32) -> bool {
+    plan.terms.iter().any(|term| term.index == component_index)
 }
 
 #[cfg(test)]
@@ -243,35 +213,6 @@ mod tests {
             .register_component::<Table>(ComponentOptions::table())
             .expect("table");
         builder.build().expect("world")
-    }
-
-    #[test]
-    fn delta_removal_keeps_its_generation_after_unrelated_slot_reuse() {
-        let mut world = world();
-        let old = world.spawn().unwrap();
-        world.insert(old, Sparse(1)).unwrap();
-        let plan = world
-            .resolve_query1_plan::<Sparse>(&QuerySpec::new())
-            .unwrap();
-        let fast = world.register_query_delta_cursor();
-        let slow = world.register_query_delta_cursor();
-        world.despawn(old).unwrap();
-        let new = world.spawn().unwrap();
-        assert_eq!(new.slot(), old.slot());
-        assert_ne!(new, old);
-
-        let mut changed = alloc::vec::Vec::new();
-        let mut reverse = alloc::vec::Vec::new();
-        assert_eq!(
-            world.collect_query_delta_entities(&fast, &plan, &mut changed, &mut reverse),
-            Some(old)
-        );
-        world.insert(new, Table(2)).unwrap();
-        assert_eq!(
-            world.collect_query_delta_entities(&slow, &plan, &mut changed, &mut reverse),
-            None
-        );
-        assert_eq!(changed.as_slice(), &[old]);
     }
 
     #[test]

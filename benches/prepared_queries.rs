@@ -437,6 +437,8 @@ fn query2_retained_adhoc_control(bencher: Bencher, count: usize) {
         });
 }
 
+// Boxing the world would add a pointer to every measured access.
+#[allow(clippy::large_enum_variant)]
 enum Query1PairedInput {
     Adhoc {
         world: moirai::World,

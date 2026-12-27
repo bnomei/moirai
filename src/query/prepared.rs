@@ -19,9 +19,7 @@ use crate::world::query::cache::QueryTopologySnapshot;
 use crate::world::query::collect::{
     collect_query1_structural_members, collect_query1_structural_members_into,
 };
-use crate::world::query::filter::{
-    entity_matches_structural, validate_exact_availability, validate_exact_ids, Settled,
-};
+use crate::world::query::filter::{validate_exact_availability, validate_exact_ids, Settled};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::query::spec::{ComponentType, SecondComponent};
 use crate::world::{World, WorldOwner};
@@ -166,12 +164,12 @@ impl MaterializedSet {
 
 // Both dense lists hold at most one row per allocator slot. The allocator's
 // checked next-slot increment means slot u32::MAX is never issued.
-pub(crate) fn encode_delta_row(index: usize) -> NonZeroU32 {
+fn encode_delta_row(index: usize) -> NonZeroU32 {
     assert!(index < u32::MAX as usize, "delta row out of range");
     NonZeroU32::new(index as u32 + 1).expect("one-based delta row")
 }
 
-pub(crate) fn decode_delta_row(row: NonZeroU32) -> usize {
+fn decode_delta_row(row: NonZeroU32) -> usize {
     (row.get() - 1) as usize
 }
 
@@ -179,8 +177,6 @@ struct DeltaSet {
     topology_revision: u64,
     ids: Vec<EntityId>,
     reverse: Vec<Option<NonZeroU32>>,
-    changed: Vec<EntityId>,
-    changed_reverse: Vec<Option<NonZeroU32>>,
     cursor: Rc<core::cell::Cell<u64>>,
 }
 
@@ -217,8 +213,6 @@ impl Materialization {
                     topology_revision: world.query_topology_revision(),
                     ids,
                     reverse,
-                    changed: Vec::new(),
-                    changed_reverse: Vec::new(),
                     cursor: world.register_query_delta_cursor(),
                 })
             }
@@ -241,26 +235,7 @@ impl Materialization {
                 set.topology.refresh_typed_revisions(world);
                 return set.collect(world, plan);
             }
-            Self::DeltaMembership(set) => {
-                let revision = world.query_topology_revision();
-                if set.topology_revision != revision {
-                    let mut settled = Settled::unvouched(world, plan);
-                    if let Some(entity) = world.collect_query_delta_entities(
-                        &set.cursor,
-                        plan,
-                        &mut set.changed,
-                        &mut set.changed_reverse,
-                    ) {
-                        update_delta_entity(set, world, plan, &mut settled, entity);
-                    } else {
-                        for index in 0..set.changed.len() {
-                            let entity = set.changed[index];
-                            update_delta_entity(set, world, plan, &mut settled, entity);
-                        }
-                    }
-                    set.topology_revision = revision;
-                }
-            }
+            Self::DeltaMembership(set) => set.refresh(world, plan),
         }
         false
     }
@@ -299,35 +274,39 @@ fn build_reverse(ids: &[EntityId]) -> Vec<Option<NonZeroU32>> {
     reverse
 }
 
-fn update_delta_entity(
-    set: &mut DeltaSet,
-    world: &World,
-    plan: &ResolvedPlan,
-    settled: &mut Settled<'_>,
-    entity: EntityId,
-) {
-    let slot = entity.slot() as usize;
-    let existing = set
-        .reverse
-        .get(slot)
-        .copied()
-        .flatten()
-        .map(decode_delta_row);
-    let matches = entity_matches_structural(world, entity, plan, settled);
-
-    if let Some(index) = existing {
-        if set.ids.get(index) == Some(&entity) && matches {
+impl DeltaSet {
+    fn refresh(&mut self, world: &World, plan: &ResolvedPlan) {
+        let revision = world.query_topology_revision();
+        if self.topology_revision == revision {
             return;
         }
-        remove_delta_index(set, index);
+        self.topology_revision = revision;
+        let mut settled = Settled::unvouched(world, plan);
+        let cursor = Rc::clone(&self.cursor);
+        // The first mention of a slot settles its membership. Repeated ones find nothing to do.
+        world
+            .changed_delta_slots(&cursor, plan)
+            .for_each(|slot| self.update(world, plan, &mut settled, slot));
     }
-    if matches {
-        if set.reverse.len() <= slot {
-            set.reverse.resize(slot + 1, None);
+
+    fn update(&mut self, world: &World, plan: &ResolvedPlan, settled: &mut Settled<'_>, slot: u32) {
+        let entity = world.live_id(slot);
+        let entity = entity.filter(|_| settled.passes(world, slot, plan));
+        let slot = slot as usize;
+        if let Some(row) = self.reverse.get(slot).copied().flatten() {
+            let index = decode_delta_row(row);
+            if entity.is_some() && self.ids.get(index).copied() == entity {
+                return;
+            }
+            remove_delta_index(self, index);
         }
-        let row = encode_delta_row(set.ids.len());
-        set.ids.push(entity);
-        set.reverse[slot] = Some(row);
+        if let Some(entity) = entity {
+            if self.reverse.len() <= slot {
+                self.reverse.resize(slot + 1, None);
+            }
+            self.reverse[slot] = Some(encode_delta_row(self.ids.len()));
+            self.ids.push(entity);
+        }
     }
 }
 
@@ -764,8 +743,6 @@ mod tests {
             topology_revision,
             ids,
             reverse,
-            changed: Vec::new(),
-            changed_reverse: Vec::new(),
             cursor,
         }
     }
@@ -784,24 +761,7 @@ mod tests {
         world.insert(second, A(2)).expect("A2");
         let third = world.spawn().expect("third");
         world.insert(third, A(3)).expect("A3");
-        let single = world.collect_query_delta_entities(
-            &state.cursor,
-            &plan,
-            &mut state.changed,
-            &mut state.changed_reverse,
-        );
-        assert_eq!(single, None);
-        let changed = state.changed.clone();
-        assert_eq!(changed, alloc::vec![second, third]);
-        for entity in changed {
-            update_delta_entity(
-                &mut state,
-                &world,
-                &plan,
-                &mut Settled::unvouched(&world, &plan),
-                entity,
-            );
-        }
+        state.refresh(&world, &plan);
         assert_eq!(state.ids, alloc::vec![first, second, third]);
         assert_eq!(
             state.reverse[second.slot() as usize].map(decode_delta_row),
@@ -809,21 +769,7 @@ mod tests {
         );
 
         world.remove::<A>(first).expect("remove");
-        let single = world.collect_query_delta_entities(
-            &state.cursor,
-            &plan,
-            &mut state.changed,
-            &mut state.changed_reverse,
-        );
-        assert_eq!(single, Some(first));
-        assert!(state.changed.is_empty());
-        update_delta_entity(
-            &mut state,
-            &world,
-            &plan,
-            &mut Settled::unvouched(&world, &plan),
-            single.unwrap(),
-        );
+        state.refresh(&world, &plan);
         assert_eq!(state.ids.len(), 2);
         assert!(state.ids.contains(&second));
         assert!(state.ids.contains(&third));
@@ -840,25 +786,8 @@ mod tests {
         let replacement = world.spawn().expect("replacement");
         assert_eq!(replacement.slot(), second.slot());
         world.insert(replacement, A(4)).expect("replacement A");
-        let single = world.collect_query_delta_entities(
-            &state.cursor,
-            &plan,
-            &mut state.changed,
-            &mut state.changed_reverse,
-        );
-        assert_eq!(single, None);
-        let changed = state.changed.clone();
-        // Changes are deduplicated by slot and retain the newest generation.
-        assert_eq!(changed, alloc::vec![replacement, third]);
-        for entity in changed {
-            update_delta_entity(
-                &mut state,
-                &world,
-                &plan,
-                &mut Settled::unvouched(&world, &plan),
-                entity,
-            );
-        }
+        // The first change of a slot decides its place, with the entity that lives there now.
+        state.refresh(&world, &plan);
         assert_eq!(state.ids, alloc::vec![third, replacement]);
         assert_eq!(
             state.reverse[third.slot() as usize].map(decode_delta_row),
@@ -979,13 +908,8 @@ mod tests {
         assert_eq!(cursor.get(), 0);
         assert_eq!(world.query_delta_sequences_for_test(), alloc::vec![0, 1]);
 
-        let mut changed = Vec::new();
-        let mut reverse = Vec::new();
-        assert_eq!(
-            world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse),
-            None
-        );
-        assert_eq!(changed, alloc::vec![entity]);
+        let changed = world.changed_delta_slots(&cursor, &plan);
+        assert_eq!(changed.collect::<Vec<_>>(), [entity.slot(); 2]);
         assert_eq!(cursor.get(), 2);
     }
 
@@ -1006,22 +930,13 @@ mod tests {
         world.remove::<A>(entity).expect("remove two");
         assert_eq!(world.query_delta_sequences_for_test(), alloc::vec![2, 3]);
 
-        let mut changed = Vec::new();
-        let mut reverse = Vec::new();
         cursor.set(0);
-        assert_eq!(
-            world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse),
-            None
-        );
-        assert_eq!(changed, alloc::vec![entity]);
+        let changed = world.changed_delta_slots(&cursor, &plan);
+        assert_eq!(changed.collect::<Vec<_>>(), [entity.slot(); 2]);
         assert_eq!(cursor.get(), 4);
 
         cursor.set(99);
-        assert_eq!(
-            world.collect_query_delta_entities(&cursor, &plan, &mut changed, &mut reverse),
-            None
-        );
-        assert!(changed.is_empty());
+        assert_eq!(world.changed_delta_slots(&cursor, &plan).count(), 0);
         assert_eq!(cursor.get(), 4);
     }
 
@@ -1389,6 +1304,34 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_slot_leaves_the_membership_of_its_old_entity() {
+        for (gains_other, gains_member) in [(false, false), (true, false), (true, true)] {
+            let mut world = world();
+            let old = world.spawn_bundle((A(1),)).expect("old");
+            let kept = world.spawn_bundle((A(2),)).expect("kept");
+            let mut query = world
+                .prepare_query1::<A>(QuerySpec::new(), QueryPolicy::DeltaMembership)
+                .expect("prepare");
+            world.despawn(old).expect("despawn");
+            let new = world.spawn().expect("new");
+            assert_eq!(new.slot(), old.slot());
+            if gains_other {
+                world.insert(new, C(3)).expect("C");
+            }
+            if gains_member {
+                world.insert(new, A(4)).expect("A");
+            }
+            let found = query.iter(&mut world, QueryWindow::All).expect("iter");
+            let found: Vec<_> = found.map(|(entity, _)| entity).collect();
+            let expected = match gains_member {
+                true => alloc::vec![kept, new],
+                false => alloc::vec![kept],
+            };
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
     fn delta_update_keeps_an_existing_matching_entity_in_place() {
         let mut world = world();
         let entity = world.spawn().expect("spawn");
@@ -1399,13 +1342,8 @@ mod tests {
         let mut state = delta_state(&mut world, &plan);
         let before = state.ids.clone();
 
-        update_delta_entity(
-            &mut state,
-            &world,
-            &plan,
-            &mut Settled::unvouched(&world, &plan),
-            entity,
-        );
+        let mut settled = Settled::unvouched(&world, &plan);
+        state.update(&world, &plan, &mut settled, entity.slot());
 
         assert_eq!(state.ids, before);
         assert_eq!(

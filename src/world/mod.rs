@@ -56,19 +56,12 @@ pub(crate) struct WorldEvents {
 /// Minimum number of logged changes between cursor scans when the log drains completely.
 const QUERY_DELTA_PRUNE_MIN: usize = 64;
 
-// The enclosing world supplies the owner, but a lagging reader needs the generation
-// of the edit, not the allocator's current generation for this slot.
+/// A component that an entity gained or lost. Readers look at the entity that lives in the slot when
+/// they catch up, because any earlier one has left their membership.
 #[derive(Clone, Copy)]
 struct QueryDeltaChange {
     slot: u32,
-    generation: u32,
     component_index: u32,
-}
-
-impl QueryDeltaChange {
-    fn entity(self, owner: &WorldOwner) -> EntityId {
-        EntityId::from_owned_parts(owner.token(), self.slot, self.generation)
-    }
 }
 
 /// Live ECS world owning entities, component storage, resources, events, and commands.
@@ -274,7 +267,6 @@ impl World {
         debug_assert!(self.owns_entity(entity));
         self.query_delta_changes.push_back(QueryDeltaChange {
             slot: entity.slot(),
-            generation: entity.generation(),
             // Table signatures and command IDs use u32. A built world's sparse
             // indices also fit: build indexes the factory vector, which is grown
             // only through a ComponentId (u32). This is not a registry length cap.
