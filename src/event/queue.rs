@@ -22,7 +22,7 @@ pub(crate) struct EventStorage {
 
 /// One event type's queue. Only [`EventStorage::admit`] hands one out for writing.
 pub(crate) struct EventChannel {
-    stored: Stored,
+    stored: Option<Stored>,
     active_len: usize,
     next_sequence: u64,
     oldest_retained: u64,
@@ -38,7 +38,6 @@ type Entries<E> = VecDeque<EventEntry<E>>;
 /// The [`Entries`] of a channel's event type, from its first event on. Structural changes send most
 /// events, so those types are known without a downcast.
 enum Stored {
-    Nothing,
     Added(Entries<ComponentAdded>),
     Removed(Entries<ComponentRemoved>),
     Other(Box<dyn Any>),
@@ -321,7 +320,7 @@ impl Stored {
 impl EventChannel {
     fn new(retention: EventRetention) -> Self {
         Self {
-            stored: Stored::Nothing,
+            stored: None,
             active_len: 0,
             next_sequence: 0,
             oldest_retained: 0,
@@ -333,8 +332,7 @@ impl EventChannel {
 
     fn entries<E: 'static>(&self) -> Option<&Entries<E>> {
         // Each arm knows its type, so only `Other` has to ask for it.
-        match &self.stored {
-            Stored::Nothing => None,
+        match self.stored.as_ref()? {
             Stored::Added(entries) => (entries as &dyn Any).downcast_ref(),
             Stored::Removed(entries) => (entries as &dyn Any).downcast_ref(),
             Stored::Other(entries) => entries.downcast_ref(),
@@ -343,11 +341,7 @@ impl EventChannel {
 
     #[inline(always)]
     fn entries_mut<E: 'static>(&mut self) -> &mut Entries<E> {
-        if matches!(self.stored, Stored::Nothing) {
-            self.stored = Stored::new::<E>();
-        }
-        match &mut self.stored {
-            Stored::Nothing => None,
+        match self.stored.get_or_insert_with(Stored::new::<E>) {
             Stored::Added(entries) => (entries as &mut dyn Any).downcast_mut(),
             Stored::Removed(entries) => (entries as &mut dyn Any).downcast_mut(),
             Stored::Other(entries) => entries.downcast_mut(),

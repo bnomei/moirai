@@ -260,10 +260,9 @@ impl ResourceStore {
     pub fn get<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
         let type_id = TypeId::of::<R>();
         // The downcast proves the type, so finding the slot leaves that comparison out.
-        if let Some(entry) = self.likely(type_id) {
-            if let Some(value) = entry.value.downcast_ref() {
-                return Ok(Some(value));
-            }
+        let found = self.likely(type_id);
+        if let Some(value) = found.and_then(|entry| entry.value.downcast_ref()) {
+            return Ok(Some(value));
         }
         self.slots.absent(type_id, type_name::<R>()).map(|()| None)
     }
@@ -276,14 +275,14 @@ impl ResourceStore {
     ) -> Result<Option<&mut R>, WorldError> {
         let type_id = TypeId::of::<R>();
         if !*poisoned {
-            if let Some(entry) = likely_mut(&self.slots, &mut self.entries, type_id) {
-                if let Some(value) = entry.value.downcast_mut() {
-                    if let Ok(tick) = last.issue() {
-                        entry.changed = tick;
-                        return Ok(Some(value));
-                    }
-                    *poisoned = true;
+            let found = likely_mut(&self.slots, &mut self.entries, type_id)
+                .and_then(|entry| Some((entry.value.downcast_mut()?, &mut entry.changed)));
+            if let Some((value, changed)) = found {
+                if let Ok(tick) = last.issue() {
+                    *changed = tick;
+                    return Ok(Some(value));
                 }
+                *poisoned = true;
             }
         }
         // One call for every refusal keeps typed callers small.

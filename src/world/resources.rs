@@ -181,4 +181,18 @@ mod tests {
         assert!(!store.is_present_at(index));
         drop(other);
     }
+
+    #[test]
+    fn resource_mut_stays_refused_once_ticks_ran_out() {
+        let mut builder = WorldBuilder::new();
+        builder.insert_resource(Primary);
+        let mut world = builder.build().expect("world");
+        world.set_change_tick_for_test(ChangeTick::from_raw(u64::MAX));
+        for _ in 0..2 {
+            assert!(matches!(
+                world.resource_mut::<Primary>(),
+                Err(WorldError::ChangeTickExhausted)
+            ));
+        }
+    }
 }

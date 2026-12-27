@@ -81,3 +81,31 @@ fn stale_and_unregistered_targets_do_not_change_storage() {
     assert_eq!(world.remove::<u8>(live), Err(unregistered));
     assert_eq!(world.len_sparse::<Health>().expect("len after"), before);
 }
+
+#[test]
+fn len_sparse_refuses_components_without_a_sparse_value() {
+    struct InTable;
+    struct Marked;
+    struct Unknown;
+
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<InTable>(ComponentOptions::table())
+        .expect("table");
+    builder
+        .register_component::<Marked>(ComponentOptions::tag())
+        .expect("tag");
+    let world = builder.build().expect("world");
+    assert!(matches!(
+        world.len_sparse::<InTable>(),
+        Err(WorldError::WrongStorageKind { .. })
+    ));
+    assert!(matches!(
+        world.len_sparse::<Marked>(),
+        Err(WorldError::WrongStorageKind { .. })
+    ));
+    assert!(matches!(
+        world.len_sparse::<Unknown>(),
+        Err(WorldError::UnregisteredComponent { .. })
+    ));
+}

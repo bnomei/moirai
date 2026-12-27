@@ -503,3 +503,10 @@ fn name_conflict_detects_matching_name_with_different_layout() {
         .expect_err("layout");
     assert!(matches!(err, RegistrationError::NameConflict { .. }));
 }
+
+#[test]
+fn directory_without_memory_stays_empty_and_finds_nothing() {
+    let directory = TypeDirectory::filled(usize::MAX, core::iter::empty());
+    assert!(directory.0.is_empty());
+    assert_eq!(directory.likely(TypeId::of::<u8>()), None);
+}

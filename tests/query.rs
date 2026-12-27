@@ -1641,8 +1641,9 @@ fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing
     }
 
     let (sparse, table) = (ComponentOptions::sparse, ComponentOptions::table);
-    for case in 0..48 {
-        let end = [End::Through, End::Fails, End::Panics][case / 16];
+    for case in 0..96 {
+        let filtered = case >= 48;
+        let end = [End::Through, End::Fails, End::Panics][case % 48 / 16];
         let (second_drives, mutate_second) = (case & 4 != 0, case & 8 != 0);
         let mut builder = WorldBuilder::new();
         let first = if case & 1 == 0 { sparse() } else { table() };
@@ -1651,8 +1652,12 @@ fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing
         builder.register_component::<Velocity>(second).unwrap();
         // A third column spreads the matching rows over two archetypes.
         builder.register_component::<TablePos>(table()).unwrap();
+        builder
+            .register_component::<Player>(ComponentOptions::tag())
+            .unwrap();
         let mut world = builder.build().unwrap();
-        let ids: Vec<_> = (0..24)
+        // The driver has more than two groups of 32 rows, which filters are tested in.
+        let ids: Vec<_> = (0..180)
             .map(|i| {
                 let id = world.spawn().unwrap();
                 // The smaller population drives, and half of its rows lack the other component.
@@ -1671,11 +1676,19 @@ fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing
                 if i % 5 == 0 {
                     world.insert(id, TablePos(i)).unwrap();
                 }
+                if i % 3 == 0 {
+                    world.insert(id, Player).unwrap();
+                }
                 id
             })
             .collect();
+        let spec = if filtered {
+            QuerySpec::new().without_tag::<Player>()
+        } else {
+            QuerySpec::new()
+        };
         let mut query = world
-            .prepare_query2::<Position, Velocity>(QuerySpec::new(), QueryPolicy::Prepared)
+            .prepare_query2::<Position, Velocity>(spec, QueryPolicy::Prepared)
             .unwrap();
 
         let before = world.change_tick();
@@ -1706,7 +1719,10 @@ fn query2_mutation_visits_and_stamps_only_matching_rows_in_every_storage_pairing
         let ticks = world.change_tick().raw() - before.raw();
         assert_eq!(ticks, visited.len() as u64, "case {case}");
         visited.sort();
-        let matching = [2, 6, 10, 14, 18, 22].map(|i: usize| ids[i]);
+        let matching: Vec<_> = (0..180)
+            .filter(|i| i % 4 == 2 && !(filtered && i % 3 == 0))
+            .map(|i| ids[i])
+            .collect();
         if end == End::Through {
             assert_eq!(visited, matching, "case {case}");
         }

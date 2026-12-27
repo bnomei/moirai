@@ -479,3 +479,31 @@ fn table_remove_one_component_repairs_sibling_entity_row() {
         Some(20)
     );
 }
+
+#[test]
+fn repeated_tag_changes_announce_nothing() {
+    struct Marked;
+
+    let mut builder = WorldBuilder::new();
+    let tag = builder
+        .register_component::<Marked>(ComponentOptions::tag())
+        .expect("tag");
+    let mut world = builder.build().expect("world");
+    let entity = world.spawn().expect("spawn");
+    let start = moirai::EventReaderStart::OldestRetained;
+    let mut added = world.on_add_reader::<Marked>(start).expect("added");
+    let mut removed = world.on_remove_reader::<Marked>(start).expect("removed");
+
+    assert!(!world.remove_tag(entity, &tag).expect("absent"));
+    assert!(world.remove::<Marked>(entity).expect("absent").is_none());
+    assert!(world.add_tag(entity, &tag).expect("new"));
+    assert!(!world.add_tag(entity, &tag).expect("present"));
+    assert!(world.insert(entity, Marked).expect("present").is_none());
+    let mut commands = world.commands().expect("commands");
+    commands.insert(entity, Marked).expect("queued");
+    world.flush().expect("flush");
+
+    assert!(world.read_event(&mut removed).expect("read").is_none());
+    assert!(world.read_event(&mut added).expect("read").is_some());
+    assert!(world.read_event(&mut added).expect("read").is_none());
+}

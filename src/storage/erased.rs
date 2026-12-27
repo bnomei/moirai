@@ -70,10 +70,6 @@ impl<T: 'static> TypedSparseStorage<T> {
         self.set.remove(entity)
     }
 
-    pub fn len(&self) -> usize {
-        self.set.len()
-    }
-
     pub(crate) fn values(&self) -> &[T] {
         self.set.values()
     }
@@ -185,50 +181,11 @@ impl TagSparseStorage {
     pub fn dense_slots(&self) -> &[u32] {
         self.set.as_deref().map_or(&[], SparseSet::dense_slots)
     }
-}
 
-impl ErasedSparseStorage for TagSparseStorage {
-    fn remove_entity(&mut self, entity: EntityId) {
-        self.remove(entity);
-    }
-
-    fn contains_entity(&self, entity: EntityId) -> bool {
-        self.contains(entity)
-    }
-
-    fn len(&self) -> usize {
-        TagSparseStorage::len(self)
-    }
-
-    fn added_tick(&self, entity: EntityId) -> Option<ChangeTick> {
-        TagSparseStorage::added_tick(self, entity)
-    }
-
-    fn changed_tick(&self, entity: EntityId) -> Option<ChangeTick> {
-        TagSparseStorage::changed_tick(self, entity)
-    }
-
-    fn dense_slots(&self) -> &[u32] {
-        TagSparseStorage::dense_slots(self)
-    }
-
-    fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
+    pub fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
         self.set
             .as_deref()
             .map_or((&[], &[]), |set| set.ticks(added))
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn parts(&mut self) -> (&mut Rows, &mut dyn Any) {
-        let (rows, values) = self.set.get_or_insert_with(Box::default).parts();
-        (rows, values)
     }
 }
 
@@ -405,7 +362,7 @@ impl SparseStore {
 
     pub fn remove_entity(&mut self, entity: EntityId) {
         match self {
-            Self::Tag(store) => store.remove_entity(entity),
+            Self::Tag(store) => drop(store.remove(entity)),
             Self::Erased(store) => store.remove_entity(entity),
             Self::Empty => {}
         }
@@ -539,22 +496,6 @@ mod tests {
     }
 
     #[test]
-    fn tag_sparse_storage_implements_erased_trait() {
-        let mut tag = TagSparseStorage::new();
-        let tick = ChangeTick::from_raw(4);
-        assert!(tag.insert_with_tick(entity(5), tick));
-        let erased: &mut dyn ErasedSparseStorage = &mut tag;
-        assert!(erased.contains_entity(entity(5)));
-        assert_eq!(erased.len(), 1);
-        assert_eq!(erased.added_tick(entity(5)), Some(tick));
-        assert_eq!(erased.changed_tick(entity(5)), Some(tick));
-        assert_eq!(erased.dense_slots(), &[5]);
-        assert!(erased.as_any().is::<TagSparseStorage>());
-        erased.remove_entity(entity(5));
-        assert_eq!(erased.len(), 0);
-    }
-
-    #[test]
     fn typed_store_exposes_erased_mut_and_changed_tick() {
         let mut store = SparseStore::new_typed::<i32>();
         let tick = ChangeTick::from_raw(5);
@@ -579,13 +520,6 @@ mod tests {
     fn typed_store_tag_mut_returns_none() {
         let mut store = SparseStore::new_typed::<i32>();
         assert!(store.tag_mut().is_none());
-    }
-
-    #[test]
-    fn tag_sparse_as_any_mut_round_trip() {
-        let mut tag = TagSparseStorage::new();
-        let erased: &mut dyn ErasedSparseStorage = &mut tag;
-        assert!(erased.as_any_mut().is::<TagSparseStorage>());
     }
 
     #[test]
