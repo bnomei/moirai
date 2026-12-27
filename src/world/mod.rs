@@ -42,7 +42,7 @@ use crate::component::{ComponentEntry, ComponentId, ComponentRegistry, StorageKi
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
 use crate::resource::ResourceStore;
-use crate::storage::{ArchetypeStorage, SparseStore, StoreSet, TypedSparseStorage};
+use crate::storage::{ArchetypeStorage, SparseStore, TypedSparseStorage};
 use crate::time::{ChangeTick, ChangeTickError, WorldTick};
 
 use self::guard::RunGuard;
@@ -170,7 +170,7 @@ impl World {
                 registry.directory().clone(),
             ),
             owner,
-            allocator: EntityAllocator::with_owner(owner_token),
+            allocator: EntityAllocator::with_owner(owner_token, component_count),
             registry,
             sparse_stores,
             archetypes,
@@ -788,11 +788,16 @@ impl World {
     /// Stops before a repeated component. Replacing its value can run a destructor, which must
     /// find every row complete.
     fn place_spawned(&mut self, entity: EntityId, next: &[CommandOp]) {
-        let (registry, mut added) = (&self.registry, StoreSet::EMPTY);
+        let (registry, mut added) = (&self.registry, 0usize);
         let path = next
             .iter()
             .map_while(|op| op.component_added_to(entity))
-            .take_while(|&index| added.insert_absent(index as usize))
+            .take_while(|&index| {
+                // Components past the last bit share it, which only ends the path early.
+                let before = added;
+                added |= 1 << index.min(usize::BITS - 1);
+                added != before
+            })
             .filter(|&index| registry.entry_is_table(index as usize));
         self.archetypes.place(entity, path);
     }
@@ -1004,7 +1009,6 @@ impl World {
     }
 
     /// Removes storage rows before the caller frees the entity's allocator slot.
-    /// The shared sparse-store bit may be stale, so removal must tolerate absent rows.
     /// Unless suppressed for bundle rollback, notifications precede all drops. A sparse
     /// destructor panic stops subsequent stores, whereas archetype removal finishes its
     /// remaining columns with a drop guard.
@@ -1012,13 +1016,11 @@ impl World {
         if !self.lifecycle_events_suppressed {
             self.visit_component_indices(entity, Self::notify_component_removed)?;
         }
-        for index in self
-            .allocator
-            .stores(entity)
-            .indices(self.sparse_stores.len())
-        {
-            self.allocator.forget_store(entity, index);
-            self.sparse_stores[index].remove_entity(entity);
+        for word in 0..self.allocator.stores().words() {
+            for index in self.allocator.stores().indices(entity.slot(), word) {
+                self.allocator.forget_store(entity, index);
+                self.sparse_stores[index].remove_entity(entity);
+            }
         }
         debug_assert!(!self
             .sparse_stores
@@ -1029,15 +1031,13 @@ impl World {
     }
 
     // Lifecycle emission updates event channels and query revisions, never membership.
-    // Only present rows emit, and only the shared store bit leaves that open.
     fn visit_component_indices(
         &mut self,
         entity: EntityId,
         mut emit: impl FnMut(&mut Self, EntityId, usize) -> Result<(), WorldError>,
     ) -> Result<(), WorldError> {
-        let stores = self.allocator.stores(entity);
-        for index in stores.indices(self.sparse_stores.len()) {
-            if index < StoreSet::SHARED || self.sparse_stores[index].contains_entity(entity) {
+        for word in 0..self.allocator.stores().words() {
+            for index in self.allocator.stores().indices(entity.slot(), word) {
                 emit(self, entity, index)?;
             }
         }

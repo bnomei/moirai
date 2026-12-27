@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use crate::entity::EntityId;
+use crate::storage::StoreFilter;
 use crate::time::ChangeTick;
 use crate::world::World;
 
@@ -65,7 +66,7 @@ fn collect_rows(
     let window = window.filter(|_| plan.windowed());
     match &plan.traversal {
         TraversalSource::All => {
-            let mut settled = Settled::unvouched(plan);
+            let mut settled = Settled::unvouched(world, plan);
             out.extend(
                 world
                     .entity_ids()
@@ -74,18 +75,19 @@ fn collect_rows(
         }
         &TraversalSource::Sparse { component_index } => {
             if let Some(slots) = world.sparse_dense_slots(component_index) {
-                let open = Settled::open(plan, [component_index; 2], false, window.is_some());
+                let open =
+                    Settled::open(world, plan, [component_index; 2], false, window.is_some());
                 collect_run(world, plan, None, slots, open, window, out);
             }
         }
         &TraversalSource::Table { component_index } => {
-            let open = Settled::open(plan, [component_index; 2], true, window.is_some());
+            let open = Settled::open(world, plan, [component_index; 2], true, window.is_some());
             for (archetype, slots) in world.archetypes.runs(&plan.terms) {
                 collect_run(world, plan, Some(archetype), slots, open, window, out);
             }
         }
         TraversalSource::Exact { ids } => {
-            let mut settled = Settled::unvouched(plan);
+            let mut settled = Settled::unvouched(world, plan);
             out.extend(ids.ordered().iter().copied().filter(|&entity| {
                 entity_matches_structural(world, entity, plan, &mut settled)
                     && window.map_or(true, |(since, captured_now)| {
@@ -102,10 +104,11 @@ fn collect_run(
     plan: &ResolvedPlan,
     archetype: Option<usize>,
     slots: &[u32],
-    mut open: Option<Settled>,
+    mut open: Option<Settled<'_>>,
     window: Option<Window>,
     out: &mut Vec<EntityId>,
 ) {
+    let entity = world.allocator.row_entities();
     if let Some(window) = &window {
         let rows = Rows::Slots(slots);
         let ticks = world.window_ticks(plan, rows, archetype);
@@ -116,7 +119,7 @@ fn collect_run(
                     .as_mut()
                     .map_or(true, |settled| settled.passes(world, slot, plan))
                 {
-                    out.push(world.allocator.row_entity(slot));
+                    out.push(entity(slot));
                 }
                 row = world.next_in_window(ticks, rows, row + 1, window);
             }
@@ -124,25 +127,51 @@ fn collect_run(
         }
     }
     let Some(mut settled) = open else {
-        return out.extend(slots.iter().map(|&slot| world.allocator.row_entity(slot)));
+        return out.extend(slots.iter().map(|&slot| entity(slot)));
     };
-    if let (Some(stores), None) = (settled.only_stores(), window) {
-        for &slot in slots {
-            if stores.passes(world.allocator.slot_stores(slot)) {
-                out.push(world.allocator.row_entity(slot));
-            }
-        }
-        return;
+    if let (Some(stores), None) = (settled.mask(), window) {
+        return if settled.tables_open() {
+            collect_admitted(world, plan, slots, settled, out)
+        } else {
+            collect_masked(world, slots, stores, out)
+        };
     }
     for &slot in slots {
         // Rows without a match never have their entity put together.
         if settled.passes(world, slot, plan) {
-            let entity = world.allocator.row_entity(slot);
+            let entity = entity(slot);
             if window.map_or(true, |(since, captured_now)| {
                 entity_matches_temporal(world, entity, plan, since, captured_now)
             }) {
                 out.push(entity);
             }
+        }
+    }
+}
+
+/// The common loops of [`collect_run`], in functions of their own to keep more of what each row
+/// needs in registers.
+#[inline(never)]
+fn collect_masked(world: &World, slots: &[u32], stores: StoreFilter<'_>, out: &mut Vec<EntityId>) {
+    let entity = world.allocator.row_entities();
+    for &slot in slots {
+        if stores.passes(slot) {
+            out.push(entity(slot));
+        }
+    }
+}
+
+#[inline(never)]
+fn collect_admitted(
+    world: &World,
+    plan: &ResolvedPlan,
+    slots: &[u32],
+    mut settled: Settled<'_>,
+    out: &mut Vec<EntityId>,
+) {
+    for &slot in slots {
+        if settled.passes(world, slot, plan) {
+            out.push(world.allocator.row_entity(slot));
         }
     }
 }

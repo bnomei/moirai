@@ -26,7 +26,7 @@ impl World {
                 .to_vec()
         } else if let Some(cache) = params.membership_cache {
             let mut ids = self.refresh_membership_cache(cache, &plan)?.to_vec();
-            let mut settled = Settled::unvouched(&plan);
+            let mut settled = Settled::unvouched(self, &plan);
             ids.retain(|&entity| {
                 entity_matches(self, entity, &plan, &mut settled, since, captured_now)
             });

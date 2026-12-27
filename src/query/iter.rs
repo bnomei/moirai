@@ -181,7 +181,7 @@ impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) 
 /// The tests left for each candidate, and the ticks that can rule out rows of the current run first.
 /// Kept together so that a walk with nothing to test does not have to fill them in.
 struct Open<'w> {
-    settled: Settled,
+    settled: Settled<'w>,
     /// Whether a row inside the change window matches.
     only_window: bool,
     ticks: WindowTicks<'w>,
@@ -275,7 +275,7 @@ impl<'w, 'c> Reading<'w, 'c> {
             let open = if empty {
                 None
             } else {
-                Settled::open(plan, covered, tables, true)
+                Settled::open(world, plan, covered, tables, true)
             };
             (rows, open, empty)
         };

@@ -4,6 +4,7 @@
 //! [`ErasedSparseStorage`] exposes dense slots and change-detection metadata without `T`.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::entity::EntityId;
@@ -215,70 +216,105 @@ impl ErasedSparseStorage for TagSparseStorage {
     }
 }
 
-/// Sparse stores, including tags, that hold a row for one entity slot.
-/// Low indices have individual bits, which match store membership exactly: every insertion and
-/// removal is recorded. All indices at or above the final bit share that bit, which stays set
-/// until the slot is recycled and names stores that may hold a row.
-#[derive(Clone, Copy)]
-pub(crate) struct StoreSet(usize);
+/// The sparse stores, including tags, that hold a row for each entity slot, with a bit per store.
+/// Every insertion and removal is recorded, so a bit is as good as a look into its store.
+///
+/// A word covers `usize::BITS` components. Each word has its own column, so that a filter only
+/// reads what it tests. A column ends at some point after the last slot with a row.
+pub(crate) struct StoreBits(Box<[Vec<usize>]>);
 
-impl StoreSet {
-    pub const EMPTY: Self = Self(0);
-    pub const SHARED: usize = usize::BITS as usize - 1;
-
-    pub fn insert(&mut self, index: usize) {
-        self.0 |= 1 << index.min(Self::SHARED);
+impl StoreBits {
+    pub fn new(components: usize) -> Self {
+        let words = components.div_ceil(usize::BITS as usize);
+        Self((0..words).map(|_| Vec::new()).collect())
     }
 
-    /// Adds a store and returns whether it was absent for certain.
-    pub fn insert_absent(&mut self, index: usize) -> bool {
-        let before = self.0;
-        self.insert(index);
-        self.0 != before
+    /// The word of a component, and its bit in there.
+    #[inline(always)]
+    pub fn place(index: usize) -> (usize, usize) {
+        let bits = usize::BITS as usize;
+        (index / bits, 1 << (index % bits))
     }
 
-    /// Records a removal. The shared bit stays, as other stores may rely on it.
-    pub fn remove(&mut self, index: usize) {
-        if index < Self::SHARED {
-            self.0 &= !(1 << index);
+    #[inline]
+    pub fn insert(&mut self, slot: u32, index: usize) {
+        let (word, bit) = Self::place(index);
+        let column = &mut self.0[word];
+        match column.get_mut(slot as usize) {
+            Some(stores) => *stores |= bit,
+            None => grow_with(column, slot as usize, bit),
         }
     }
 
-    /// Candidate indices below the store count `len`, in ascending order, without duplicates.
-    pub fn indices(self, len: usize) -> impl Iterator<Item = usize> {
-        let (mut rest, mut shared) = (self.0, Self::SHARED);
+    #[inline]
+    pub fn remove(&mut self, slot: u32, index: usize) {
+        let (word, bit) = Self::place(index);
+        if let Some(stores) = self.0[word].get_mut(slot as usize) {
+            *stores &= !bit;
+        }
+    }
+
+    pub fn contains(&self, slot: u32, index: usize) -> bool {
+        let (word, bit) = Self::place(index);
+        stores_at(&self.0[word], slot) & bit != 0
+    }
+
+    pub fn words(&self) -> usize {
+        self.0.len()
+    }
+
+    /// One word of every slot.
+    pub fn column(&self, word: usize) -> &[usize] {
+        &self.0[word]
+    }
+
+    /// The stores of one word that hold a row for `slot`, in ascending order.
+    pub fn indices(&self, slot: u32, word: usize) -> impl Iterator<Item = usize> {
+        let mut rest = stores_at(&self.0[word], slot);
         core::iter::from_fn(move || {
-            let index = rest.trailing_zeros() as usize;
-            if index < Self::SHARED {
-                rest &= rest - 1;
-                return Some(index);
-            }
-            // Only the shared bit can be left. It names every index from its own on.
-            let index = shared;
-            shared += 1;
-            (rest != 0 && index < len).then_some(index)
+            let bit = rest.trailing_zeros();
+            rest &= rest.wrapping_sub(1);
+            (bit < usize::BITS).then_some(word * usize::BITS as usize + bit as usize)
         })
     }
 }
 
-/// Sparse membership that a query requires or excludes, tested with one comparison per entity.
+#[inline(always)]
+fn stores_at(column: &[usize], slot: u32) -> usize {
+    column.get(slot as usize).map_or(0, |&stores| stores)
+}
+
+#[cold]
+#[inline(never)]
+fn grow_with(column: &mut Vec<usize>, slot: usize, stores: usize) {
+    column.resize(slot + 1, 0);
+    column[slot] = stores;
+    // The next slots tend to follow, so they take what was allocated.
+    column.resize(column.capacity(), 0);
+}
+
+/// Sparse stores that a query requires or excludes, tested with one comparison per entity.
 #[derive(Clone, Copy)]
-pub(crate) struct StoreFilter {
+pub(crate) struct StoreFilter<'w> {
+    column: &'w [usize],
     mask: usize,
     wanted: usize,
 }
 
-impl StoreFilter {
-    pub const ANY: Self = Self { mask: 0, wanted: 0 };
+impl<'w> StoreFilter<'w> {
+    pub const ANY: Self = Self {
+        column: &[],
+        mask: 0,
+        wanted: 0,
+    };
 
-    /// Adds one store. Returns `false` when it has no bit of its own to test.
-    pub fn add(&mut self, index: usize, wanted: bool) -> bool {
-        if index >= StoreSet::SHARED {
-            return false;
+    /// Tests the `mask` bits of the word that `column` holds for every slot.
+    pub fn new(column: &'w [usize], mask: usize, wanted: usize) -> Self {
+        Self {
+            column,
+            mask,
+            wanted,
         }
-        self.mask |= 1 << index;
-        self.wanted |= usize::from(wanted) << index;
-        true
     }
 
     #[inline(always)]
@@ -287,8 +323,8 @@ impl StoreFilter {
     }
 
     #[inline(always)]
-    pub fn passes(self, stores: StoreSet) -> bool {
-        stores.0 & self.mask == self.wanted
+    pub fn passes(&self, slot: u32) -> bool {
+        stores_at(self.column, slot) & self.mask == self.wanted
     }
 }
 

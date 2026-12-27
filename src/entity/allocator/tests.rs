@@ -92,8 +92,8 @@ fn deterministic_initial_allocation_order() {
 
 #[rstest]
 fn owner_token_rejects_identical_slot_generation_from_another_allocator() {
-    let mut a = EntityAllocator::with_owner(11);
-    let mut b = EntityAllocator::with_owner(12);
+    let mut a = EntityAllocator::with_owner(11, 0);
+    let mut b = EntityAllocator::with_owner(12, 0);
     let local = a.alloc();
     let foreign = b.alloc();
     assert_eq!(local.slot(), foreign.slot());

@@ -216,7 +216,7 @@ impl Materialization {
             Self::DeltaMembership(set) => {
                 let revision = world.query_topology_revision();
                 if set.topology_revision != revision {
-                    let mut settled = Settled::unvouched(plan);
+                    let mut settled = Settled::unvouched(world, plan);
                     if let Some(entity) = world.collect_query_delta_entities(
                         &set.cursor,
                         plan,
@@ -290,7 +290,7 @@ fn update_delta_entity(
     set: &mut DeltaSet,
     world: &World,
     plan: &ResolvedPlan,
-    settled: &mut Settled,
+    settled: &mut Settled<'_>,
     entity: EntityId,
 ) {
     let slot = entity.slot() as usize;
@@ -754,7 +754,7 @@ mod tests {
                 &mut state,
                 &world,
                 &plan,
-                &mut Settled::unvouched(&plan),
+                &mut Settled::unvouched(&world, &plan),
                 entity,
             );
         }
@@ -777,7 +777,7 @@ mod tests {
             &mut state,
             &world,
             &plan,
-            &mut Settled::unvouched(&plan),
+            &mut Settled::unvouched(&world, &plan),
             single.unwrap(),
         );
         assert_eq!(state.ids.len(), 2);
@@ -811,7 +811,7 @@ mod tests {
                 &mut state,
                 &world,
                 &plan,
-                &mut Settled::unvouched(&plan),
+                &mut Settled::unvouched(&world, &plan),
                 entity,
             );
         }
@@ -1359,7 +1359,7 @@ mod tests {
             &mut state,
             &world,
             &plan,
-            &mut Settled::unvouched(&plan),
+            &mut Settled::unvouched(&world, &plan),
             entity,
         );
 

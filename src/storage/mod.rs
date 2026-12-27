@@ -11,5 +11,7 @@ mod sparse;
 mod table;
 
 pub(crate) use archetype::{table_column_factory, ArchetypeStorage, TableColumnFactory};
-pub(crate) use erased::{SparseStore, StoreFilter, StoreSet, TagSparseStorage, TypedSparseStorage};
+pub(crate) use erased::{
+    SparseStore, StoreBits, StoreFilter, TagSparseStorage, TypedSparseStorage,
+};
 pub(crate) use table::Cells;

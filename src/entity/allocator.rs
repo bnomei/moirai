@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use super::EntityId;
-use crate::storage::StoreSet;
+use crate::storage::StoreBits;
 
 const INITIAL_GENERATION: u32 = 1;
 
@@ -24,8 +24,7 @@ pub(crate) struct EntityAllocator {
     owner: u32,
     generations: Vec<u32>,
     states: Vec<SlotState>,
-    /// Sparse-store membership for each slot, including tags.
-    stores: Vec<StoreSet>,
+    stores: StoreBits,
     free: Vec<u32>,
     next: u32,
     live_count: u32,
@@ -54,15 +53,15 @@ pub(crate) struct AllocatorCounts {
 #[allow(dead_code)]
 impl EntityAllocator {
     pub fn new() -> Self {
-        Self::with_owner(0)
+        Self::with_owner(0, 0)
     }
 
-    pub(crate) fn with_owner(owner: u32) -> Self {
+    pub(crate) fn with_owner(owner: u32, components: usize) -> Self {
         Self {
             owner,
             generations: Vec::new(),
             states: Vec::new(),
-            stores: Vec::new(),
+            stores: StoreBits::new(components),
             free: Vec::new(),
             next: 0,
             live_count: 0,
@@ -139,12 +138,18 @@ impl EntityAllocator {
     /// destructor unwinds, the slot remains live and any remaining rows keep the same generation.
     #[inline]
     pub(crate) fn row_entity(&self, slot: u32) -> EntityId {
-        debug_assert_eq!(self.states[slot as usize], SlotState::Live);
-        let generation = self
-            .generations
-            .get(slot as usize)
-            .map_or(0, |&found| found);
-        EntityId::from_owned_parts(self.owner, slot, generation)
+        self.row_entities()(slot)
+    }
+
+    /// [`Self::row_entity`] for a loop, which then looks the generations up only once.
+    #[inline(always)]
+    pub(crate) fn row_entities(&self) -> impl Fn(u32) -> EntityId + '_ {
+        let (owner, generations) = (self.owner, &self.generations[..]);
+        move |slot| {
+            debug_assert_eq!(self.states[slot as usize], SlotState::Live);
+            let generation = generations.get(slot as usize).map_or(0, |&found| found);
+            EntityId::from_owned_parts(owner, slot, generation)
+        }
     }
 
     pub fn is_reserved(&self, id: EntityId) -> bool {
@@ -184,7 +189,6 @@ impl EntityAllocator {
         self.next = self.next.checked_add(1).expect("slot index overflow");
         self.generations.push(INITIAL_GENERATION);
         self.states.push(state);
-        self.stores.push(StoreSet::EMPTY);
         (slot, INITIAL_GENERATION)
     }
 
@@ -193,28 +197,22 @@ impl EntityAllocator {
     /// Every new sparse value or tag must be recorded before lifecycle notification or any
     /// user destructor can unwind.
     pub(crate) fn note_store(&mut self, id: EntityId, index: usize) {
-        self.stores[id.slot() as usize].insert(index);
+        self.stores.insert(id.slot(), index);
     }
 
     /// Records that a sparse store no longer has a row for a validated entity. Queries trust
     /// this, so it must happen before the removed value's destructor can unwind.
     pub(crate) fn forget_store(&mut self, id: EntityId, index: usize) {
-        self.stores[id.slot() as usize].remove(index);
+        self.stores.remove(id.slot(), index);
     }
 
-    /// Sparse stores of a validated entity. Table membership is tracked by archetype location.
+    /// Sparse stores by entity slot. Table membership is tracked by archetype location.
     #[inline]
-    pub(crate) fn stores(&self, id: EntityId) -> StoreSet {
-        self.slot_stores(id.slot())
-    }
-
-    #[inline]
-    pub(crate) fn slot_stores(&self, slot: u32) -> StoreSet {
-        self.stores[slot as usize]
+    pub(crate) fn stores(&self) -> &StoreBits {
+        &self.stores
     }
 
     fn recycle_slot(&mut self, slot: usize) -> Result<(), AllocatorError> {
-        self.stores[slot] = StoreSet::EMPTY;
         match self.generations[slot].checked_add(1) {
             Some(next_generation) => {
                 self.generations[slot] = next_generation;

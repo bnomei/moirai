@@ -175,7 +175,7 @@ impl World {
             self.resolve_cached_entities(&params, &plan, since, captured_now)?
         } else if let Some(cache) = params.membership_cache {
             let members: Vec<EntityId> = self.refresh_membership_cache(cache, &plan)?.to_vec();
-            let mut settled = Settled::unvouched(&plan);
+            let mut settled = Settled::unvouched(self, &plan);
             members
                 .into_iter()
                 .filter(|&entity| {
@@ -500,7 +500,7 @@ impl World {
     ) -> Result<Vec<EntityId>, QueryError> {
         if let Some(cache) = params.membership_cache {
             let members: Vec<EntityId> = self.refresh_membership_cache(cache, plan)?.to_vec();
-            let mut settled = Settled::unvouched(plan);
+            let mut settled = Settled::unvouched(self, plan);
             return Ok(members
                 .into_iter()
                 .filter(|&entity| {

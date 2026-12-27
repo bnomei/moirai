@@ -1903,8 +1903,10 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
     struct Slowed(#[allow(dead_code)] i32);
     struct Late(#[allow(dead_code)] i32);
 
-    // Padding moves the last components past the stores that are tracked one by one.
-    for (padding, table) in [(0, false), (0, true), (70, false), (70, true)] {
+    // Stores are tracked in words of 32 or 64. Padding splits the filters between two of them, or
+    // moves all of them past the first.
+    let layouts = [(0, false), (0, true), (61, false), (61, true), (70, false)];
+    for (padding, table) in layouts {
         let storage = || match table {
             true => ComponentOptions::table(),
             false => ComponentOptions::sparse(),
