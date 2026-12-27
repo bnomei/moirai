@@ -122,6 +122,9 @@ impl CommandQueue {
         }
     }
 
+    /// Shared by all component types, like [`Self::find`]. Typed code only boxes the
+    /// value and names its type.
+    #[inline(never)]
     pub(crate) fn push_insert(&mut self, entity: EntityId, component_index: u32, value: Payload) {
         // Acquire the op slot before publishing either length. The final push cannot grow.
         self.ops.reserve(1);
@@ -145,14 +148,26 @@ impl CommandQueue {
             .unwrap_or(false)
     }
 
-    fn component_index(&self, wanted: TypeId) -> Option<usize> {
-        let type_at = |index: usize| self.components.get(index)?.0;
-        match self.directory.candidate(wanted) {
-            Some(index) if type_at(index) == Some(wanted) => Some(index),
-            _ => self
-                .directory
-                .search(wanted, self.components.len(), type_at),
+    /// The slot of a component type, and whether it is a tag.
+    #[inline(never)]
+    fn find(&self, wanted: TypeId) -> Option<(u32, bool)> {
+        if let Some(index) = self.directory.candidate(wanted) {
+            if let Some(&(type_id, is_tag)) = self.components.get(index) {
+                if type_id == Some(wanted) {
+                    return Some((index as u32, is_tag));
+                }
+            }
         }
+        self.search(wanted)
+    }
+
+    #[inline(never)]
+    fn search(&self, wanted: TypeId) -> Option<(u32, bool)> {
+        let type_at = |index: usize| self.components[index].0;
+        let index = self
+            .directory
+            .search(wanted, self.components.len(), type_at)?;
+        Some((index as u32, self.components[index].1))
     }
 
     pub(crate) fn enqueue_insert<T: 'static>(
@@ -160,18 +175,16 @@ impl CommandQueue {
         entity: EntityId,
         value: T,
     ) -> Result<(), WorldError> {
-        let component_index = self.component_index(TypeId::of::<T>()).ok_or_else(|| {
-            WorldError::UnregisteredComponent {
-                name: String::from(core::any::type_name::<T>()),
-            }
-        })?;
-        if self.components[component_index].1 {
-            self.ops.push(CommandOp::InsertTag {
+        let Some((component_index, is_tag)) = self.find(TypeId::of::<T>()) else {
+            return Err(unregistered(core::any::type_name::<T>()));
+        };
+        if is_tag {
+            self.push(CommandOp::InsertTag {
                 entity,
-                component_index: component_index as u32,
+                component_index,
             });
         } else {
-            self.push_insert(entity, component_index as u32, Box::new(value));
+            self.push_insert(entity, component_index, Box::new(value));
         }
         Ok(())
     }
@@ -217,14 +230,12 @@ impl CommandQueue {
         &mut self,
         entity: EntityId,
     ) -> Result<(), WorldError> {
-        let component_index = self.component_index(TypeId::of::<T>()).ok_or_else(|| {
-            WorldError::UnregisteredComponent {
-                name: String::from(core::any::type_name::<T>()),
-            }
-        })?;
-        self.ops.push(CommandOp::Remove {
+        let Some((component_index, _)) = self.find(TypeId::of::<T>()) else {
+            return Err(unregistered(core::any::type_name::<T>()));
+        };
+        self.push(CommandOp::Remove {
             entity,
-            component_index: component_index as u32,
+            component_index,
         });
         Ok(())
     }
@@ -574,10 +585,15 @@ impl<'w> Commands<'w> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn check_target(&self, entity: EntityId) -> Result<(), WorldError> {
+        self.world.ensure_mutable()?;
+        self.world.ensure_command_target(entity)
+    }
+
     /// Queues despawn for a live or reserved entity target.
     pub fn despawn(&mut self, entity: EntityId) -> Result<(), WorldError> {
-        self.world.ensure_mutable()?;
-        self.world.ensure_command_target(entity)?;
+        self.check_target(entity)?;
         self.world
             .command_queue_mut()
             .push(CommandOp::Despawn { entity });
@@ -586,15 +602,13 @@ impl<'w> Commands<'w> {
 
     /// Queues component insertion for a live or reserved entity target.
     pub fn insert<T: 'static>(&mut self, entity: EntityId, value: T) -> Result<(), WorldError> {
-        self.world.ensure_mutable()?;
-        self.world.ensure_command_target(entity)?;
+        self.check_target(entity)?;
         self.world.command_queue_mut().enqueue_insert(entity, value)
     }
 
     /// Queues component removal for a live or reserved entity target.
     pub fn remove<T: 'static>(&mut self, entity: EntityId) -> Result<(), WorldError> {
-        self.world.ensure_mutable()?;
-        self.world.ensure_command_target(entity)?;
+        self.check_target(entity)?;
         self.world.command_queue_mut().enqueue_remove::<T>(entity)
     }
 
@@ -604,8 +618,7 @@ impl<'w> Commands<'w> {
         entity: EntityId,
         bundle: B,
     ) -> Result<(), WorldError> {
-        self.world.ensure_mutable()?;
-        self.world.ensure_command_target(entity)?;
+        self.check_target(entity)?;
         let queue_len = self.world.command_queue_mut().checkpoint();
         match bundle.write(&mut BundleWriter::for_validated_target(
             self.world.command_queue_mut(),
@@ -617,6 +630,14 @@ impl<'w> Commands<'w> {
                 Err(error)
             }
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unregistered(name: &str) -> WorldError {
+    WorldError::UnregisteredComponent {
+        name: String::from(name),
     }
 }
 
