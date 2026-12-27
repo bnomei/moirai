@@ -20,6 +20,8 @@ pub(crate) trait ErasedTableColumn: Any {
     fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// The ticks, and the `Vec<T>` of values for [`put`].
+    fn parts(&mut self) -> (&mut Ticks, &mut dyn Any);
     fn mark_changed(&mut self, row: usize, tick: ChangeTick);
     fn added_tick(&self, row: usize) -> Option<ChangeTick>;
     fn changed_tick(&self, row: usize) -> Option<ChangeTick>;
@@ -51,12 +53,6 @@ impl Ticks {
     }
 
     #[inline(never)]
-    fn push(&mut self, tick: u64) {
-        self.added.push(tick);
-        self.changed.push(tick);
-    }
-
-    #[inline(never)]
     fn swap_remove(&mut self, row: usize) {
         self.added.swap_remove(row);
         self.changed.swap_remove(row);
@@ -68,13 +64,33 @@ impl Ticks {
         destination.changed.push(self.changed.swap_remove(row));
     }
 
-    /// Marks a row changed, and added as well if it never was.
-    #[inline(never)]
-    fn stamp(&mut self, row: usize, tick: u64) {
+    /// Marks a row changed, and added as well if it never was. A row past the end is new.
+    pub fn stamp(&mut self, row: usize, tick: ChangeTick) {
+        let tick = tick.raw();
+        if row >= self.added.len() {
+            self.added.push(tick);
+            self.changed.push(tick);
+            return;
+        }
         if self.added[row] == 0 && self.changed[row] == 0 {
             self.added[row] = tick;
         }
         self.changed[row] = tick;
+    }
+}
+
+/// Writes a value to its row, which is past the end for a new one, and returns what it replaces.
+/// Of an insertion only this depends on the component type.
+pub(crate) fn put<T: 'static>(values: &mut dyn Any, row: usize, value: T) -> Option<T> {
+    let values = values
+        .downcast_mut::<Vec<T>>()
+        .expect("values match the registered component type");
+    match values.get_mut(row) {
+        Some(stored) => Some(core::mem::replace(stored, value)),
+        None => {
+            values.push(value);
+            None
+        }
     }
 }
 
@@ -128,17 +144,6 @@ impl<T: 'static> TypedTableColumn<T> {
         &self.data
     }
 
-    pub(crate) fn replace_value(&mut self, row: usize, value: T, tick: ChangeTick) -> Option<T> {
-        let raw = tick.raw();
-        if let Some(stored) = self.data.get_mut(row) {
-            self.ticks.stamp(row, raw);
-            return Some(core::mem::replace(stored, value));
-        }
-        self.data.push(value);
-        self.ticks.push(raw);
-        None
-    }
-
     pub(crate) fn value_and_changed_mut(&mut self, row: usize) -> Option<(&mut T, &mut u64)> {
         Some((self.data.get_mut(row)?, &mut self.ticks.changed[row]))
     }
@@ -180,6 +185,10 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
         self
     }
 
+    fn parts(&mut self) -> (&mut Ticks, &mut dyn Any) {
+        (&mut self.ticks, &mut self.data)
+    }
+
     fn mark_changed(&mut self, row: usize, tick: ChangeTick) {
         self.ticks.changed[row] = tick.raw();
     }
@@ -207,6 +216,14 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Score(i32);
+
+    impl TypedTableColumn<Score> {
+        fn replace_value(&mut self, row: usize, value: Score, tick: ChangeTick) -> Option<Score> {
+            let (ticks, values) = self.parts();
+            ticks.stamp(row, tick);
+            put(values, row, value)
+        }
+    }
 
     #[test]
     fn type_id_reports_component_type() {

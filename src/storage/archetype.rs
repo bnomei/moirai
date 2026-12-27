@@ -7,7 +7,7 @@
 
 use crate::component::{ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::EntityId;
-use crate::storage::table::{Cells, ErasedTableColumn, TypedTableColumn};
+use crate::storage::table::{put, Cells, ErasedTableColumn, TypedTableColumn};
 use crate::time::ChangeTick;
 use crate::world::query::plan::Term;
 use alloc::boxed::Box;
@@ -229,17 +229,28 @@ impl ArchetypeStorage {
         value: T,
         tick: ChangeTick,
     ) -> Option<T> {
-        let (archetype, column, row) = self.admit(entity, component_index);
-        self.columns[archetype][column]
-            .as_any_mut()
-            .downcast_mut::<TypedTableColumn<T>>()
-            .expect("table column type mismatch")
-            .replace_value(row, value, tick)
+        let (values, row) = self.admit(entity, component_index, tick);
+        put(values, row, value)
+    }
+
+    /// Marks a component of `entity` changed at `tick`, and returns the values of its column and
+    /// the row for [`put`], which the caller has to call next. The row of a new component is past
+    /// the end.
+    pub(crate) fn admit(
+        &mut self,
+        entity: EntityId,
+        component: u32,
+        tick: ChangeTick,
+    ) -> (&mut dyn Any, usize) {
+        let (archetype, column, row) = self.find_cell(entity, component);
+        let (ticks, values) = self.columns[archetype][column].parts();
+        ticks.stamp(row, tick);
+        (values, row)
     }
 
     /// The archetype, column and row for a component of `entity`. Moves the entity first if it
-    /// lacks the component. The row is then past the end of that column, for the caller to fill.
-    fn admit(&mut self, entity: EntityId, component: u32) -> (usize, usize, usize) {
+    /// lacks the component. The row is then past the end of that column.
+    fn find_cell(&mut self, entity: EntityId, component: u32) -> (usize, usize, usize) {
         let location = self.location(entity);
         if let Some(location) = location {
             let archetype = location.archetype as usize;

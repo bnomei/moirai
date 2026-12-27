@@ -891,16 +891,35 @@ impl World {
         Ok(())
     }
 
-    pub(crate) fn commit_insert_erased<T: 'static>(
+    /// Inserts a value whose type matches the component. Only writing the value depends on the
+    /// type, so queued insertions of all types share this machine code.
+    pub(crate) fn commit_insert_erased(
         &mut self,
         entity: EntityId,
         component_index: u32,
-        value: T,
+        value: Box<dyn ErasedComponentValue>,
         tick: ChangeTick,
-    ) -> Result<(), WorldError> {
+    ) {
         let index = component_index as usize;
-        let place = ComponentPlace::of(index, self.registry.entry(index));
-        self.insert_at(entity, place, value, tick).map(drop)
+        let new = match self.registry.entry(index).kind() {
+            ComponentKind::Tag => self.insert_tag_index(entity, index, tick),
+            ComponentKind::Table => {
+                let (values, row) = self.archetypes.admit(entity, component_index, tick);
+                value.store(values, row)
+            }
+            ComponentKind::Sparse => {
+                let store = self.sparse_stores[index].as_erased_mut();
+                let (rows, values) = store.expect("a sparse component has a store").parts();
+                let new = value.store(values, rows.admit(entity.slot(), tick));
+                if new {
+                    self.allocator.note_store(entity, index);
+                }
+                new
+            }
+        };
+        if new {
+            self.emit_component_added(entity, index);
+        }
     }
 
     pub(crate) fn commit_insert_tag_index(
@@ -945,7 +964,7 @@ impl World {
         value: Box<dyn ErasedComponentValue>,
     ) -> Result<Option<()>, WorldError> {
         let tick = self.issue_change_tick()?;
-        value.apply_insert(self, entity, component_id.index() as u32, tick)?;
+        self.commit_insert_erased(entity, component_id.index() as u32, value, tick);
         Ok(None)
     }
 
@@ -1813,15 +1832,15 @@ mod tests {
         ));
     }
 
+    // Bundles and queues resolve or compare the type before a value gets here.
     #[test]
-    fn commit_insert_erased_wrong_sparse_type_reports_kind() {
+    #[should_panic(expected = "values match the registered component type")]
+    fn commit_insert_erased_rejects_wrong_type() {
         let mut world = test_world();
         let entity = world.spawn().expect("spawn");
         let marker_index = world.registry_id_of::<Marker>().expect("id").index() as u32;
-        assert!(matches!(
-            world.commit_insert_erased(entity, marker_index, Other, ChangeTick::from_raw(1)),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
+        let value = Box::new(Other(1));
+        world.commit_insert_erased(entity, marker_index, value, ChangeTick::from_raw(1));
     }
 
     #[test]
@@ -2005,9 +2024,7 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         let index = tag.index() as u32;
         let tick = ChangeTick::from_raw(1);
-        world
-            .commit_insert_erased::<()>(entity, index, (), tick)
-            .expect("insert tag");
+        world.commit_insert_erased(entity, index, Box::new(()), tick);
         assert!(world.has_tag(entity, &tag).expect("tagged"));
         world
             .commit_remove_index(entity, index, tick)

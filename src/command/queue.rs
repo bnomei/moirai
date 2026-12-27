@@ -10,6 +10,7 @@ use core::any::{Any, TypeId};
 
 use crate::component::TypeDirectory;
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
+use crate::storage::put;
 use crate::time::ChangeTick;
 use crate::world::{Bundle, BundleWriter, FlushError, World, WorldError, WorldOwner};
 
@@ -51,24 +52,14 @@ pub(crate) enum CommandOp {
 }
 
 pub(crate) trait ErasedComponentValue: Any {
-    fn apply_insert(
-        self: Box<Self>,
-        world: &mut World,
-        entity: EntityId,
-        component_index: u32,
-        tick: ChangeTick,
-    ) -> Result<(), WorldError>;
+    /// Writes the value to the row that its component store admitted for it. Returns whether the
+    /// row is new; otherwise this drops the previous value.
+    fn store(self: Box<Self>, values: &mut dyn Any, row: usize) -> bool;
 }
 
 impl<T: 'static> ErasedComponentValue for T {
-    fn apply_insert(
-        self: Box<Self>,
-        world: &mut World,
-        entity: EntityId,
-        component_index: u32,
-        tick: ChangeTick,
-    ) -> Result<(), WorldError> {
-        world.commit_insert_erased(entity, component_index, *self, tick)
+    fn store(self: Box<Self>, values: &mut dyn Any, row: usize) -> bool {
+        put(values, row, *self).is_none()
     }
 }
 
@@ -425,10 +416,11 @@ impl CommandOp {
             Self::Insert {
                 entity,
                 component_index,
-            } => payloads
-                .next()
-                .expect("queued insert has payload")
-                .apply_insert(world, entity, component_index, tick),
+            } => {
+                let value = payloads.next().expect("queued insert has payload");
+                world.commit_insert_erased(entity, component_index, value, tick);
+                Ok(())
+            }
             Self::InsertTag {
                 entity,
                 component_index,

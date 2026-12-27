@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::entity::EntityId;
-use crate::storage::sparse::{SlotCells, SlotValues, SparseSet};
+use crate::storage::sparse::{Rows, SlotCells, SlotValues, SparseSet};
 use crate::storage::table::Cells;
 use crate::time::ChangeTick;
 
@@ -25,6 +25,8 @@ pub(crate) trait ErasedSparseStorage {
     fn ticks(&self, added: bool) -> (&[u32], &[u64]);
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// The rows, and the `Vec<T>` of values for [`put`](crate::storage::put).
+    fn parts(&mut self) -> (&mut Rows, &mut dyn Any);
 }
 
 /// Typed sparse component population with per-entity change ticks.
@@ -127,6 +129,11 @@ impl<T: 'static> ErasedSparseStorage for TypedSparseStorage<T> {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn parts(&mut self) -> (&mut Rows, &mut dyn Any) {
+        let (rows, values) = self.set.parts();
+        (rows, values)
+    }
 }
 
 /// Sparse tag-marker storage backed by unit payloads in a [`SparseSet`].
@@ -217,6 +224,11 @@ impl ErasedSparseStorage for TagSparseStorage {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn parts(&mut self) -> (&mut Rows, &mut dyn Any) {
+        let (rows, values) = self.set.get_or_insert_with(Box::default).parts();
+        (rows, values)
     }
 }
 

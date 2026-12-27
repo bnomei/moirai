@@ -433,3 +433,43 @@ fn flush_rejects_the_batch_when_a_queued_target_has_died() {
     assert_eq!(world.flush().expect("flush").commands_applied, 1);
     assert_eq!(world.get::<Health>(other), Ok(Some(&Health(5))));
 }
+
+#[test]
+fn every_deferred_spawn_announces_its_table_components() {
+    struct A;
+    struct B;
+    struct C;
+
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<A>(ComponentOptions::table())
+        .expect("a");
+    builder
+        .register_component::<B>(ComponentOptions::table())
+        .expect("b");
+    builder
+        .register_component::<C>(ComponentOptions::sparse())
+        .expect("c");
+    let mut world = builder.build().expect("world");
+    let start = moirai::EventReaderStart::OldestRetained;
+    let mut readers = [
+        world.on_add_reader::<A>(start).expect("a"),
+        world.on_add_reader::<B>(start).expect("b"),
+        world.on_add_reader::<C>(start).expect("c"),
+    ];
+
+    // Later spawns know the table they end up in, and get their row before their values.
+    let mut spawned = Vec::new();
+    for _ in 0..3 {
+        let mut commands = world.commands().expect("commands");
+        spawned.push(commands.spawn_bundle((A, B, C)).expect("spawn"));
+        world.flush().expect("flush");
+    }
+    for reader in &mut readers {
+        let mut announced = Vec::new();
+        while let Some(event) = world.read_event(reader).expect("read") {
+            announced.push(event.entity);
+        }
+        assert_eq!(announced, spawned);
+    }
+}

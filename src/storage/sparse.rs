@@ -24,7 +24,7 @@ pub(crate) struct SparseSet<T> {
 
 /// Everything about the rows of a [`SparseSet`] but their values. One copy of the machine code
 /// serves the sets of all component types.
-struct Rows {
+pub(crate) struct Rows {
     sparse: Vec<u32>,
     dense: Vec<u32>,
     ticks: Ticks,
@@ -33,8 +33,7 @@ struct Rows {
 impl Rows {
     /// The row of `slot`, marked changed at `tick`. A new row is past the end of the values, for
     /// the caller to fill.
-    #[inline(never)]
-    fn admit(&mut self, slot: u32, tick: ChangeTick) -> usize {
+    pub(crate) fn admit(&mut self, slot: u32, tick: ChangeTick) -> usize {
         let row = match self.sparse.get_mut(slot as usize) {
             Some(row) => row,
             None => grow_to(&mut self.sparse, slot as usize),
@@ -157,6 +156,11 @@ impl<T> SparseSet<T> {
 
     pub fn dense_slot(&self, index: usize) -> Option<u32> {
         self.rows.dense.get(index).copied()
+    }
+
+    /// The rows, and the values for [`put`].
+    pub(crate) fn parts(&mut self) -> (&mut Rows, &mut Vec<T>) {
+        (&mut self.rows, &mut self.data)
     }
 
     pub(crate) fn values(&self) -> &[T] {

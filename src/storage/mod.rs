@@ -15,4 +15,4 @@ pub(crate) use erased::{
     SparseStore, StoreBits, StoreFilter, StoreTest, TagSparseStorage, TypedSparseStorage,
 };
 pub(crate) use sparse::SlotCells;
-pub(crate) use table::Cells;
+pub(crate) use table::{put, Cells};
