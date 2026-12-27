@@ -96,13 +96,8 @@ impl World {
 
     /// Mutable access to resource `R`, issuing a change tick when present.
     pub fn resource_mut<R: 'static>(&mut self) -> Result<Option<&mut R>, WorldError> {
-        self.ensure_mutable()?;
-        let index = self.resources.accessible_index::<R>()?;
-        if !self.resources.is_present_at(index) {
-            return Ok(None);
-        }
-        let tick = self.issue_change_tick()?;
-        Ok(Some(self.resources.get_mut_at::<R>(index, tick)))
+        self.resources
+            .get_mut(&mut self.change_tick, &mut self.mutation_poisoned)
     }
 
     /// Change tick recorded when resource `R` was last inserted.

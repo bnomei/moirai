@@ -15,12 +15,64 @@ use crate::world::WorldError;
 
 #[allow(dead_code)]
 pub(crate) struct ResourceStore {
-    registered: Vec<TypeId>,
-    directory: TypeDirectory,
-    registered_names: Vec<&'static str>,
+    slots: Slots,
     entries: Vec<Option<ResourceEntry>>,
     locked: Vec<TypeId>,
+}
+
+/// Which slot each type has. Kept apart from the entries, so that finding out why one is vacant
+/// needs no borrow of them.
+struct Slots {
+    types: Vec<TypeId>,
+    names: Vec<&'static str>,
+    directory: TypeDirectory,
     scoped: Option<usize>,
+}
+
+impl Slots {
+    /// Kept out of line, so that typed accessors share the machine code on targets with
+    /// limited flash.
+    #[inline(never)]
+    fn index_of(&self, type_id: TypeId) -> Option<usize> {
+        match self.directory.candidate(type_id) {
+            Some(index) if self.types.get(index) == Some(&type_id) => Some(index),
+            _ => self.search(type_id),
+        }
+    }
+
+    /// The slot of a registered type. An unregistered type can get the slot of another.
+    #[inline(always)]
+    fn likely(&self, type_id: TypeId) -> Option<usize> {
+        match self.directory.likely(type_id) {
+            Some(index) => Some(index),
+            None => self.search(type_id),
+        }
+    }
+
+    #[inline(never)]
+    fn search(&self, type_id: TypeId) -> Option<usize> {
+        self.directory
+            .search(type_id, self.types.len(), |index| Some(self.types[index]))
+    }
+
+    /// Why a type has no value to change: `Ok` if its slot is vacant.
+    #[cold]
+    #[inline(never)]
+    fn refuse(&self, poisoned: bool, type_id: TypeId, name: &str) -> Result<(), WorldError> {
+        if poisoned {
+            return Err(WorldError::ChangeTickExhausted);
+        }
+        self.absent(type_id, name)
+    }
+
+    /// Why a type has no value: `Ok` if its slot is vacant.
+    #[inline(never)]
+    fn absent(&self, type_id: TypeId, name: &str) -> Result<(), WorldError> {
+        match self.index_of(type_id) {
+            Some(index) if self.scoped != Some(index) => Ok(()),
+            found => Err(inaccessible(found.is_some(), name)),
+        }
+    }
 }
 
 pub(crate) struct ScopedResource<R> {
@@ -59,12 +111,14 @@ impl ResourceEntry {
 impl ResourceStore {
     pub fn new() -> Self {
         Self {
-            registered: Vec::new(),
-            directory: TypeDirectory::default(),
+            slots: Slots {
+                types: Vec::new(),
+                names: Vec::new(),
+                directory: TypeDirectory::default(),
+                scoped: None,
+            },
             entries: Vec::new(),
             locked: Vec::new(),
-            scoped: None,
-            registered_names: Vec::new(),
         }
     }
 
@@ -73,22 +127,23 @@ impl ResourceStore {
     }
 
     fn register_type(&mut self, type_id: TypeId, name: &'static str) -> usize {
-        if let Some(index) = self.registered.iter().position(|id| *id == type_id) {
+        let slots = &mut self.slots;
+        if let Some(index) = slots.types.iter().position(|id| *id == type_id) {
             return index;
         }
-        let index = self.registered.len();
+        let index = slots.types.len();
         // Normally only the builder registers. Never leave a stale directory on append.
-        self.directory = TypeDirectory::default();
-        self.registered.push(type_id);
-        self.registered_names.push(name);
+        slots.directory = TypeDirectory::default();
+        slots.types.push(type_id);
+        slots.names.push(name);
         self.entries.push(None);
         index
     }
 
     /// Builds the optional type index after registration and before seeding values.
     pub fn seal(mut self) -> Self {
-        self.directory =
-            TypeDirectory::new(self.registered.len(), &|index| Some(self.registered[index]));
+        let types = &self.slots.types;
+        self.slots.directory = TypeDirectory::new(types.len(), &|index| Some(types[index]));
         self
     }
 
@@ -108,7 +163,7 @@ impl ResourceStore {
     /// until its guard restores the value or cancels the scope.
     pub fn accessible_index<R: 'static>(&self) -> Result<usize, WorldError> {
         match self.index_of(TypeId::of::<R>()) {
-            Some(index) if self.scoped != Some(index) => Ok(index),
+            Some(index) if self.slots.scoped != Some(index) => Ok(index),
             found => Err(inaccessible(found.is_some(), type_name::<R>())),
         }
     }
@@ -118,14 +173,14 @@ impl ResourceStore {
     }
 
     pub fn scope_index<R: 'static>(&self) -> Result<usize, WorldError> {
-        if self.scoped.is_some() {
+        if self.slots.scoped.is_some() {
             return Err(inaccessible(true, type_name::<R>()));
         }
         self.accessible_index::<R>()
     }
 
     pub fn take_for_scope_at<R: 'static>(&mut self, index: usize) -> Option<ScopedResource<R>> {
-        self.scoped = Some(index);
+        self.slots.scoped = Some(index);
         self.entries[index].take().map(|entry| {
             debug_assert!(entry.value.is::<R>());
             ScopedResource {
@@ -145,8 +200,9 @@ impl ResourceStore {
         // The callback may have swapped worlds, including two worlds scoping R
         // at different slots. Validate and use the current store's active slot.
         let index = self
+            .slots
             .scoped
-            .filter(|&slot| self.registered[slot] == TypeId::of::<R>())
+            .filter(|&slot| self.slots.types[slot] == TypeId::of::<R>())
             .ok_or_else(|| WorldError::ResourceScoped {
                 name: String::from(type_name::<R>()),
             })?;
@@ -155,12 +211,12 @@ impl ResourceStore {
             added: resource.added,
             changed: changed.unwrap_or(resource.changed),
         });
-        self.scoped = None;
+        self.slots.scoped = None;
         Ok(())
     }
 
     pub(crate) fn seed_vacant_at(&mut self, index: usize, value: Box<dyn Any>, tick: ChangeTick) {
-        debug_assert_eq!(value.as_ref().type_id(), self.registered[index]);
+        debug_assert_eq!(value.as_ref().type_id(), self.slots.types[index]);
         let slot = &mut self.entries[index];
         debug_assert!(slot.is_none());
         *slot = Some(ResourceEntry {
@@ -207,33 +263,43 @@ impl ResourceStore {
 
     pub fn get<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
         let type_id = TypeId::of::<R>();
-        // The downcast proves the type, so finding the entry leaves that comparison out.
-        if let Some(value) = self
-            .likely(type_id)
-            .and_then(|entry| entry.value.downcast_ref())
-        {
-            return Ok(Some(value));
+        // The downcast proves the type, so finding the slot leaves that comparison out.
+        if let Some(entry) = self.likely(type_id) {
+            if let Some(value) = entry.value.downcast_ref() {
+                return Ok(Some(value));
+            }
         }
-        self.absent(type_id, type_name::<R>()).map(|()| None)
+        self.slots.absent(type_id, type_name::<R>()).map(|()| None)
+    }
+
+    /// The value, marked changed at the next tick. Running out of ticks poisons the world.
+    pub fn get_mut<R: 'static>(
+        &mut self,
+        last: &mut ChangeTick,
+        poisoned: &mut bool,
+    ) -> Result<Option<&mut R>, WorldError> {
+        let type_id = TypeId::of::<R>();
+        if !*poisoned {
+            if let Some(entry) = likely_mut(&self.slots, &mut self.entries, type_id) {
+                if let Some(value) = entry.value.downcast_mut() {
+                    if let Ok(tick) = last.issue() {
+                        entry.changed = tick;
+                        return Ok(Some(value));
+                    }
+                    *poisoned = true;
+                }
+            }
+        }
+        // One call for every refusal keeps typed callers small.
+        self.slots
+            .refuse(*poisoned, type_id, type_name::<R>())
+            .map(|()| None)
     }
 
     /// The present entry of a registered type. An unregistered type can get the entry of another.
     #[inline(never)]
     fn likely(&self, type_id: TypeId) -> Option<&ResourceEntry> {
-        let index = match self.directory.likely(type_id) {
-            Some(index) => index,
-            None => self.search(type_id)?,
-        };
-        self.entries[index].as_ref()
-    }
-
-    /// Why a type has no value: `Ok` if its slot is vacant.
-    #[inline(never)]
-    fn absent(&self, type_id: TypeId, name: &str) -> Result<(), WorldError> {
-        match self.index_of(type_id) {
-            Some(index) if self.scoped != Some(index) => Ok(()),
-            found => Err(inaccessible(found.is_some(), name)),
-        }
+        self.entries[self.slots.likely(type_id)?].as_ref()
     }
 
     #[cfg(test)]
@@ -245,15 +311,6 @@ impl ResourceStore {
     pub fn get_optional_at<R: 'static>(&self, slot: usize) -> Option<&R> {
         // The caller resolved R in this registry. Scoped and vacant entries are None.
         self.entries[slot].as_ref().map(ResourceEntry::get::<R>)
-    }
-
-    pub fn get_mut_at<R: 'static>(&mut self, index: usize, tick: ChangeTick) -> &mut R {
-        let entry = self.entries[index].as_mut().expect("resource is present");
-        entry.changed = tick;
-        entry
-            .value
-            .downcast_mut::<R>()
-            .expect("resource type match")
     }
 
     pub fn added_tick<R: 'static>(&self) -> Result<Option<ChangeTick>, WorldError> {
@@ -275,11 +332,8 @@ impl ResourceStore {
     }
 
     pub fn type_name(&self, type_id: TypeId) -> Option<&str> {
-        self.registered
-            .iter()
-            .position(|id| *id == type_id)
-            .and_then(|index| self.registered_names.get(index))
-            .copied()
+        let slot = self.slots.types.iter().position(|id| *id == type_id)?;
+        Some(self.slots.names[slot])
     }
 
     pub fn ticks_at(&self, slot: usize) -> Option<(ChangeTick, ChangeTick)> {
@@ -287,7 +341,7 @@ impl ResourceStore {
     }
 
     pub fn cancel_scope(&mut self) {
-        self.scoped = None;
+        self.slots.scoped = None;
     }
 
     fn entry_for(&self, type_id: TypeId) -> Option<&ResourceEntry> {
@@ -295,28 +349,24 @@ impl ResourceStore {
         self.entries[self.index_of(type_id)?].as_ref()
     }
 
-    /// Kept out of line, so that typed accessors share the machine code on targets with
-    /// limited flash.
-    #[inline(never)]
     pub fn index_of(&self, type_id: TypeId) -> Option<usize> {
-        match self.directory.candidate(type_id) {
-            Some(index) if self.registered.get(index) == Some(&type_id) => Some(index),
-            _ => self.search(type_id),
-        }
-    }
-
-    #[inline(never)]
-    fn search(&self, type_id: TypeId) -> Option<usize> {
-        self.directory
-            .search(type_id, self.registered.len(), |index| {
-                Some(self.registered[index])
-            })
+        self.slots.index_of(type_id)
     }
 
     fn is_locked<R: 'static>(&self) -> bool {
         let type_id = TypeId::of::<R>();
         self.locked.contains(&type_id)
     }
+}
+
+/// [`ResourceStore::likely`] for writing. Leaves the slots free for a caller that finds nothing.
+#[inline(never)]
+fn likely_mut<'a>(
+    slots: &Slots,
+    entries: &'a mut [Option<ResourceEntry>],
+    type_id: TypeId,
+) -> Option<&'a mut ResourceEntry> {
+    entries[slots.likely(type_id)?].as_mut()
 }
 
 // Keep error construction and type-name allocation out of generic accessors.
