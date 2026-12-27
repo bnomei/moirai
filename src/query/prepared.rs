@@ -284,9 +284,11 @@ impl DeltaSet {
         let mut settled = Settled::unvouched(world, plan);
         let cursor = Rc::clone(&self.cursor);
         // The first mention of a slot settles its membership. Repeated ones find nothing to do.
-        world
-            .changed_delta_slots(&cursor, plan)
-            .for_each(|slot| self.update(world, plan, &mut settled, slot));
+        for slots in world.changed_delta_slots(&cursor, plan) {
+            for slot in slots {
+                self.update(world, plan, &mut settled, slot);
+            }
+        }
     }
 
     #[inline(always)]
@@ -910,7 +912,10 @@ mod tests {
         assert_eq!(world.query_delta_sequences_for_test(), alloc::vec![0, 1]);
 
         let changed = world.changed_delta_slots(&cursor, &plan);
-        assert_eq!(changed.collect::<Vec<_>>(), [entity.slot(); 2]);
+        assert_eq!(
+            changed.into_iter().flatten().collect::<Vec<_>>(),
+            [entity.slot(); 2]
+        );
         assert_eq!(cursor.get(), 2);
     }
 
@@ -933,11 +938,15 @@ mod tests {
 
         cursor.set(0);
         let changed = world.changed_delta_slots(&cursor, &plan);
-        assert_eq!(changed.collect::<Vec<_>>(), [entity.slot(); 2]);
+        assert_eq!(
+            changed.into_iter().flatten().collect::<Vec<_>>(),
+            [entity.slot(); 2]
+        );
         assert_eq!(cursor.get(), 4);
 
         cursor.set(99);
-        assert_eq!(world.changed_delta_slots(&cursor, &plan).count(), 0);
+        let changed = world.changed_delta_slots(&cursor, &plan);
+        assert_eq!(changed.into_iter().flatten().count(), 0);
         assert_eq!(cursor.get(), 4);
     }
 

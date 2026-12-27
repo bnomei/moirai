@@ -128,17 +128,21 @@ impl World {
     }
 
     /// Slots with a change to a component of `plan` since `cursor`, oldest first and possibly
-    /// repeated. Moves the cursor to the end of the log.
+    /// repeated, in the two parts of the log's ring buffer. Moves the cursor to the end of the log.
     pub(crate) fn changed_delta_slots<'a>(
         &'a self,
         cursor: &core::cell::Cell<u64>,
         plan: &'a ResolvedPlan,
-    ) -> impl Iterator<Item = u32> + 'a {
+    ) -> [impl Iterator<Item = u32> + 'a; 2] {
         let offset = self.query_delta_offset(cursor.replace(self.query_delta_next_sequence));
-        self.query_delta_changes
-            .range(offset..)
-            .filter(|change| plan_depends_on_component(plan, change.component_index))
-            .map(|change| change.slot)
+        let (old, new) = self.query_delta_changes.as_slices();
+        let seen = offset.min(old.len());
+        [&old[seen..], &new[offset - seen..]].map(|changes| {
+            changes
+                .iter()
+                .filter(|change| plan_depends_on_component(plan, change.component_index))
+                .map(|change| change.slot)
+        })
     }
 
     /// The entity that lives in a slot, if any.
