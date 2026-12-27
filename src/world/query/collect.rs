@@ -77,13 +77,13 @@ fn collect_rows(
             if let Some(slots) = world.sparse_dense_slots(component_index) {
                 let open =
                     Settled::open(world, plan, [component_index; 2], false, window.is_some());
-                collect_run(world, plan, None, slots, open, window, out);
+                collect_run(world, plan, None, slots, &open, window, out);
             }
         }
         &TraversalSource::Table { component_index } => {
             let open = Settled::open(world, plan, [component_index; 2], true, window.is_some());
             for (archetype, slots) in world.archetypes.runs(&plan.terms) {
-                collect_run(world, plan, Some(archetype), slots, open, window, out);
+                collect_run(world, plan, Some(archetype), slots, &open, window, out);
             }
         }
         TraversalSource::Exact { ids } => {
@@ -104,7 +104,7 @@ fn collect_run(
     plan: &ResolvedPlan,
     archetype: Option<usize>,
     slots: &[u32],
-    mut open: Option<Settled<'_>>,
+    open: &Option<Settled<'_>>,
     window: Option<Window>,
     out: &mut Vec<EntityId>,
 ) {
@@ -113,6 +113,7 @@ fn collect_run(
         let rows = Rows::Slots(slots);
         let ticks = world.window_ticks(plan, rows, archetype);
         if !matches!(ticks, WindowTicks::Unknown) {
+            let mut open = *open;
             let mut row = world.next_in_window(ticks, rows, 0, window);
             while let Some(&slot) = slots.get(row) {
                 if open
@@ -126,16 +127,17 @@ fn collect_run(
             return;
         }
     }
-    let Some(mut settled) = open else {
+    let Some(settled) = open else {
         return out.extend(slots.iter().map(|&slot| entity(slot)));
     };
     if let (Some(stores), None) = (settled.mask(), window) {
         return if settled.tables_open() {
-            collect_admitted(world, plan, slots, settled, out)
+            collect_admitted(world, plan, slots, *settled, out)
         } else {
             collect_masked(world, slots, stores, out)
         };
     }
+    let mut settled = *settled;
     for &slot in slots {
         // Rows without a match never have their entity put together.
         if settled.passes(world, slot, plan) {

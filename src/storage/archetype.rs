@@ -66,17 +66,19 @@ pub(crate) struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
+    #[inline(always)]
     pub(crate) fn column<T: 'static>(self, index: usize) -> Cells<'a, T> {
-        let at = self.signature.position(index as u32).expect(ALIGNED);
+        let at = self.signature.column(index as u32).expect(ALIGNED);
         bind(&mut *self.columns[at]).expect(ALIGNED)
     }
 
+    #[inline(always)]
     pub(crate) fn column_pair<A: 'static, B: 'static>(
         self,
         index_a: usize,
         index_b: usize,
     ) -> (Cells<'a, A>, Cells<'a, B>) {
-        let at = |index| self.signature.position(index as u32).expect(ALIGNED);
+        let at = |index| self.signature.column(index as u32).expect(ALIGNED);
         let (a, b) = two_columns(self.columns, at(index_a), at(index_b));
         (bind(a).expect(ALIGNED), bind(b).expect(ALIGNED))
     }
@@ -91,19 +93,41 @@ fn bind<T: 'static>(column: &mut dyn ErasedTableColumn) -> Option<Cells<'_, T>> 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Signature {
     components: Vec<u32>,
+    /// Bit i is set for each component i below 32, which answers for most components at once.
+    low: u32,
 }
 
 impl Signature {
-    fn contains(&self, component_index: u32) -> bool {
-        self.components.binary_search(&component_index).is_ok()
+    fn new(components: Vec<u32>) -> Self {
+        let bits = components.iter().filter(|&&i| i < 32).map(|&i| 1 << i);
+        let low = bits.fold(0, |low, bit| low | bit);
+        Self { components, low }
     }
 
+    fn contains(&self, component_index: u32) -> bool {
+        if component_index < 32 {
+            self.low >> component_index & 1 != 0
+        } else {
+            self.components.binary_search(&component_index).is_ok()
+        }
+    }
+
+    /// Asked once per table. Every loop over tables would otherwise carry its own copy.
+    #[inline(never)]
     fn satisfies(&self, terms: &[Term]) -> bool {
         terms
             .iter()
             .all(|term| !term.table || self.contains(term.index) == term.wanted)
     }
 
+    /// [`Self::position`] for code that asks once per table or structural change. One shared copy
+    /// saves about 200 bytes in each caller.
+    #[inline(never)]
+    fn column(&self, component_index: u32) -> Option<usize> {
+        self.position(component_index)
+    }
+
+    #[inline(always)]
     fn position(&self, component_index: u32) -> Option<usize> {
         if self.components.len() <= 16 {
             self.components.iter().position(|&i| i == component_index)
@@ -253,7 +277,7 @@ impl ArchetypeStorage {
     }
 
     pub(crate) fn table_values<T: 'static>(&self, archetype: usize, index: u32) -> Option<&[T]> {
-        let column = self.signatures[archetype].position(index)?;
+        let column = self.signatures[archetype].column(index)?;
         Some(
             self.columns[archetype][column]
                 .as_any()
@@ -296,8 +320,8 @@ impl ArchetypeStorage {
             let mut location = location.ok_or_else(|| missing(entity))?;
             let archetype = location.archetype;
             let signature = &self.signatures[archetype as usize];
-            let col_a = signature.position(index_a).ok_or_else(|| missing(entity))?;
-            let col_b = signature.position(index_b).ok_or_else(|| missing(entity))?;
+            let col_a = signature.column(index_a).ok_or_else(|| missing(entity))?;
+            let col_b = signature.column(index_b).ok_or_else(|| missing(entity))?;
             if col_a == col_b {
                 return Err(missing(entity));
             }
@@ -354,7 +378,7 @@ impl ArchetypeStorage {
         let mut pending = rows.next();
         while let Some((mut slot, mut row, mut location)) = pending {
             let archetype = location.archetype;
-            let at = self.signatures[archetype as usize].position(component_index as u32);
+            let at = self.signatures[archetype as usize].column(component_index as u32);
             let mut cells =
                 at.map(|at| bind::<T>(&mut *self.columns[archetype as usize][at]).expect(ALIGNED));
             loop {
@@ -397,7 +421,7 @@ impl ArchetypeStorage {
         while let Some((mut entity, mut tick, location)) = pending {
             let found = location.and_then(|location| {
                 let signature = &self.signatures[location.archetype as usize];
-                Some((location, signature.position(component_index)?))
+                Some((location, signature.column(component_index)?))
             });
             let Some((mut location, at)) = found else {
                 return visit(entity, tick, None);
@@ -417,7 +441,7 @@ impl ArchetypeStorage {
                 } else {
                     cells.get(row)
                 };
-                visit(entity, tick, value)?;
+                visit(entity, tick, Some(value.expect(ALIGNED)))?;
                 pending = rows.next();
                 match pending {
                     Some((next, next_tick, Some(at))) if at.archetype == archetype => {
@@ -455,7 +479,7 @@ impl ArchetypeStorage {
             return false;
         };
         if self.signatures[source.archetype as usize]
-            .position(component)
+            .column(component)
             .is_none()
         {
             return false;
@@ -504,8 +528,8 @@ impl ArchetypeStorage {
             .sum()
     }
 
-    /// Archetypes satisfying all table terms, with their row slots; sparse terms are checked
-    /// elsewhere.
+    /// Archetypes with rows that satisfy all table terms, with their row slots; sparse terms are
+    /// checked elsewhere.
     pub(crate) fn runs<'a>(
         &'a self,
         terms: &'a [Term],
@@ -514,7 +538,7 @@ impl ArchetypeStorage {
             .iter()
             .zip(&self.entity_slots)
             .enumerate()
-            .filter(move |(_, (signature, _))| signature.satisfies(terms))
+            .filter(move |(_, (signature, slots))| !slots.is_empty() && signature.satisfies(terms))
             .map(|(archetype, (_, slots))| (archetype, slots.as_slice()))
     }
 
@@ -535,7 +559,7 @@ impl ArchetypeStorage {
             .iter()
             .zip(&self.entity_slots)
             .zip(&mut self.columns)
-            .filter(move |((signature, _), _)| signature.satisfies(terms))
+            .filter(move |((signature, slots), _)| !slots.is_empty() && signature.satisfies(terms))
             .map(|((signature, slots), columns)| Table {
                 slots,
                 signature,
@@ -544,8 +568,9 @@ impl ArchetypeStorage {
     }
 
     pub(crate) fn run(&self, archetype: usize, terms: &[Term]) -> &[u32] {
-        if self.signatures[archetype].satisfies(terms) {
-            &self.entity_slots[archetype]
+        let slots = &self.entity_slots[archetype];
+        if !slots.is_empty() && self.signatures[archetype].satisfies(terms) {
+            slots
         } else {
             &[]
         }
@@ -645,7 +670,7 @@ impl ArchetypeStorage {
             None if wanted().next().is_none() => None,
             None => {
                 let components = wanted().collect();
-                Some(self.create_archetype(Signature { components }))
+                Some(self.create_archetype(Signature::new(components)))
             }
         };
         let edge = Edge {
