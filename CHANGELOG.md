@@ -2,6 +2,20 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.7.0 — 2026-12-27
+
+### Changed
+
+- Prepared queries can read aligned sparse component pairs by row. Change filters scan
+  ticks in batches, and `DeltaMembership` processes the change log without copying it.
+- Repeated tuple spawns can fill their destination table directly. Deferred inserts reuse
+  a queue per component type while preserving command order.
+- Component lifecycle channels store packed entity IDs and reconstruct notifications
+  when read.
+- The [host benchmarks](README.md#performance) took 21.6% less time for 1,024 active
+  asteroids, 14.3% less with 1,024 active out of 4,096, and 31.8% less for the scheduled
+  grass update compared with 0.6.0.
+
 ## 0.6.0 — 2026-12-27
 
 ### Breaking changes
@@ -29,8 +43,9 @@ All notable public API changes to Moirai are documented here. The crate follows 
   table component. Event channels store payloads in typed queues and reuse cleared entries.
 - Resource access avoids redundant type checks. Query preparation, deferred inserts and
   resource initialization share more code across types to reduce embedded binary size.
-- The [host benchmarks](README.md#performance) compare sparse asteroid and grass workloads
-  against 0.5.0. Rust 1.75 and `no_std + alloc` remain supported.
+- Compared with 0.5.0, the sparse host benchmarks took 21.4% less time for 1,024 active
+  asteroids, 23.1% less with 1,024 active out of 4,096, and 14.0% less for the scheduled
+  grass update. Rust 1.75 and `no_std + alloc` remain supported.
 
 ## 0.5.0 — 2026-12-23
 

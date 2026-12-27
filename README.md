@@ -11,23 +11,21 @@ Moirai is a small, deterministic, single-threaded entity-component-system librar
 and headless games. It combines checked world construction, validated schedules, prepared queries,
 typed events, fixed-step execution, diagnostics, and replay support in a `no_std + alloc` crate.
 
-**Upgrading from 0.5?** Moirai 0.6 changes how helpers can borrow a
-[`ComponentReader`](#read-one-component-across-known-entities). See the
-[changelog](CHANGELOG.md) for the migration and memory tradeoffs.
-
 **Single-threaded** · **`no_std + alloc` by default** · **zero runtime dependencies** ·
 **checked schedules** · **deterministic replay**
 
 ## Performance
 
-Moirai 0.6 checks sparse component and tag membership in batches. Filtered updates can
-often visit matching rows directly, without building a temporary list of entity IDs.
+Moirai 0.7 speeds up repeated queries over pairs of sparse components. When both stores
+list entities in the same order, a prepared query can read both values by row instead of
+looking up the second component for each entity. When every row matches, `Membership`
+and `Result` queries can also traverse the store directly instead of an ID list.
 
-| Sparse storage workload | 0.5.0 | 0.6.0 | Time change |
+| Sparse storage workload | 0.6.0 | 0.7.0 | Time change |
 | --- | ---: | ---: | ---: |
-| Move 1,024 asteroids and stage collision candidates | 16.29 µs | 12.81 µs | −21.4% |
-| Same work with 1,024 active out of 4,096 | 22.10 µs | 17.00 µs | −23.1% |
-| Update 1,024 visible grass entities in a scheduled fixed step | 19.64 µs | 16.90 µs | −14.0% |
+| Move 1,024 asteroids and stage collision candidates | 12.78 µs | 10.02 µs | −21.6% |
+| Same work with 1,024 active out of 4,096 | 16.55 µs | 14.19 µs | −14.3% |
+| Update 1,024 visible grass entities in a scheduled fixed step | 16.77 µs | 11.43 µs | −31.8% |
 
 These are individual operations on x86-64 Linux with lifecycle events enabled. Each time
 is the median of five run medians, alternating versions, using Rust 1.101.0 and default
@@ -68,7 +66,7 @@ This writes a dependency entry like:
 
 ```toml
 [dependencies]
-moirai = { package = "moirai-for-games", version = "0.6" }
+moirai = { package = "moirai-for-games", version = "0.7" }
 ```
 
 ### Run your first app
@@ -175,10 +173,9 @@ Creating a reader checks registration even for an empty list. Each read checks t
 and returns `None` for a missing value. Tags carry no value, so use `world.has_tag` for
 membership. Finish using the reader and its references before mutating the world.
 
-In 0.6 the reader caches the last table column it visited. If a helper takes a reader
+The reader caches the last table column it visited. If a helper takes a reader
 by reference, use `&ComponentReader<'_, Health>` so the borrow of the reader can be
-shorter than its borrow of the world. Ordinary calls to `world.reader()` and `get()`
-need no changes.
+shorter than its borrow of the world.
 
 ### Choose which components emit lifecycle events
 
