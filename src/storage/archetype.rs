@@ -259,7 +259,7 @@ impl ArchetypeStorage {
     pub fn get_table<T: 'static>(&self, entity: EntityId, component_index: u32) -> Option<&T> {
         let (archetype, row) = self.locate(entity.slot())?;
         let column = self.column_of(archetype, component_index)?;
-        self.value_at((archetype, column), row)
+        self.column_values(archetype, column)?.get(row)
     }
 
     pub(crate) fn column_of(&self, archetype: u32, component_index: u32) -> Option<u32> {
@@ -267,23 +267,16 @@ impl ArchetypeStorage {
         Some(column as u32)
     }
 
-    /// The value in a row of the given archetype and column, if the column holds `T`.
-    pub(crate) fn value_at<T: 'static>(&self, at: (u32, u32), row: usize) -> Option<&T> {
-        self.columns[at.0 as usize][at.1 as usize]
-            .as_any()
-            .downcast_ref::<TypedTableColumn<T>>()?
-            .values()
-            .get(row)
+    /// The values in a column of the given archetype, if the column holds `T`.
+    #[inline(always)]
+    pub(crate) fn column_values<T: 'static>(&self, archetype: u32, column: u32) -> Option<&[T]> {
+        let column = self.columns[archetype as usize][column as usize].as_any();
+        Some(column.downcast_ref::<TypedTableColumn<T>>()?.values())
     }
 
     pub(crate) fn table_values<T: 'static>(&self, archetype: usize, index: u32) -> Option<&[T]> {
         let column = self.signatures[archetype].column(index)?;
-        Some(
-            self.columns[archetype][column]
-                .as_any()
-                .downcast_ref::<TypedTableColumn<T>>()?
-                .values(),
-        )
+        self.column_values(archetype as u32, column as u32)
     }
 
     pub(crate) fn table_value_and_changed_mut<T: 'static>(

@@ -24,8 +24,8 @@ enum Storage<'w, T: 'static> {
     Sparse(&'w TypedSparseStorage<T>),
     Table {
         index: u32,
-        /// Archetype and column of the last value read. Neighboring entities tend to share them.
-        last: Cell<(u32, u32)>,
+        /// Archetype of the last value read, and its column. Neighboring entities tend to share it.
+        last: Cell<(u32, &'w [T])>,
     },
     Tag,
 }
@@ -56,7 +56,7 @@ impl World {
         } else if self.registry.entry_is_table(index) {
             Storage::Table {
                 index: index as u32,
-                last: Cell::new((u32::MAX, 0)),
+                last: Cell::new((u32::MAX, &[])),
             }
         } else {
             Storage::Sparse(
@@ -91,13 +91,21 @@ impl<'w, T: 'static> ComponentReader<'w, T> {
 
     /// Kept out of [`Self::get`], so that sparse reads stay small enough to inline.
     #[inline(never)]
-    fn table_value(&self, entity: EntityId, index: u32, last: &Cell<(u32, u32)>) -> Option<&'w T> {
+    fn table_value(
+        &self,
+        entity: EntityId,
+        index: u32,
+        last: &Cell<(u32, &'w [T])>,
+    ) -> Option<&'w T> {
         let archetypes = &self.world.archetypes;
         let (archetype, row) = archetypes.locate(entity.slot())?;
-        if last.get().0 != archetype {
-            last.set((archetype, archetypes.column_of(archetype, index)?));
+        let (known, mut values) = last.get();
+        if known != archetype {
+            values =
+                archetypes.column_values(archetype, archetypes.column_of(archetype, index)?)?;
+            last.set((archetype, values));
         }
-        archetypes.value_at(last.get(), row)
+        values.get(row)
     }
 }
 
