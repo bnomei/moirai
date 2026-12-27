@@ -91,20 +91,20 @@ fn table_values<T: 'static>(world: &World, archetype: usize, index: usize) -> &[
         .unwrap_or_default()
 }
 
-/// Compact type-change key for walks with columns bound before covariant widening.
+/// Compact type-change key for walks with columns bound before covariant widening. Never 0.
 /// Hashing avoids retaining a full [`TypeId`] in the per-poll state.
 #[inline(always)]
-fn type_key<T: 'static>() -> u64 {
+fn type_key<T: 'static>() -> usize {
     let mut hasher = FnvHasher::new();
     TypeId::of::<T>().hash(&mut hasher);
-    hasher.finish()
+    hasher.finish() as usize | 1
 }
 
 /// The components that a walk reads for each candidate.
 trait Columns<'w> {
     type Item;
 
-    fn type_key() -> u64;
+    fn type_key() -> usize;
 
     /// Moves to the rows of one archetype table that satisfies the plan.
     fn enter(&mut self, world: &'w World, archetype: usize);
@@ -119,7 +119,7 @@ impl<'w, T: 'static> Columns<'w> for Column<'w, T> {
     type Item = &'w T;
 
     #[inline(always)]
-    fn type_key() -> u64 {
+    fn type_key() -> usize {
         type_key::<T>()
     }
 
@@ -158,7 +158,7 @@ impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) 
     type Item = (&'w A, &'w B);
 
     #[inline(always)]
-    fn type_key() -> u64 {
+    fn type_key() -> usize {
         type_key::<(A, B)>()
     }
 
@@ -199,8 +199,11 @@ struct Walk<'w, 'c, C> {
     row: usize,
     archetypes: &'w [usize],
     columns: C,
-    /// Type-change key for the resolved columns; absent for widening-safe slices or a stopped walk.
-    bound: Option<u64>,
+    /// Type-change key for the resolved columns; 0 for widening-safe slices or a stopped walk.
+    bound: usize,
+    /// The key of a walk without `open`, else 0. One comparison tells [`Self::next`] that nothing
+    /// but the components is left to test and that the walk was not widened.
+    ready: usize,
 }
 
 /// The parts of a read that do not depend on its component types.
@@ -286,6 +289,7 @@ impl<'w, 'c> Reading<'w, 'c> {
             settled,
             ticks: world.window_ticks(plan, rows, None),
         });
+        let ready = if open.is_none() { C::type_key() } else { 0 };
         Ok(Walk {
             world,
             plan,
@@ -296,7 +300,8 @@ impl<'w, 'c> Reading<'w, 'c> {
             row: 0,
             archetypes: archetypes.unwrap_or_default(),
             columns,
-            bound: Some(C::type_key()),
+            bound: C::type_key(),
+            ready,
         })
     }
 }
@@ -304,12 +309,12 @@ impl<'w, 'c> Reading<'w, 'c> {
 impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     #[inline(always)]
     fn stop_if_widened(&mut self) {
-        if self.bound.is_some_and(|bound| bound != C::type_key()) {
+        if self.bound != 0 && self.bound != C::type_key() {
             self.rows = Rows::Live(&[]);
             self.row = 0;
             self.open = None;
             self.archetypes = &[];
-            self.bound = None;
+            self.bound = 0;
         }
     }
 
@@ -387,8 +392,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     /// loop: the setup that a loop moves ahead of itself would cost more than the read.
     #[inline(always)]
     fn next(&mut self) -> Option<(EntityId, C::Item)> {
-        self.stop_if_widened();
-        if self.open.is_none() {
+        if self.ready == C::type_key() {
             if let Some(Some(found)) = self.step() {
                 return Some(found);
             }
@@ -398,6 +402,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
 
     #[inline(never)]
     fn search(&mut self) -> Option<(EntityId, C::Item)> {
+        self.stop_if_widened();
         loop {
             if self.open.is_some() {
                 while let Some(tested) = self.step_open() {
@@ -495,7 +500,7 @@ impl<'w, 'c, T: 'static> Query1<'w, 'c, T> {
         })?;
         if driver.is_some() {
             // This typed slice remains valid under covariance without another registry lookup.
-            walk.bound = None;
+            walk.bound = 0;
         }
         Ok(Self { walk })
     }
