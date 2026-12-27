@@ -82,26 +82,42 @@ fn resolve_terms(registry: &ComponentRegistry, scratch: &QueryResolveScratch) ->
     .collect()
 }
 
-pub(super) fn prepare_query1<'a, T: 'static>(
-    world: &World,
-    spec: &'a QuerySpec,
-    scratch: &'a mut QueryResolveScratch,
-) -> Result<PreparedSpec<'a>, QueryError> {
-    let primary = resolve_component::<T>(world)?;
-    prepare_for_components(world, spec, scratch, primary, None)
+/// All that planning a query needs to know of a component type.
+#[derive(Clone, Copy)]
+pub(crate) struct ComponentType {
+    id: TypeId,
+    name: &'static str,
 }
 
-pub(super) fn prepare_query2<'a, A: 'static, B: 'static>(
+impl ComponentType {
+    pub(crate) fn of<T: 'static>() -> Self {
+        Self {
+            id: TypeId::of::<T>(),
+            name: type_name::<T>(),
+        }
+    }
+}
+
+/// The index of a query's second component, if any, and whether it is stored in tables.
+pub(crate) type SecondComponent = Option<(usize, bool)>;
+
+pub(super) fn prepare_query<'a>(
     world: &World,
     spec: &'a QuerySpec,
     scratch: &'a mut QueryResolveScratch,
-) -> Result<(PreparedSpec<'a>, usize, bool), QueryError> {
-    let primary = resolve_component::<A>(world)?;
-    let second = resolve_component::<B>(world)?;
-    let index = second.index();
-    let is_table = world.registry_is_table(&second);
-    let prepared = prepare_for_components(world, spec, scratch, primary, Some((index, is_table)))?;
-    Ok((prepared, index, is_table))
+    first: ComponentType,
+    second: Option<ComponentType>,
+) -> Result<(PreparedSpec<'a>, SecondComponent), QueryError> {
+    let primary = resolve_component(world, first)?;
+    let second = match second {
+        Some(second) => {
+            let id = resolve_component(world, second)?;
+            Some((id.index(), world.registry_is_table(&id)))
+        }
+        None => None,
+    };
+    let prepared = prepare_for_components(world, spec, scratch, primary, second)?;
+    Ok((prepared, second))
 }
 
 // Keep type-independent planning shared across typed query instantiations.
@@ -347,11 +363,11 @@ fn validate_overlaps(scratch: &QueryResolveScratch) -> Result<(), QueryError> {
     )
 }
 
-fn resolve_component<T: 'static>(world: &World) -> Result<ComponentId, QueryError> {
+fn resolve_component(world: &World, component: ComponentType) -> Result<ComponentId, QueryError> {
     world
-        .registry_id_of::<T>()
+        .registry_id_of_type(component.id)
         .ok_or_else(|| QueryError::UnregisteredComponent {
-            name: String::from(type_name::<T>()),
+            name: String::from(component.name),
         })
 }
 

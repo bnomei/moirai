@@ -17,4 +17,4 @@ pub(crate) mod plan_cache;
 mod query1;
 mod query2;
 pub(crate) mod result_cache;
-mod spec;
+pub(crate) mod spec;

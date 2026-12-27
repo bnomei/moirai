@@ -22,6 +22,7 @@ use crate::world::query::filter::{
     entity_matches_structural, validate_exact_availability, validate_exact_ids, Settled,
 };
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
+use crate::world::query::spec::{ComponentType, SecondComponent};
 use crate::world::{World, WorldOwner};
 
 /// How a prepared query reuses its plan or materializes matching entity ids between executions.
@@ -337,9 +338,9 @@ impl World {
         spec: QuerySpec,
         policy: QueryPolicy,
     ) -> Result<PreparedQuery1<T>, QueryError> {
-        let plan = self.resolve_query1_plan::<T>(&spec)?;
+        let (binding, _) = Binding::new(self, spec, policy, ComponentType::of::<T>(), None)?;
         Ok(PreparedQuery1 {
-            binding: Binding::new(self, plan, policy)?,
+            binding,
             marker: PhantomData,
         })
     }
@@ -353,9 +354,11 @@ impl World {
         spec: QuerySpec,
         policy: QueryPolicy,
     ) -> Result<PreparedQuery2<A, B>, QueryError> {
-        let (plan, index, is_table) = self.resolve_query2_plan::<A, B>(&spec)?;
+        let second = Some(ComponentType::of::<B>());
+        let (binding, second) = Binding::new(self, spec, policy, ComponentType::of::<A>(), second)?;
+        let (index, is_table) = second.expect("a second component was resolved");
         Ok(PreparedQuery2 {
-            binding: Binding::new(self, plan, policy)?,
+            binding,
             second: Second {
                 index,
                 is_table,
@@ -370,19 +373,25 @@ impl World {
 }
 
 impl Binding {
+    /// Takes the spec, so that not every typed caller has to drop it.
+    #[inline(never)]
     fn new(
         world: &mut World,
-        plan: Rc<ResolvedPlan>,
+        spec: QuerySpec,
         policy: QueryPolicy,
-    ) -> Result<Self, QueryError> {
+        first: ComponentType,
+        second: Option<ComponentType>,
+    ) -> Result<(Self, SecondComponent), QueryError> {
+        let (plan, second) = world.resolve_plan(&spec, first, second)?;
         validate_exact_ids(world, &plan)?;
-        Ok(Self {
+        let binding = Self {
             owner: world.owner_token(),
             materialization: Materialization::build(world, &plan, policy)?,
             plan,
             caught_up_with: 0,
             mutation_scratch: Vec::new(),
-        })
+        };
+        Ok((binding, second))
     }
 
     /// Catches up with the world and opens the window.

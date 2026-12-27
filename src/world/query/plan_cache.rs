@@ -7,7 +7,7 @@ use crate::query::{QueryError, QuerySpec};
 use crate::world::World;
 
 use super::plan::{ResolvedPlan, TraversalSource};
-use super::spec::{prepare_query1, prepare_query2, resolve_entities};
+use super::spec::{prepare_query, resolve_entities, ComponentType, SecondComponent};
 
 /// Specs come from code and are few, but a list of exact ids may never come back. The cache keeps
 /// only this many plans with such lists.
@@ -65,31 +65,37 @@ impl World {
         &mut self,
         spec: &QuerySpec,
     ) -> Result<Rc<ResolvedPlan>, QueryError> {
-        let mut scratch = self.query_resolve_scratch.borrow_mut();
-        let prepared = prepare_query1::<T>(self, spec, &mut scratch)?;
-        if let Some(plan) = self.cached_plan(prepared.fingerprint) {
-            return Ok(Rc::clone(plan));
-        }
-        let plan = prepared.into_plan(&self.registry, None);
-        drop(scratch);
-        Ok(self.cache_plan(plan))
+        let (plan, _) = self.resolve_plan(spec, ComponentType::of::<T>(), None)?;
+        Ok(plan)
     }
 
     pub(crate) fn resolve_query2_plan<A: 'static, B: 'static>(
         &mut self,
         spec: &QuerySpec,
     ) -> Result<(Rc<ResolvedPlan>, usize, bool), QueryError> {
+        let second = Some(ComponentType::of::<B>());
+        let (plan, second) = self.resolve_plan(spec, ComponentType::of::<A>(), second)?;
+        let (index, is_table) = second.expect("a second component was resolved");
+        Ok((plan, index, is_table))
+    }
+
+    /// Resolves a query for one or two components. Queries of all types share this code.
+    #[inline(never)]
+    pub(crate) fn resolve_plan(
+        &mut self,
+        spec: &QuerySpec,
+        first: ComponentType,
+        second: Option<ComponentType>,
+    ) -> Result<(Rc<ResolvedPlan>, SecondComponent), QueryError> {
         let mut scratch = self.query_resolve_scratch.borrow_mut();
-        let (prepared, second_index, second_is_table) =
-            prepare_query2::<A, B>(self, spec, &mut scratch)?;
-        let fingerprint = prepared.fingerprint;
-        if let Some(plan) = self.cached_plan(fingerprint) {
-            return Ok((Rc::clone(plan), second_index, second_is_table));
+        let (prepared, second) = prepare_query(self, spec, &mut scratch, first, second)?;
+        if let Some(plan) = self.cached_plan(prepared.fingerprint) {
+            return Ok((Rc::clone(plan), second));
         }
-        let second = Some((&*self, second_index, second_is_table));
-        let plan = prepared.into_plan(&self.registry, second);
+        let driver = second.map(|(index, is_table)| (&*self, index, is_table));
+        let plan = prepared.into_plan(&self.registry, driver);
         drop(scratch);
-        Ok((self.cache_plan(plan), second_index, second_is_table))
+        Ok((self.cache_plan(plan), second))
     }
 }
 

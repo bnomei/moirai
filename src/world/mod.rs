@@ -703,6 +703,7 @@ impl World {
         self.owner.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn registry_id_of<T: 'static>(&self) -> Option<ComponentId> {
         self.registry.id_of::<T>(&self.owner)
     }
