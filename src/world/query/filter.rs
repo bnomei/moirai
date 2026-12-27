@@ -40,12 +40,85 @@ pub(crate) enum WindowTicks<'w> {
     Table { index: u32, added: bool },
 }
 
-impl WindowTicks<'_> {
-    /// Counts up to 32 consecutive in-window rows from `from`; returns 0 without row-aligned ticks.
-    pub(crate) fn stretch(self, from: usize, window: &Window) -> usize {
-        let Self::Run(ticks) = self else { return 0 };
-        let next = ticks[from..].iter().take(32);
-        next.take_while(|&&tick| inside(tick, window)).count()
+/// Matching rows of a run: bit i denotes row `end - 32 + i`. No bits are left at the end of a run.
+#[derive(Clone, Copy)]
+pub(crate) struct Matches {
+    pub end: usize,
+    pub rows: u32,
+}
+
+impl Matches {
+    /// Before the first row of a run.
+    pub(crate) const NONE: Self = Self { end: 0, rows: 0 };
+
+    #[inline(always)]
+    pub(crate) fn pop(&mut self) -> Option<usize> {
+        if self.rows == 0 {
+            return None;
+        }
+        let row = self.rows.trailing_zeros() as usize;
+        self.rows &= self.rows - 1;
+        Some(self.end + row - 32)
+    }
+
+    /// Drops the rows whose slots do not satisfy the open structural terms.
+    fn retain(
+        &mut self,
+        settled: &mut Settled<'_>,
+        world: &World,
+        slots: &[u32],
+        plan: &ResolvedPlan,
+    ) {
+        let skipped = self.rows.trailing_zeros();
+        let first = self.end + skipped as usize - 32;
+        let passing = settled.passing(world, &slots[first..self.end], plan);
+        self.rows &= passing << skipped;
+    }
+}
+
+/// Which of up to 32 ticks are at most `width` newer than `since`, from bit 0.
+#[inline(always)]
+fn newer_rows(ticks: &[u64], since: u64, width: u64) -> u32 {
+    let last_first = ticks.iter().rev();
+    last_first.fold(0, |rows, &tick| {
+        rows << 1 | u32::from(tick.wrapping_sub(since).wrapping_sub(1) < width)
+    })
+}
+
+/// Finds the next rows with a tick in the window, a few at a time while there is none.
+#[inline(never)]
+fn next_newer(ticks: &[u64], from: usize, (since, now): &Window) -> Matches {
+    const GROUP: usize = 8;
+    let (since, width) = (since.raw(), now.raw().saturating_sub(since.raw()));
+    let mut end = from;
+    while let Some(group) = ticks.get(end..end + GROUP) {
+        end += GROUP;
+        if group.iter().all(|&tick| tick <= since) {
+            continue;
+        }
+        let rows = newer_rows(group, since, width);
+        // Rows often change together, as in a pass over all of them.
+        if rows == u32::MAX >> (32 - GROUP) {
+            if let Some(more) = ticks.get(end..end + 32 - GROUP) {
+                let rows = rows | newer_rows(more, since, width) << GROUP;
+                return Matches {
+                    end: end + 32 - GROUP,
+                    rows,
+                };
+            }
+        }
+        if rows != 0 {
+            return Matches {
+                end,
+                rows: rows << (32 - GROUP),
+            };
+        }
+    }
+    let rest = ticks.get(end..).unwrap_or_default();
+    let rows = newer_rows(rest, since, width).checked_shl(32 - rest.len() as u32);
+    Matches {
+        end: end + rest.len(),
+        rows: rows.unwrap_or(0),
     }
 }
 
@@ -76,17 +149,19 @@ impl World {
             (false, _) => {
                 let (by_slot, ticks) = self.sparse_stores[index].ticks(added);
                 let drives = matches!(plan.traversal, TraversalSource::Sparse { component_index } if component_index == index);
-                if drives && matches!(rows, Rows::Slots(_)) {
-                    WindowTicks::Run(ticks)
-                } else {
-                    WindowTicks::Sparse(by_slot, ticks)
+                match (rows, self.sparse_dense_slots(index)) {
+                    // Entities that got both components together lie in the same order, which is
+                    // cheaper to compare than to find the tick of each row.
+                    (Rows::Slots(slots), Some(own)) if drives || own.starts_with(slots) => {
+                        WindowTicks::Run(&ticks[..slots.len()])
+                    }
+                    _ => WindowTicks::Sparse(by_slot, ticks),
                 }
             }
         }
     }
 
-    /// Finds the first in-window row at or after `from`, or the run's end.
-    /// Unknown ticks leave `from` unchanged; the caller must apply the full temporal test.
+    /// Finds the next rows at or after `from` with a tick in the window, which must be known.
     #[inline(always)]
     pub(crate) fn next_in_window(
         &self,
@@ -94,11 +169,9 @@ impl World {
         rows: Rows<'_>,
         from: usize,
         window: &Window,
-    ) -> usize {
+    ) -> Matches {
         match ticks {
-            WindowTicks::Run(run) if run.get(from).is_some_and(|&tick| inside(tick, window)) => {
-                from
-            }
+            WindowTicks::Run(ticks) => next_newer(ticks, from, window),
             _ => self.search_window(ticks, rows, from, window),
         }
     }
@@ -110,11 +183,10 @@ impl World {
         rows: Rows<'_>,
         from: usize,
         window: &Window,
-    ) -> usize {
+    ) -> Matches {
         let inside = |&tick: &u64| inside(tick, window);
-        let (skipped, len) = match ticks {
-            WindowTicks::Unknown => (Some(0), 0),
-            WindowTicks::Run(ticks) => (ticks[from..].iter().position(inside), ticks.len()),
+        let skipped = match ticks {
+            WindowTicks::Unknown | WindowTicks::Run(_) => None,
             WindowTicks::Sparse(by_slot, ticks) => rows.find(from, |slot| {
                 // An absent row is past the end of the ticks.
                 let row = by_slot.get(slot as usize);
@@ -135,24 +207,43 @@ impl World {
                 })
             }
         };
-        skipped.map_or(len, |skipped| from + skipped)
+        let end = skipped.map_or(rows.len(), |skipped| from + skipped + 1);
+        Matches {
+            end,
+            rows: u32::from(skipped.is_some()) << 31,
+        }
+    }
+
+    /// Finds the next rows at or after `from` in the window that also satisfy the open terms.
+    /// The terms of listed ids are settled.
+    #[inline(always)]
+    pub(crate) fn next_matching(
+        &self,
+        ticks: WindowTicks<'_>,
+        rows: Rows<'_>,
+        from: usize,
+        window: &Window,
+        plan: &ResolvedPlan,
+        mut settled: Option<&mut Settled<'_>>,
+    ) -> Matches {
+        let mut from = from;
+        loop {
+            let mut found = self.next_in_window(ticks, rows, from, window);
+            if found.rows == 0 {
+                return found;
+            }
+            if let (Some(settled), Rows::Slots(slots)) = (&mut settled, rows) {
+                found.retain(settled, self, slots, plan);
+            }
+            if found.rows != 0 {
+                return found;
+            }
+            from = found.end;
+        }
     }
 }
 
 impl World {
-    /// Tests a live row's remaining structural terms, assuming covered components are present.
-    #[inline(never)]
-    pub(crate) fn row_passes(
-        &self,
-        rows: Rows<'_>,
-        row: usize,
-        plan: &ResolvedPlan,
-        settled: &mut Settled<'_>,
-    ) -> bool {
-        let entity = rows.entity(self, row);
-        entity.is_some_and(|entity| settled.passes(self, entity.slot(), plan))
-    }
-
     /// Matching-row mask for up to 32 candidates: bit i denotes row `from + i`.
     #[inline(never)]
     pub(crate) fn matching_rows(
@@ -181,18 +272,14 @@ impl Rows<'_> {
         }
     }
 
-    /// Rows skipped from `from` to the first slot that passes, and the length of the run.
+    /// Rows skipped from `from` to the first slot that passes.
     #[inline(always)]
-    fn find(self, from: usize, mut passes: impl FnMut(u32) -> bool) -> (Option<usize>, usize) {
+    fn find(self, from: usize, mut passes: impl FnMut(u32) -> bool) -> Option<usize> {
         match self {
-            Self::Slots(slots) => (
-                slots[from..].iter().position(|&slot| passes(slot)),
-                slots.len(),
-            ),
-            Self::Live(ids) | Self::Exact(ids) => (
-                ids[from..].iter().position(|id| passes(id.slot())),
-                ids.len(),
-            ),
+            Self::Slots(slots) => slots.get(from..)?.iter().position(|&slot| passes(slot)),
+            Self::Live(ids) | Self::Exact(ids) => {
+                ids.get(from..)?.iter().position(|id| passes(id.slot()))
+            }
         }
     }
 }
@@ -281,6 +368,41 @@ struct OpenTerms {
     wanted_table: bool,
 }
 
+impl OpenTerms {
+    /// Splits the open terms into one store test and what it cannot decide.
+    #[inline]
+    fn sort(plan: &ResolvedPlan, covered: [u32; 2], tables: bool) -> Self {
+        let mut open = Self {
+            stores: StoreTest::ANY,
+            masked: true,
+            tables: false,
+            wanted_table: false,
+        };
+        for term in &plan.terms {
+            if settles(term, covered, tables) {
+                continue;
+            }
+            if term.table {
+                open.tables = true;
+                open.wanted_table |= term.wanted;
+                continue;
+            }
+            let (word, bit) = StoreBits::place(term.index as usize);
+            // The first open sparse term picks the word that the mask tests.
+            if open.stores.is_any() {
+                open.stores.word = word;
+            }
+            if word == open.stores.word {
+                open.stores.mask |= bit;
+                open.stores.wanted |= if term.wanted { bit } else { 0 };
+            } else {
+                open.masked = false;
+            }
+        }
+        open
+    }
+}
+
 /// Stands for the archetype of an entity without table components.
 const NO_TABLE: u32 = u32::MAX;
 
@@ -303,7 +425,7 @@ impl<'w> Settled<'w> {
 
     /// Check all structural terms when the source list guarantees no component membership.
     pub(crate) fn unvouched(world: &'w World, plan: &ResolvedPlan) -> Self {
-        Self::NOTHING.with_stores(world, plan)
+        Self::new(world, plan, [u32::MAX; 2], false)
     }
 
     /// Remaining predicate state, or `None` when only covered component fetches remain.
@@ -316,15 +438,11 @@ impl<'w> Settled<'w> {
         tables: bool,
         temporal: bool,
     ) -> Option<Self> {
-        let settled = Self {
-            covered: covered.map(|index| index as u32),
-            tables,
-            ..Self::NOTHING
-        };
-        if settled.settles_all(plan) {
+        let covered = covered.map(|index| index as u32);
+        if settles_all(plan, covered, tables) {
             return (temporal && plan.windowed()).then_some(Self::TERMS);
         }
-        Some(settled.with_stores(world, plan))
+        Some(Self::new(world, plan, covered, tables))
     }
 
     /// Builds a mutation row test when no temporal or unsettled table predicates remain.
@@ -334,22 +452,18 @@ impl<'w> Settled<'w> {
         covered: [usize; 2],
         tables: bool,
     ) -> Option<RowTest<'_>> {
-        let settled = Self {
-            covered: covered.map(|index| index as u32),
-            tables,
-            ..Self::NOTHING
-        };
         if plan.windowed() {
             return None;
         }
-        if settled.settles_all(plan) {
+        let covered = covered.map(|index| index as u32);
+        if settles_all(plan, covered, tables) {
             return Some(RowTest::ANY);
         }
-        let open = settled.sort_terms(plan);
+        let open = OpenTerms::sort(plan, covered, tables);
         let test = RowTest {
             stores: open.stores,
             others: if open.masked { &[] } else { &plan.terms },
-            covered: settled.covered,
+            covered,
         };
         (!open.tables).then_some(test)
     }
@@ -369,56 +483,16 @@ impl<'w> Settled<'w> {
     }
 
     #[inline(never)]
-    fn settles_all(self, plan: &ResolvedPlan) -> bool {
-        plan.terms.iter().all(|term| self.settles(term))
-    }
-
-    #[inline(never)]
-    fn with_stores(mut self, world: &'w World, plan: &ResolvedPlan) -> Self {
-        let open = self.sort_terms(plan);
-        self.stores = open.stores.bind(world.allocator.stores());
-        self.masked = open.masked;
-        self.tables = !open.tables;
-        self.admitted = !open.wanted_table;
-        self
-    }
-
-    /// Splits the open terms into one store test and what it cannot decide.
-    #[inline]
-    fn sort_terms(&self, plan: &ResolvedPlan) -> OpenTerms {
-        let mut stores = StoreTest::ANY;
-        let (mut masked, mut tables, mut wanted_table) = (true, false, false);
-        for term in &plan.terms {
-            if self.settles(term) {
-                continue;
-            }
-            if term.table {
-                tables = true;
-                wanted_table |= term.wanted;
-                continue;
-            }
-            let (word, bit) = StoreBits::place(term.index as usize);
-            // The first open sparse term picks the word that the mask tests.
-            if stores.is_any() {
-                stores.word = word;
-            }
-            if word == stores.word {
-                stores.mask |= bit;
-                stores.wanted |= if term.wanted { bit } else { 0 };
-            } else {
-                masked = false;
-            }
+    fn new(world: &'w World, plan: &ResolvedPlan, covered: [u32; 2], tables: bool) -> Self {
+        let open = OpenTerms::sort(plan, covered, tables);
+        Self {
+            covered,
+            tables: !open.tables,
+            masked: open.masked,
+            stores: open.stores.bind(world.allocator.stores()),
+            last: NO_TABLE,
+            admitted: !open.wanted_table,
         }
-        OpenTerms {
-            stores,
-            masked,
-            tables,
-            wanted_table,
-        }
-    }
-
-    fn settles(&self, term: &Term) -> bool {
-        self.tables && term.table || covers(self.covered, term)
     }
 
     /// Tests remaining structural terms for a live slot; covered components are assumed present.
@@ -457,6 +531,18 @@ impl<'w> Settled<'w> {
         }
         self.admitted
     }
+}
+
+#[inline(never)]
+fn settles_all(plan: &ResolvedPlan, covered: [u32; 2], tables: bool) -> bool {
+    let mut terms = plan.terms.iter();
+    terms.all(|term| settles(term, covered, tables))
+}
+
+/// Whether the rows vouch for a term: they have the covered components, or come from archetypes
+/// that satisfy the table terms.
+fn settles(term: &Term, covered: [u32; 2], tables: bool) -> bool {
+    tables && term.table || covers(covered, term)
 }
 
 fn covers(covered: [u32; 2], term: &Term) -> bool {

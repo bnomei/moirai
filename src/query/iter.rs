@@ -15,7 +15,7 @@ use crate::entity::EntityId;
 use crate::hash::FnvHasher;
 use crate::query::{QueryCursor, QueryError};
 use crate::storage::TypedSparseStorage;
-use crate::world::query::filter::{Rows, Settled, Window, WindowTicks};
+use crate::world::query::filter::{Matches, Rows, Settled, Window, WindowTicks};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::World;
 
@@ -103,6 +103,11 @@ fn type_key<T: 'static>() -> usize {
     TypeId::of::<T>().hash(&mut hasher);
     hasher.finish() as usize | 1
 }
+
+/// Marks a branch as rare, so that its code does not lie between that of the common one.
+#[cold]
+#[inline(always)]
+fn cold_path() {}
 
 /// The components that a walk reads for each candidate.
 trait Columns<'w> {
@@ -210,9 +215,6 @@ struct Open<'w> {
     /// All structural terms are settled; only the change window remains.
     only_window: bool,
     ticks: WindowTicks<'w>,
-    /// Pending matches: bit i denotes row `Reading::row - 32 + i`.
-    /// Short temporal stretches occupy the high bits to preserve this mapping.
-    passing: u32,
 }
 
 /// Type-independent traversal state for the current run and remaining archetype tables.
@@ -232,7 +234,8 @@ pub(crate) struct Reading<'w, 'c> {
     listed: Option<&'w [EntityId]>,
     open: Option<Open<'w>>,
     rows: Rows<'w>,
-    row: usize,
+    /// The next row to read or test, and the untaken matches before it if the run is open.
+    at: Matches,
     archetypes: &'w [usize],
 }
 
@@ -275,7 +278,7 @@ impl<'w, 'c> Reading<'w, 'c> {
             listed,
             open: None,
             rows: Rows::Live(&[]),
-            row: 0,
+            at: Matches::NONE,
             archetypes: &[],
         }
     }
@@ -326,7 +329,6 @@ impl<'w, 'c> Reading<'w, 'c> {
                 only_window: settled.only_window(),
                 settled,
                 ticks: world.window_ticks(plan, self.rows, None),
-                passing: 0,
             });
         }
         true
@@ -343,7 +345,7 @@ impl<'w, 'c> Reading<'w, 'c> {
             }
             self.archetypes = rest;
             self.rows = Rows::Slots(slots);
-            self.row = 0;
+            self.at = Matches::NONE;
             if let Some(open) = &mut self.open {
                 open.ticks = self
                     .world
@@ -365,9 +367,9 @@ impl<'w, 'c> Reading<'w, 'c> {
             return Some((row, self.rows.entity(self.world, row)?));
         }
         loop {
-            let row = self.row;
+            let row = self.at.end;
             let entity = self.rows.entity(self.world, row)?;
-            self.row = row + 1;
+            self.at.end = row + 1;
             if self.rows.is_live(self.world, entity) {
                 return Some((row, entity));
             }
@@ -376,61 +378,38 @@ impl<'w, 'c> Reading<'w, 'c> {
 
     #[inline(always)]
     fn next_passing(&mut self) -> Option<usize> {
-        let open = self.open.as_mut()?;
-        if open.passing == 0 {
-            return self.find_passing();
-        }
-        let row = open.passing.trailing_zeros() as usize;
-        open.passing &= open.passing - 1;
-        Some(self.row + row - 32)
+        self.at.pop().or_else(|| self.find_passing())
     }
 
-    /// Finds another match after the buffered rows, batching predicates or contiguous window ticks.
+    /// Finds another match after the buffered rows, and buffers those that were tested with it.
     #[inline(never)]
     fn find_passing(&mut self) -> Option<usize> {
         let open = self.open.as_mut()?;
         let (world, rows, plan) = (self.world, self.rows, self.plan);
-        if matches!(open.ticks, WindowTicks::Unknown) {
-            let settled = &mut open.settled;
-            let mut from = self.row;
-            let passing = loop {
-                if from >= rows.len() {
-                    self.row = from;
-                    return None;
+        let settled = &mut open.settled;
+        if !matches!(open.ticks, WindowTicks::Unknown) {
+            let settled = (!open.only_window).then_some(settled);
+            self.at =
+                world.next_matching(open.ticks, rows, self.at.end, &self.window, plan, settled);
+            return self.at.pop();
+        }
+        while self.at.end < rows.len() {
+            let from = self.at.end;
+            let passing = match rows {
+                Rows::Slots(slots) if !plan.windowed() => {
+                    settled.passing(world, &slots[from..slots.len().min(from + 32)], plan)
                 }
-                let passing = match rows {
-                    Rows::Slots(slots) if !plan.windowed() => {
-                        settled.passing(world, &slots[from..slots.len().min(from + 32)], plan)
-                    }
-                    _ => world.matching_rows(rows, from, plan, settled, &self.window),
-                };
-                if passing != 0 {
-                    break passing;
-                }
-                from += 32;
+                _ => world.matching_rows(rows, from, plan, settled, &self.window),
             };
-            self.row = from + 32;
-            open.passing = passing & (passing - 1);
-            return Some(from + passing.trailing_zeros() as usize);
-        }
-        loop {
-            let row = world.next_in_window(open.ticks, rows, self.row, &self.window);
-            if row >= rows.len() {
-                return None;
-            }
-            self.row = row + 1;
-            if open.only_window {
-                let more = open.ticks.stretch(self.row, &self.window);
-                if more != 0 {
-                    open.passing = u32::MAX << (32 - more);
-                    self.row += more;
-                }
-                return Some(row);
-            }
-            if world.row_passes(rows, row, plan, &mut open.settled) {
-                return Some(row);
+            self.at = Matches {
+                end: from + 32,
+                rows: passing,
+            };
+            if passing != 0 {
+                return self.at.pop();
             }
         }
+        None
     }
 }
 
@@ -439,7 +418,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     fn stop_if_widened(&mut self) {
         if self.bound != 0 && self.bound != C::type_key() {
             self.reading.rows = Rows::Live(&[]);
-            self.reading.row = 0;
+            self.reading.at = Matches::NONE;
             self.reading.open = None;
             self.reading.archetypes = &[];
             self.reading.pending = false;
@@ -447,26 +426,16 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         }
     }
 
-    /// Reads an unfiltered candidate; outer `None` ends the run, inner `None` skips a missing row.
+    /// Reads one row; `None` at the end of the run, or for a dead entity or missing component.
     #[inline(always)]
-    fn step(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let row = self.reading.row;
-        let entity = self.reading.rows.entity(self.reading.world, row)?;
-        self.reading.row = row + 1;
-        if !self.reading.rows.is_live(self.reading.world, entity) {
-            return Some(None);
+    fn read(&mut self, row: usize) -> Option<(EntityId, C::Item)> {
+        let (world, rows) = (self.reading.world, self.reading.rows);
+        let entity = rows.entity(world, row)?;
+        if !rows.is_live(world, entity) {
+            return None;
         }
-        let item = self.columns.get(self.reading.world, row, entity.slot());
-        Some(item.map(|item| (entity, item)))
-    }
-
-    #[inline(always)]
-    fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let row = self.reading.next_passing()?;
-        let world = self.reading.world;
-        let entity = self.reading.rows.entity(world, row)?;
-        let item = self.columns.get(world, row, entity.slot());
-        Some(item.map(|item| (entity, item)))
+        let item = self.columns.get(world, row, entity.slot())?;
+        Some((entity, item))
     }
 
     /// Initializes the source or advances to a nonempty table; exhaustion commits the cursor.
@@ -499,8 +468,18 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<(EntityId, C::Item)> {
-        if self.ready == C::type_key() {
-            if let Some(Some(found)) = self.step() {
+        let key = C::type_key();
+        let row = if self.ready == key {
+            let row = self.reading.at.end;
+            self.reading.at.end = row + 1;
+            Some(row)
+        } else {
+            cold_path();
+            let bound = self.bound == key || self.bound == 0;
+            bound.then(|| self.reading.at.pop()).flatten()
+        };
+        if let Some(row) = row {
+            if let Some(found) = self.read(row) {
                 return Some(found);
             }
         }
@@ -534,7 +513,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
             } else if self
                 .reading
                 .rows
-                .entity(self.reading.world, self.reading.row)
+                .entity(self.reading.world, self.reading.at.end)
                 .is_some()
             {
                 acc = self.fold_run(acc, &mut f);
@@ -551,8 +530,8 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         mut acc: Acc,
         f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
     ) -> Acc {
-        while let Some(tested) = self.step_open() {
-            if let Some((entity, item)) = tested {
+        while let Some(row) = self.reading.next_passing() {
+            if let Some((entity, item)) = self.read(row) {
                 acc = f(acc, entity, item);
             }
         }
@@ -565,7 +544,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         mut acc: Acc,
         f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
     ) -> Acc {
-        let (rows, mut row) = (self.reading.rows, self.reading.row);
+        let (rows, mut row) = (self.reading.rows, self.reading.at.end);
         if let (Rows::Slots(slots), Some(items)) = (rows, self.columns.rest(row)) {
             for (&slot, item) in slots[row..].iter().zip(items) {
                 acc = f(acc, self.reading.world.row_entity(slot), item);

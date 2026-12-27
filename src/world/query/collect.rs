@@ -113,18 +113,18 @@ fn collect_run(
         let rows = Rows::Slots(slots);
         let ticks = world.window_ticks(plan, rows, archetype);
         if !matches!(ticks, WindowTicks::Unknown) {
-            let mut open = *open;
-            let mut row = world.next_in_window(ticks, rows, 0, window);
-            while let Some(&slot) = slots.get(row) {
-                if open
-                    .as_mut()
-                    .map_or(true, |settled| settled.passes(world, slot, plan))
-                {
-                    out.push(entity(slot));
+            let mut open = open.filter(|settled| !settled.only_window());
+            let mut from = 0;
+            loop {
+                let mut found = world.next_matching(ticks, rows, from, window, plan, open.as_mut());
+                if found.rows == 0 {
+                    return;
                 }
-                row = world.next_in_window(ticks, rows, row + 1, window);
+                from = found.end;
+                while let Some(row) = found.pop() {
+                    out.push(entity(slots[row]));
+                }
             }
-            return;
         }
     }
     let Some(settled) = open else {

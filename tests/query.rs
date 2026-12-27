@@ -2138,6 +2138,108 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
     }
 }
 
+/// Runs of changed rows start, end and span anywhere in the groups that a scan tests together.
+/// The changed store holds its rows in the order of the queried one, or in reverse.
+#[test]
+fn change_windows_find_every_run_of_changed_rows_in_storage_order() {
+    fn rows<T: 'static>(world: &mut World, spec: QuerySpec, window: QueryWindow) -> Vec<EntityId> {
+        let query = world.prepare_query1::<T>(spec, QueryPolicy::Prepared);
+        let mut found = Vec::new();
+        for (id, _) in query.unwrap().iter(world, window).unwrap() {
+            found.push(id);
+        }
+        found
+    }
+
+    let cases = [false, true].into_iter().flat_map(|table| {
+        let lens = [1, 7, 8, 9, 33, 40, 100].into_iter();
+        lens.flat_map(move |len| [(table, len, false), (table, len, true)])
+    });
+    for (table, len, reversed) in cases {
+        let mut builder = WorldBuilder::new();
+        let storage = || match table {
+            true => ComponentOptions::table(),
+            false => ComponentOptions::sparse(),
+        };
+        builder.register_component::<Position>(storage()).unwrap();
+        builder.register_component::<Velocity>(storage()).unwrap();
+        builder
+            .register_component::<Enemy>(ComponentOptions::sparse())
+            .unwrap();
+        let mut world = builder.build().unwrap();
+        let mut ids: Vec<_> = (0..len)
+            .map(|at| world.spawn_bundle((Position(at),)).unwrap())
+            .collect();
+        for id in ids.iter().step_by(5) {
+            world.insert(*id, Enemy).unwrap();
+        }
+        if reversed {
+            ids.reverse();
+        }
+        for id in &ids {
+            world.insert(*id, Velocity(0)).unwrap();
+        }
+        let changed = || QuerySpec::new().changed::<Velocity>();
+        let free = || changed().without::<Enemy>();
+        let own_order = rows::<Velocity>(&mut world, QuerySpec::new(), QueryWindow::All);
+        let order = rows::<Position>(&mut world, QuerySpec::new(), QueryWindow::All);
+        assert_eq!((own_order.len(), order.len()), (ids.len(), ids.len()));
+
+        let len = ids.len();
+        let runs = [
+            (0, 1),
+            (0, 8),
+            (5, 8),
+            (8, 8),
+            (8, 32),
+            (3, 64),
+            (len - 1, 1),
+        ];
+        for (start, count) in runs.into_iter().chain([(0, 0), (0, len)]) {
+            let since = world.change_tick();
+            let run = &ids[start.min(len)..(start + count).min(len)];
+            for id in run.iter().rev() {
+                world.get_mut::<Velocity>(*id).unwrap().unwrap().0 += 1;
+            }
+            let window = || QueryWindow::Since(since);
+            let touched = |order: &[EntityId]| -> Vec<EntityId> {
+                order
+                    .iter()
+                    .copied()
+                    .filter(|id| run.contains(id))
+                    .collect()
+            };
+            let mut expected = touched(&own_order);
+            assert_eq!(rows::<Velocity>(&mut world, changed(), window()), expected);
+            expected = touched(&order);
+            assert_eq!(rows::<Position>(&mut world, changed(), window()), expected);
+
+            let mut query = world
+                .prepare_query1::<Position>(changed(), QueryPolicy::Prepared)
+                .unwrap();
+            for polled in [0, 1, 9] {
+                let mut read = query.iter(&mut world, window()).unwrap();
+                let mut found: Vec<_> = read.by_ref().take(polled).map(|row| row.0).collect();
+                read.for_each(|(id, _)| found.push(id));
+                assert_eq!(found, expected);
+            }
+
+            expected.retain(|id| world.get::<Enemy>(*id).unwrap().is_none());
+            assert_eq!(rows::<Position>(&mut world, free(), window()), expected);
+            let mut written = Vec::new();
+            world
+                .prepare_query1::<Position>(free(), QueryPolicy::Prepared)
+                .unwrap()
+                .for_each_mut(&mut world, window(), |id, _| {
+                    written.push(id);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(written, expected);
+        }
+    }
+}
+
 #[test]
 fn filters_match_storage_after_a_destructor_panics() {
     use std::panic::{catch_unwind, AssertUnwindSafe};

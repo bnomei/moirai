@@ -680,14 +680,17 @@ impl World {
         scratch.clear();
         let (rows, window) = (Rows::Live(ids), (since, captured_now));
         let ticks = self.window_ticks(plan, rows, None);
-        let mut row = self.next_in_window(ticks, rows, 0, &window);
-        while let Some(&entity) = ids.get(row) {
-            if !matches!(ticks, WindowTicks::Unknown)
-                || entity_matches_temporal(self, entity, plan, since, captured_now)
-            {
-                scratch.push(entity);
+        if matches!(ticks, WindowTicks::Unknown) {
+            scratch.extend(ids.iter().copied().filter(|&entity| {
+                entity_matches_temporal(self, entity, plan, since, captured_now)
+            }));
+        }
+        let mut found = self.next_in_window(ticks, rows, 0, &window);
+        while let Some(row) = found.pop() {
+            scratch.push(ids[row]);
+            if found.rows == 0 {
+                found = self.next_in_window(ticks, rows, found.end, &window);
             }
-            row = self.next_in_window(ticks, rows, row + 1, &window);
         }
         PreparedCandidates::Scratch(scratch)
     }
