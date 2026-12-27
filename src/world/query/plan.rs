@@ -1,7 +1,9 @@
 //! Resolved query plan types shared by collection, cache, and mutation paths.
 
 use alloc::boxed::Box;
+use alloc::collections::BinaryHeap;
 use alloc::rc::Rc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::{cell::OnceCell, fmt, ops::Deref};
 
@@ -70,22 +72,34 @@ fn second_positions(ids: &[EntityId]) -> Box<[usize]> {
     if ids.windows(2).all(|pair| pair[0] < pair[1]) {
         return Box::default();
     }
-    let mut positions: Vec<_> = (0..ids.len()).collect();
-    positions.sort_unstable_by_key(|&i| (ids[i], i));
+    // Repeated handles share a bucket, and few others do, so most lists leave nothing to sort.
+    let mut buckets = vec![0u8; (ids.len() * 4).next_power_of_two()];
+    let mask = buckets.len() - 1;
+    for id in ids {
+        let bucket = &mut buckets[id.slot() as usize & mask];
+        *bucket = bucket.saturating_add(1);
+    }
+    let shared = ids
+        .iter()
+        .copied()
+        .zip(0..)
+        .filter(|(id, _)| buckets[id.slot() as usize & mask] > 1);
+    let shared: BinaryHeap<_> = shared.collect();
 
     // Equal full handles have the same liveness during a validation pass. Only the
     // second occurrence can be the first live duplicate; later repeats never win.
+    let mut seconds = BinaryHeap::new();
     let mut previous = None;
-    let mut keep_next = false;
-    positions.retain(|&i| {
-        let id = Some(ids[i]);
-        let keep = previous == id && keep_next;
-        keep_next = previous != id;
-        previous = id;
-        keep
-    });
-    positions.sort_unstable();
-    positions.into_boxed_slice()
+    let mut repeated = false;
+    for (id, position) in shared.into_sorted_vec() {
+        let repeats = previous == Some(id);
+        if repeats && !repeated {
+            seconds.push(position);
+        }
+        repeated = repeats;
+        previous = Some(id);
+    }
+    seconds.into_sorted_vec().into_boxed_slice()
 }
 
 /// Private traversal driver chosen during plan resolution.

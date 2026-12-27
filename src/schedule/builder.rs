@@ -271,9 +271,9 @@ impl ScheduleBuilder {
         if let Some(position) = position {
             self.systems_by_name.insert(position, index);
         } else if index == LINEAR_NAME_LIMIT {
-            self.systems_by_name.extend(0..self.systems.len());
-            self.systems_by_name
-                .sort_unstable_by(|&a, &b| self.systems[a].name.cmp(&self.systems[b].name));
+            let names = self.systems.iter().map(|system| system.name.as_str());
+            let names: BinaryHeap<_> = names.zip(0..).collect();
+            self.systems_by_name = names.into_sorted_vec().iter().map(|&(_, i)| i).collect();
         }
         Ok(())
     }
@@ -678,10 +678,9 @@ struct ReversePaths {
 
 impl ReversePaths {
     fn new(system_count: usize, edges: &[(usize, usize)]) -> Self {
-        let mut incoming: Vec<_> = edges.iter().map(|&(from, to)| (to, from)).collect();
-        incoming.sort_unstable();
+        let incoming: BinaryHeap<_> = edges.iter().map(|&(from, to)| (to, from)).collect();
         Self {
-            incoming,
+            incoming: incoming.into_sorted_vec(),
             marked_for: vec![usize::MAX; system_count],
             pending: Vec::new(),
             consumer: None,
@@ -815,7 +814,8 @@ fn collect_ordering_edges(
         }
     }
 
-    edges.sort_unstable();
+    // A slice sort costs several KB of flash for each element type, a heap a few hundred bytes.
+    let mut edges = BinaryHeap::from(edges).into_sorted_vec();
     edges.dedup();
     Ok(edges)
 }

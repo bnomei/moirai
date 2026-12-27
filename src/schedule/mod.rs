@@ -23,6 +23,7 @@ pub use stage::StageId;
 pub use system::{FlushMode, System, SystemId, SystemInitContext, SystemSet};
 
 use alloc::boxed::Box;
+use alloc::collections::BinaryHeap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -197,8 +198,8 @@ impl Schedule {
         let fixed_stage = self.compiled.fixed_stage;
         // Stage indices are assigned in compiled registration order. Keep the
         // caller's order separately for Debug, which excludes automatic Startup.
-        let mut execution_order: Box<[_]> = selected.iter().copied().chain(startup).collect();
-        execution_order.sort_unstable();
+        let execution_order: BinaryHeap<_> = selected.iter().copied().chain(startup).collect();
+        let execution_order = execution_order.into_sorted_vec().into_boxed_slice();
         Ok(UpdatePlan {
             owner: self.compiled.owner.clone(),
             stages: selected,

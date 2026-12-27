@@ -1,5 +1,6 @@
 //! Query spec resolution into fingerprints, filters, and traversal drivers.
 
+use alloc::collections::BinaryHeap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -325,7 +326,7 @@ fn validate_tag_kind(world: &World, id: &ComponentId, require_tag: bool) -> Resu
 }
 
 fn normalize(indices: &mut Vec<usize>) {
-    indices.sort_unstable();
+    *indices = BinaryHeap::from(core::mem::take(indices)).into_sorted_vec();
     indices.dedup();
 }
 
