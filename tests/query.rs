@@ -2028,6 +2028,13 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
             for query in &mut filters {
                 let read = query.iter(&mut world, QueryWindow::All).unwrap();
                 let read: Vec<_> = read.map(|(id, a, b)| (id, a.0, b.0)).collect();
+                // Polling hands over to internal iteration at any row.
+                for polled in [1, 2, step] {
+                    let mut rows = query.iter(&mut world, QueryWindow::All).unwrap();
+                    let mut ids: Vec<_> = rows.by_ref().take(polled).map(|row| row.0).collect();
+                    rows.for_each(|row| ids.push(row.0));
+                    assert!(ids.iter().eq(read.iter().map(|row| &row.0)));
+                }
                 let mut written = Vec::new();
                 query
                     .for_each_mut_read(&mut world, QueryWindow::All, |id, a, b| {
@@ -2075,6 +2082,10 @@ fn filters_and_change_windows_agree_with_a_scan_in_every_policy_and_storage() {
             for (changes, driver, additions, eithers) in &mut windows {
                 let read = changes.iter(&mut world, window()).unwrap();
                 assert_eq!(sorted(read.map(|(id, ..)| id).collect()), touched);
+                let mut rows = changes.iter(&mut world, window()).unwrap();
+                let first = usize::from(rows.next().is_some());
+                assert_eq!(first + rows.by_ref().count(), touched.len());
+                assert!(rows.next().is_none());
                 let mut polled = Vec::new();
                 for (id, _) in driver.iter(&mut world, window()).unwrap() {
                     polled.push(id);

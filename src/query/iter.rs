@@ -18,7 +18,7 @@ use crate::hash::FnvHasher;
 use crate::query::{QueryCursor, QueryError};
 use crate::storage::TypedSparseStorage;
 use crate::time::ChangeTick;
-use crate::world::query::filter::{polled_row_matches, Rows, Settled, Window, WindowTicks};
+use crate::world::query::filter::{Rows, Settled, Window, WindowTicks};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::World;
 
@@ -34,7 +34,7 @@ pub struct Query2<'w, 'c, A: 'static, B: 'static> {
 
 impl Rows<'_> {
     #[inline(always)]
-    fn entity(self, world: &World, row: usize) -> Option<EntityId> {
+    pub(crate) fn entity(self, world: &World, row: usize) -> Option<EntityId> {
         match self {
             Self::Slots(slots) => slots.get(row).map(|&slot| world.row_entity(slot)),
             Self::Live(ids) | Self::Exact(ids) => ids.get(row).copied(),
@@ -43,7 +43,7 @@ impl Rows<'_> {
 
     /// Only ids from the caller can be dead.
     #[inline(always)]
-    fn is_live(self, world: &World, entity: EntityId) -> bool {
+    pub(crate) fn is_live(self, world: &World, entity: EntityId) -> bool {
         !matches!(self, Self::Exact(_)) || world.is_alive(entity)
     }
 }
@@ -185,6 +185,9 @@ struct Open<'w> {
     /// Whether a row inside the change window matches.
     only_window: bool,
     ticks: WindowTicks<'w>,
+    /// Rows that passed but were not read yet. Without known ticks, rows are tested in groups of
+    /// 32: bit i stands for row i of the group that ends before [`Walk::row`].
+    passing: u32,
 }
 
 /// A traversal in progress: the current run of candidates and the tables still to visit.
@@ -288,6 +291,7 @@ impl<'w, 'c> Reading<'w, 'c> {
             only_window: settled.only_window(),
             settled,
             ticks: world.window_ticks(plan, rows, None),
+            passing: 0,
         });
         let ready = if open.is_none() { C::type_key() } else { 0 };
         Ok(Walk {
@@ -336,28 +340,33 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     /// stretch of rows at once.
     #[inline(always)]
     fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let Open {
-            settled,
-            only_window,
-            ticks,
-        } = self.open.as_mut()?;
-        let mut window = Some(&self.window);
-        if !matches!(ticks, WindowTicks::Unknown) {
-            self.row = self
-                .world
-                .next_in_window(*ticks, self.rows, self.row, &self.window);
-            window = None;
-        }
-        let row = self.row;
-        let entity = self.rows.entity(self.world, row)?;
-        let passes = self.rows.is_live(self.world, entity)
-            && (window.is_none() && *only_window
-                || polled_row_matches(self.world, entity, self.plan, settled, window));
-        self.row = row + 1;
-        if !passes {
-            return Some(None);
-        }
-        let item = self.columns.get(self.world, row, entity.slot());
+        let open = self.open.as_mut()?;
+        let (world, rows, plan) = (self.world, self.rows, self.plan);
+        let row = if matches!(open.ticks, WindowTicks::Unknown) {
+            while open.passing == 0 {
+                if self.row >= rows.len() {
+                    return None;
+                }
+                let settled = &mut open.settled;
+                open.passing = world.matching_rows(rows, self.row, plan, settled, &self.window);
+                self.row += 32;
+            }
+            let row = open.passing.trailing_zeros() as usize;
+            open.passing &= open.passing - 1;
+            self.row - 32 + row
+        } else {
+            let row = world.next_in_window(open.ticks, rows, self.row, &self.window);
+            if row >= rows.len() {
+                return None;
+            }
+            self.row = row + 1;
+            if !open.only_window && !world.row_passes(rows, row, plan, &mut open.settled) {
+                return Some(None);
+            }
+            row
+        };
+        let entity = rows.entity(world, row)?;
+        let item = self.columns.get(world, row, entity.slot());
         Some(item.map(|item| (entity, item)))
     }
 
@@ -428,12 +437,11 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     fn fold<Acc>(mut self, mut acc: Acc, mut f: impl FnMut(Acc, EntityId, C::Item) -> Acc) -> Acc {
         self.stop_if_widened();
         loop {
-            if self.rows.entity(self.world, self.row).is_some() {
-                acc = if self.open.is_some() {
-                    self.fold_open(acc, &mut f)
-                } else {
-                    self.fold_run(acc, &mut f)
-                };
+            if self.open.is_some() {
+                // Rows that passed may be left even if every row was tested.
+                acc = self.fold_open(acc, &mut f);
+            } else if self.rows.entity(self.world, self.row).is_some() {
+                acc = self.fold_run(acc, &mut f);
             }
             if !self.next_run() {
                 return acc;

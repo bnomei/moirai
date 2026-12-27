@@ -130,7 +130,52 @@ impl World {
     }
 }
 
+impl World {
+    /// Whether a live row passes every structural term.
+    #[inline(never)]
+    pub(crate) fn row_passes(
+        &self,
+        rows: Rows<'_>,
+        row: usize,
+        plan: &ResolvedPlan,
+        settled: &mut Settled<'_>,
+    ) -> bool {
+        let entity = rows.entity(self, row);
+        entity.is_some_and(|entity| settled.passes(self, entity.slot(), plan))
+    }
+
+    /// Which of up to 32 rows from `from` on match: bit i stands for the row `from + i`. Nothing
+    /// here depends on the component types, so all queries share it.
+    #[inline(never)]
+    pub(crate) fn matching_rows(
+        &self,
+        rows: Rows<'_>,
+        from: usize,
+        plan: &ResolvedPlan,
+        settled: &mut Settled<'_>,
+        window: &Window,
+    ) -> u32 {
+        let window = plan.windowed().then_some(*window);
+        if let (Rows::Slots(slots), None) = (rows, window) {
+            return settled.passing(self, &slots[from..slots.len().min(from + 32)], plan);
+        }
+        (0..32).fold(0, |passing, at| {
+            let matches = rows.entity(self, from + at).is_some_and(|entity| {
+                rows.is_live(self, entity) && row_matches(self, entity, plan, settled, window)
+            });
+            passing | u32::from(matches) << at
+        })
+    }
+}
+
 impl Rows<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Slots(slots) => slots.len(),
+            Self::Live(ids) | Self::Exact(ids) => ids.len(),
+        }
+    }
+
     /// Rows skipped from `from` to the first slot that passes, and the length of the run.
     #[inline(always)]
     fn find(self, from: usize, mut passes: impl FnMut(u32) -> bool) -> (Option<usize>, usize) {
@@ -185,27 +230,38 @@ impl RowTest<'_> {
         self.stores.is_any()
     }
 
-    /// Which of the next rows pass, as in [`StoreTest::passing`].
-    #[inline(always)]
+    /// Which of the next rows pass, as in [`StoreFilter::passing`].
+    #[inline(never)]
     pub(crate) fn passing(&self, bits: &StoreBits, slots: &[u32]) -> u32 {
         let rows = self.stores.passing(bits, slots);
         if rows == 0 || self.others.is_empty() {
             return rows;
         }
-        self.pass_others(rows, bits, slots)
+        let word = self.stores.word;
+        pass_others(rows, bits, slots, self.others, word, self.covered)
     }
+}
 
-    #[inline(never)]
-    fn pass_others(&self, mut rows: u32, bits: &StoreBits, slots: &[u32]) -> u32 {
-        for term in self.others {
-            let (word, mask) = StoreBits::place(term.index as usize);
-            if word != self.stores.word && !term.table && !covers(self.covered, term) {
-                let wanted = if term.wanted { mask } else { 0 };
-                rows &= StoreTest { word, mask, wanted }.passing(bits, slots);
-            }
+/// Narrows `rows` down by the open sparse terms outside `tested`, the word that decided them.
+#[cold]
+#[inline(never)]
+fn pass_others(
+    mut rows: u32,
+    bits: &StoreBits,
+    slots: &[u32],
+    terms: &[Term],
+    tested: usize,
+    covered: [u32; 2],
+) -> u32 {
+    for term in terms {
+        let (word, mask) = StoreBits::place(term.index as usize);
+        if word != tested && !term.table && !covers(covered, term) {
+            let wanted = if term.wanted { mask } else { 0 };
+            let test = StoreTest { word, mask, wanted };
+            rows &= test.passing(bits, slots);
         }
-        rows
     }
+    rows
 }
 
 /// The terms that a traversal leaves open.
@@ -369,6 +425,24 @@ impl<'w> Settled<'w> {
             && (self.masked || stores_pass(world, slot, plan, self.covered))
     }
 
+    /// Which of the live entities in up to 32 `slots` pass every structural term, as in
+    /// [`StoreFilter::passing`].
+    pub(crate) fn passing(&mut self, world: &World, slots: &[u32], plan: &ResolvedPlan) -> u32 {
+        let mut rows = self.stores.passing(slots);
+        if !self.masked && rows != 0 {
+            let (bits, word) = (world.allocator.stores(), self.stores.word());
+            rows = pass_others(rows, bits, slots, &plan.terms, word, self.covered);
+        }
+        if !self.tables {
+            for (row, &slot) in slots.iter().enumerate() {
+                if rows >> row & 1 != 0 && !self.admits(world, slot, plan) {
+                    rows &= !(1 << row);
+                }
+            }
+        }
+        rows
+    }
+
     /// Whether the archetype of the live entity in `slot` satisfies the table terms.
     #[inline(always)]
     pub(crate) fn admits(&mut self, world: &World, slot: u32, plan: &ResolvedPlan) -> bool {
@@ -426,19 +500,6 @@ pub(crate) fn row_matches(
         && window.map_or(true, |(since, captured_now)| {
             entity_matches_temporal(world, entity, plan, since, captured_now)
         })
-}
-
-/// [`row_matches`] for a lazy iterator. Inlined there, its setup would also slow every poll of a
-/// query that has nothing left to test. Borrows its arguments so that such a query never loads them.
-#[inline(never)]
-pub(crate) fn polled_row_matches(
-    world: &World,
-    entity: EntityId,
-    plan: &ResolvedPlan,
-    settled: &mut Settled<'_>,
-    window: Option<&Window>,
-) -> bool {
-    row_matches(world, entity, plan, settled, window.copied())
 }
 
 pub(crate) fn entity_matches(

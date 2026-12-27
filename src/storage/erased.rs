@@ -312,13 +312,9 @@ impl StoreTest {
         self.mask == 0
     }
 
-    /// Which of the next rows pass: bit i stands for `slots[i]`, for up to 32 of them. For a visit
-    /// that cannot keep the bits borrowed. Others bind a [`StoreFilter`].
-    #[inline(never)]
-    pub fn passing(self, bits: &StoreBits, slots: &[u32]) -> u32 {
-        let filter = self.bind(bits);
-        let last_first = slots.iter().rev();
-        last_first.fold(0, |rows, &slot| rows << 1 | u32::from(filter.passes(slot)))
+    #[inline(always)]
+    pub fn passing(&self, bits: &StoreBits, slots: &[u32]) -> u32 {
+        self.bind(bits).passing(slots)
     }
 
     #[inline(always)]
@@ -346,9 +342,20 @@ impl StoreFilter<'_> {
         self.test.is_any()
     }
 
+    pub fn word(&self) -> usize {
+        self.test.word
+    }
+
     #[inline(always)]
     pub fn passes(&self, slot: u32) -> bool {
         stores_at(self.column, slot) & self.test.mask == self.test.wanted
+    }
+
+    /// Which of up to 32 `slots` pass: bit i stands for `slots[i]`.
+    #[inline(always)]
+    pub fn passing(&self, slots: &[u32]) -> u32 {
+        let last_first = slots.iter().rev();
+        last_first.fold(0, |rows, &slot| rows << 1 | u32::from(self.passes(slot)))
     }
 }
 
