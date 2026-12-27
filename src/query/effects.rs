@@ -24,7 +24,8 @@ impl<'w> QueryCommands<'w> {
     /// Reserves a new entity id and queues a deferred spawn.
     pub fn spawn(&mut self) -> Result<EntityId, QueryError> {
         let entity = self.allocator.reserve();
-        self.queue.push(CommandOp::SpawnReserved { entity });
+        self.queue
+            .push(CommandOp::SpawnReserved { entity, bundle: 0 });
         Ok(entity)
     }
 

@@ -1,4 +1,5 @@
 use moirai::component::ComponentOptions;
+use moirai::query::{QueryPolicy, QuerySpec, QueryWindow};
 use moirai::world::{
     Bundle, BundleWriter, DynamicBundle, FlushError, World, WorldBuilder, WorldError,
 };
@@ -591,4 +592,83 @@ fn queued_values_that_never_reach_the_world_drop_in_queue_order() {
     queue(&mut world, entity, None);
     drop(world);
     assert_eq!(drops(), [1, 2, 3, 4, 5]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Left(u32);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Right(u32);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Heat(u32);
+struct Marked;
+
+#[test]
+fn repeated_deferred_spawns_keep_every_value_with_its_entity() {
+    let mut builder = WorldBuilder::new();
+    builder
+        .register_component::<Left>(ComponentOptions::table())
+        .expect("left");
+    builder
+        .register_component::<Heat>(ComponentOptions::sparse())
+        .expect("heat");
+    let tag = builder
+        .register_component::<Marked>(ComponentOptions::tag())
+        .expect("tag");
+    builder
+        .register_component::<Right>(ComponentOptions::table())
+        .expect("right");
+    let mut world = builder.build().expect("build");
+
+    let spec = QuerySpec::new().added::<Right>();
+    let mut added_right = world
+        .prepare_query1::<Right>(spec, QueryPolicy::Prepared)
+        .expect("prepare");
+
+    // Rounds repeat so that later spawns follow the paths that earlier ones created.
+    for round in 0..4 {
+        let mut expected = Vec::new();
+        let mut commands = world.commands().expect("commands");
+        for at in 0..5 {
+            let n = round * 100 + at * 10;
+            // Tags and sparse values come before, between and after the table components.
+            let spawns = [
+                commands.spawn_bundle((Marked, Right(n), Heat(n + 1), Left(n + 2))),
+                commands.spawn_bundle((Left(n + 3), Marked, Right(n + 4))),
+                commands.spawn_bundle((Heat(n + 5), Marked)),
+                commands.spawn_bundle((Right(n + 6),)),
+                commands.spawn_bundle((Left(n), Left(n + 7), Right(n + 8))),
+            ];
+            let [a, b, c, d, e] = spawns.map(|spawned| spawned.expect("queue"));
+            // The same bundle leads to another table when more inserts follow it.
+            if at == 3 {
+                commands.insert(d, Left(n + 9)).expect("queue");
+            }
+            // An insert for an earlier entity does not belong to the last spawn.
+            commands.insert(a, Heat(n + 9)).expect("queue");
+            expected.extend([
+                (a, Some(n + 2), Some(n), Some(n + 9), true),
+                (b, Some(n + 3), Some(n + 4), None, true),
+                (c, None, None, Some(n + 5), true),
+                (d, (at == 3).then_some(n + 9), Some(n + 6), None, false),
+                (e, Some(n + 7), Some(n + 8), None, false),
+            ]);
+        }
+        let before = world.change_tick();
+        world.flush().expect("flush");
+        for &(entity, left, right, heat, marked) in &expected {
+            assert_eq!(world.get(entity).unwrap().copied(), left.map(Left));
+            assert_eq!(world.get(entity).unwrap().copied(), right.map(Right));
+            assert_eq!(world.get(entity).unwrap().copied(), heat.map(Heat));
+            assert_eq!(world.has_tag(entity, &tag).unwrap(), marked);
+        }
+        let added = added_right.iter(&mut world, QueryWindow::Since(before));
+        let mut added: Vec<_> = added.expect("query").map(|(_, right)| right.0).collect();
+        added.sort_unstable();
+        let mut rights: Vec<_> = expected.iter().filter_map(|spawned| spawned.2).collect();
+        rights.sort_unstable();
+        assert_eq!(added, rights);
+        for (entity, ..) in expected.into_iter().step_by(2) {
+            world.despawn(entity).expect("despawn");
+        }
+    }
 }

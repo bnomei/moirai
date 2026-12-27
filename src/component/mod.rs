@@ -8,5 +8,7 @@ mod options;
 mod registry;
 
 pub use options::{ComponentOptions, StorageKind};
-pub(crate) use registry::{ComponentEntry, ComponentKind, ComponentRegistry, TypeDirectory};
+pub(crate) use registry::{
+    type_bits, ComponentEntry, ComponentKind, ComponentRegistry, TypeDirectory,
+};
 pub use registry::{ComponentId, RegistrationError};

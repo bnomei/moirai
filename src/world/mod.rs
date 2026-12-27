@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use core::any::{type_name, Any, TypeId};
 use core::cell::{Cell, RefCell};
 
-use crate::command::{CommandOp, CommandQueue, ErasedComponentValue};
+use crate::command::{Batch, CommandOp, CommandQueue, ErasedComponentValue};
 use crate::component::{ComponentEntry, ComponentId, ComponentKind, ComponentRegistry};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
@@ -107,7 +107,21 @@ pub struct World {
     exact_plans: VecDeque<Rc<crate::world::query::plan::ResolvedPlan>>,
     /// The archetype for the table components of each tuple bundle that was written directly.
     bundle_archetypes: Vec<(TypeId, Option<u32>)>,
+    /// One path for each tuple bundle that was queued with a spawn, and one for other spawns.
+    spawn_paths: Vec<SpawnPath>,
 }
+
+/// The inserts that followed the last deferred spawn of one kind, none repeated, and the
+/// archetype of their table components.
+struct SpawnPath {
+    /// Hash of the bundle type. Sharing a hash or a path only costs time.
+    bundle: u32,
+    /// Components and their columns, or [`NO_COLUMN`] for sparse components and tags.
+    inserts: Vec<(u32, u32)>,
+    archetype: Option<u32>,
+}
+
+const NO_COLUMN: u32 = u32::MAX;
 
 /// The longest tuple that implements [`Bundle`].
 const MAX_TUPLE_BUNDLE: usize = 16;
@@ -203,6 +217,7 @@ impl World {
             resolved_plan_cache: BTreeMap::new(),
             exact_plans: VecDeque::new(),
             bundle_archetypes: Vec::new(),
+            spawn_paths: Vec::new(),
         }
     }
 
@@ -829,34 +844,114 @@ impl World {
         // An error or a panic drops the batch, which drops the remaining values in queue order.
         let mut batch = self.command_queue.take_batch();
         let count = batch.ops.len();
-        for at in 0..count {
+        let mut at = 0;
+        while at < count {
             batch.commit(at, self, tick)?;
-            if let CommandOp::SpawnReserved { entity } = batch.ops[at] {
-                self.place_spawned(entity, &batch.ops[at + 1..]);
+            let op = batch.ops[at];
+            at += 1;
+            if let CommandOp::SpawnReserved { entity, bundle } = op {
+                if self.has_tables() {
+                    at += self.commit_known_spawn(entity, bundle, &mut batch, at, tick)?;
+                }
             }
         }
         self.command_queue.restore_batch(batch);
         Ok(count)
     }
 
-    /// Follow cached archetype transitions for consecutive inserts into this spawn.
-    /// Reserve the row once; the queued inserts fill its columns in order.
+    /// Reserves the final table row of a spawn once, so that its inserts do not move it.
+    ///
+    /// If the inserts from `at` on follow a known path, commits them and returns their number.
+    /// Otherwise returns zero, and they fill the columns one by one.
+    #[inline(never)]
+    fn commit_known_spawn(
+        &mut self,
+        entity: EntityId,
+        bundle: u32,
+        batch: &mut Batch,
+        at: usize,
+        tick: ChangeTick,
+    ) -> Result<usize, WorldError> {
+        let next = &batch.ops[at..];
+        let mut inserts = next.iter().map_while(|op| op.component_added_to(entity));
+        let known = self.spawn_paths.iter().position(|at| at.bundle == bundle);
+        let path = known.map(|at| &self.spawn_paths[at]);
+        let path = path.filter(|path| inserts.by_ref().eq(path.inserts.iter().map(|to| to.0)));
+        let Some((known, path)) = known.zip(path) else {
+            if let Some(archetype) = self.follow_spawn(entity, bundle, known, next) {
+                self.archetypes.append_entity_slot(entity, archetype);
+            }
+            return Ok(0);
+        };
+        let Some(archetype) = path.archetype else {
+            return Ok(0);
+        };
+        let count = path.inserts.len();
+        let row = self.archetypes.append_entity_slot(entity, archetype) as usize;
+        for step in 0..count {
+            let (component, column) = self.spawn_paths[known].inserts[step];
+            if column == NO_COLUMN {
+                batch.commit(at + step, self, tick)?;
+                continue;
+            }
+            let (ticks, values) = self.archetypes.column_parts(archetype, column);
+            ticks.stamp(row, tick);
+            batch.store_first(component, values, row);
+            self.emit_component_added(entity, component as usize);
+        }
+        Ok(count)
+    }
+
+    /// Follows cached archetype transitions for the inserts of a spawn, and remembers the path
+    /// if they cover it.
     ///
     /// Stops before a repeated component. Replacing its value can run a destructor, which must
     /// find every row complete.
-    fn place_spawned(&mut self, entity: EntityId, next: &[CommandOp]) {
-        let (registry, mut added) = (&self.registry, 0usize);
-        let path = next
-            .iter()
-            .map_while(|op| op.component_added_to(entity))
-            .take_while(|&index| {
-                // High indices share the last bit. A false duplicate only shortens the lookahead.
-                let before = added;
-                added |= 1 << index.min(usize::BITS - 1);
-                added != before
-            })
-            .filter(|&index| registry.entry_is_table(index as usize));
-        self.archetypes.place(entity, path);
+    #[inline(never)]
+    fn follow_spawn(
+        &mut self,
+        entity: EntityId,
+        bundle: u32,
+        known: Option<usize>,
+        next: &[CommandOp],
+    ) -> Option<u32> {
+        let at = known.unwrap_or_else(|| {
+            self.spawn_paths.push(SpawnPath {
+                bundle,
+                inserts: Vec::new(),
+                archetype: None,
+            });
+            self.spawn_paths.len() - 1
+        });
+        let path = &mut self.spawn_paths[at];
+        path.inserts.clear();
+        path.archetype = None;
+        let (mut archetype, mut added) = (None, 0usize);
+        for op in next {
+            let Some(index) = op.component_added_to(entity) else {
+                break;
+            };
+            // High indices share the last bit. A false duplicate only shortens the lookahead.
+            let before = added;
+            added |= 1 << index.min(usize::BITS - 1);
+            let known = match self.registry.entry_is_table(index as usize) {
+                _ if added == before => None,
+                true => self.archetypes.step(archetype, index),
+                false => Some(archetype),
+            };
+            let Some(next) = known else {
+                path.inserts.clear();
+                return archetype;
+            };
+            archetype = next;
+            path.inserts.push((index, NO_COLUMN));
+        }
+        path.archetype = archetype;
+        for (index, column) in &mut path.inserts {
+            let known = archetype.and_then(|at| self.archetypes.column_of(at, *index));
+            *column = known.unwrap_or(NO_COLUMN);
+        }
+        archetype
     }
 
     pub(crate) fn allocator_mut(&mut self) -> &mut EntityAllocator {
@@ -933,6 +1028,8 @@ impl World {
 
     /// The queue or bundle must validate the payload type before committing the row. `store` writes
     /// the value to its row and returns `true` when the row is new.
+    // The commit loop and a known spawn each keep their own copy, without a call per insert.
+    #[inline(always)]
     pub(crate) fn commit_insert_erased(
         &mut self,
         entity: EntityId,

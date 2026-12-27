@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 
-use crate::component::TypeDirectory;
+use crate::component::{type_bits, TypeDirectory};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::storage::put;
 use crate::time::ChangeTick;
@@ -41,6 +41,8 @@ pub(crate) struct Batch {
 pub(crate) enum CommandOp {
     SpawnReserved {
         entity: EntityId,
+        /// Hash of the tuple bundle that is written first, if any.
+        bundle: u32,
     },
     Despawn {
         entity: EntityId,
@@ -205,6 +207,14 @@ impl CommandQueue {
         self.batch.ops.push(op);
     }
 
+    /// Marks the spawn queued last, if any, with the bundle whose inserts follow.
+    #[inline(always)]
+    pub(crate) fn begin_bundle(&mut self, bundle: TypeId) {
+        if let Some(CommandOp::SpawnReserved { bundle: hash, .. }) = self.batch.ops.last_mut() {
+            *hash = type_bits(bundle) as u32;
+        }
+    }
+
     /// Invalidate the checked prefix after a target may have been freed outside the queue.
     pub(crate) fn recheck_all(&mut self) {
         if !self.is_empty() {
@@ -353,7 +363,7 @@ impl CommandQueue {
     pub fn discard(&mut self, allocator: &mut EntityAllocator) -> Result<(), WorldError> {
         self.recheck_all();
         for op in &self.batch.ops {
-            if let CommandOp::SpawnReserved { entity } = op {
+            if let CommandOp::SpawnReserved { entity, .. } = op {
                 allocator
                     .release_reserved(*entity)
                     .map_err(|error| map_allocator_error(*entity, error))?;
@@ -447,7 +457,7 @@ impl CommandOp {
     fn preflight(&self, live: &mut LiveSet<'_>) -> Result<(), String> {
         let world = live.world;
         match self {
-            Self::SpawnReserved { entity } => {
+            Self::SpawnReserved { entity, .. } => {
                 if !world.allocator_is_reserved(*entity) {
                     return Err(String::from("spawn target is not reserved"));
                 }
@@ -501,6 +511,14 @@ impl CommandOp {
 }
 
 impl Batch {
+    /// Moves the oldest queued value of a component to `row`. Returns `true` for a new row.
+    #[inline]
+    pub(crate) fn store_first(&mut self, component: u32, stored: &mut dyn Any, row: usize) -> bool {
+        let values = self.values[component as usize].as_mut();
+        let values = values.expect("queued insert has a value");
+        values.store_first(stored, row)
+    }
+
     /// Applies the operation at `at`. Inserts take their values in queue order.
     #[inline(always)]
     pub(crate) fn commit(
@@ -510,16 +528,14 @@ impl Batch {
         tick: ChangeTick,
     ) -> Result<(), WorldError> {
         match self.ops[at] {
-            CommandOp::SpawnReserved { entity } => world.commit_reserved_spawn(entity, tick),
+            CommandOp::SpawnReserved { entity, .. } => world.commit_reserved_spawn(entity, tick),
             CommandOp::Despawn { entity } => world.commit_despawn(entity),
             CommandOp::Insert {
                 entity,
                 component_index,
             } => {
-                let values = self.values[component_index as usize].as_mut();
-                let values = values.expect("queued insert has a value");
                 world.commit_insert_erased(entity, component_index, tick, |stored, row| {
-                    values.store_first(stored, row)
+                    self.store_first(component_index, stored, row)
                 });
                 Ok(())
             }
@@ -646,7 +662,7 @@ impl<'w> Commands<'w> {
         let entity = self.world.allocator_mut().reserve();
         self.world
             .command_queue_mut()
-            .push(CommandOp::SpawnReserved { entity });
+            .push(CommandOp::SpawnReserved { entity, bundle: 0 });
         Ok(entity)
     }
 
@@ -859,7 +875,10 @@ mod tests {
         let live = world.spawn().expect("live");
         let stale = EntityId::from_parts(99, 1);
         let mut queue = CommandQueue::new();
-        queue.push(CommandOp::SpawnReserved { entity: live });
+        queue.push(CommandOp::SpawnReserved {
+            entity: live,
+            bundle: 0,
+        });
         assert!(matches!(
             preflight(&mut queue, &world),
             Err(FlushError::CommandValidation { .. })
@@ -902,8 +921,14 @@ mod tests {
             .spawn()
             .expect("reserve");
         let mut queue = CommandQueue::new();
-        queue.push(CommandOp::SpawnReserved { entity: reserved });
-        queue.push(CommandOp::SpawnReserved { entity: reserved });
+        queue.push(CommandOp::SpawnReserved {
+            entity: reserved,
+            bundle: 0,
+        });
+        queue.push(CommandOp::SpawnReserved {
+            entity: reserved,
+            bundle: 0,
+        });
         preflight(&mut queue, &world).expect("valid batch");
     }
 

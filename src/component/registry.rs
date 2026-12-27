@@ -143,7 +143,7 @@ const EMPTY: u32 = u32::MAX;
 
 /// Derives bucket and tag bits from the type ID's hash representation.
 #[inline(always)]
-fn type_bits(type_id: TypeId) -> u64 {
+pub(crate) fn type_bits(type_id: TypeId) -> u64 {
     let mut bits = TypeIdBits(0);
     type_id.hash(&mut bits);
     bits.finish()

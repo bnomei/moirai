@@ -144,6 +144,10 @@ impl<'w> BundleWriter<'w> {
             BundleTarget::Immediate(world) if world.has_tables() => {
                 world.place_bundle(self.entity, bundle)
             }
+            BundleTarget::Queued(queue) => {
+                queue.begin_bundle(bundle);
+                true
+            }
             _ => true,
         }
     }

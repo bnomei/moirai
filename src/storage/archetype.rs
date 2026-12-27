@@ -7,7 +7,7 @@
 
 use crate::component::{ComponentId, ComponentRegistry, StorageKind};
 use crate::entity::EntityId;
-use crate::storage::table::{put, Cells, ErasedTableColumn, TypedTableColumn};
+use crate::storage::table::{put, Cells, ErasedTableColumn, Ticks, TypedTableColumn};
 use crate::time::ChangeTick;
 use crate::world::query::plan::Term;
 use alloc::boxed::Box;
@@ -243,6 +243,15 @@ impl ArchetypeStorage {
         let (ticks, values) = self.columns[archetype][column].parts();
         ticks.stamp(row, tick);
         (values, row)
+    }
+
+    /// The ticks and values of a column that exists.
+    pub(crate) fn column_parts(
+        &mut self,
+        archetype: u32,
+        column: u32,
+    ) -> (&mut Ticks, &mut dyn Any) {
+        self.columns[archetype as usize][column as usize].parts()
     }
 
     /// Resolves a component's cell, relocating the entity if the component is absent.
@@ -686,30 +695,25 @@ impl ArchetypeStorage {
         edge
     }
 
-    /// Preallocates an entity row using the longest cached transition prefix of `path`.
-    /// Requires an entity without table components; the caller must insert the path's values
-    /// next to fill the columns.
-    pub(crate) fn place(&mut self, entity: EntityId, mut path: impl Iterator<Item = u32>) {
-        if self.root_edges.is_empty() {
-            return;
-        }
-        if let Some(archetype) = self.follow(&mut path) {
-            self.append_entity_slot(entity, archetype);
-        }
-    }
-
     /// Follows cached transitions that add the components of `path` to an empty signature.
     /// Stops after the first component without one.
     pub(crate) fn follow(&self, path: &mut impl Iterator<Item = u32>) -> Option<u32> {
         let mut destination: Option<u32> = None;
         for component in path {
-            let known = destination.map_or(&self.root_edges, |at| &self.edges[at as usize]);
-            let Some(edge) = known.iter().find(|edge| edge.component == component) else {
+            let Some(next) = self.step(destination, component) else {
                 break;
             };
-            destination = edge.destination;
+            destination = next;
         }
         destination
+    }
+
+    /// Follows the cached transition that adds `component`, if there is one.
+    #[inline]
+    pub(crate) fn step(&self, source: Option<u32>, component: u32) -> Option<Option<u32>> {
+        let known = source.map_or(&self.root_edges, |at| &self.edges[at as usize]);
+        let edge = known.iter().find(|edge| edge.component == component)?;
+        Some(edge.destination)
     }
 
     /// Number of columns.

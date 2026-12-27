@@ -7,4 +7,4 @@ mod queue;
 
 pub use queue::Commands;
 
-pub(crate) use queue::{CommandOp, CommandQueue, ErasedComponentValue};
+pub(crate) use queue::{Batch, CommandOp, CommandQueue, ErasedComponentValue};
