@@ -282,8 +282,13 @@ impl ComponentId {
         self.index as usize
     }
 
+    #[inline]
+    pub(crate) fn belongs_to(&self, owner: &WorldOwner) -> bool {
+        self.owner.same(owner)
+    }
+
     pub(crate) fn validate_owner(&self, owner: &WorldOwner) -> Result<(), RegistrationError> {
-        if self.owner.same(owner) {
+        if self.belongs_to(owner) {
             Ok(())
         } else {
             Err(RegistrationError::LayoutConflict {

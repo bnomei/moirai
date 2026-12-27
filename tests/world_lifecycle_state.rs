@@ -439,6 +439,40 @@ fn tag_api_rejects_non_tag_component() {
 }
 
 #[test]
+fn tag_api_checks_the_entity_then_the_owner_then_the_kind() {
+    let build = || {
+        let mut builder = WorldBuilder::new();
+        let table = builder
+            .register_component::<TableA>(ComponentOptions::table())
+            .expect("table");
+        (builder.build().expect("build"), table)
+    };
+    let (mut world, table) = build();
+    let (_, foreign) = build();
+    let live = world.spawn().expect("spawn");
+    let stale = world.spawn().expect("spawn");
+    world.despawn(stale).expect("despawn");
+
+    // Neither ID names a tag, and every later check would fail as well.
+    let mut errors = |entity, id| {
+        [
+            world.has_tag(entity, id).expect_err("has"),
+            world.add_tag(entity, id).expect_err("add"),
+            world.remove_tag(entity, id).expect_err("remove"),
+        ]
+    };
+    for error in errors(stale, &foreign) {
+        assert!(matches!(error, WorldError::StaleEntity { entity } if entity == stale));
+    }
+    for error in errors(live, &foreign) {
+        assert!(matches!(error, WorldError::Registration(_)));
+    }
+    for error in errors(live, &table) {
+        assert!(matches!(error, WorldError::WrongStorageKind { name } if name == "component 0"));
+    }
+}
+
+#[test]
 fn get_on_tag_returns_none_not_error() {
     let mut builder = WorldBuilder::new();
     let tag = builder

@@ -575,17 +575,11 @@ impl World {
     pub fn add_tag(&mut self, entity: EntityId, tag: &ComponentId) -> Result<bool, WorldError> {
         self.ensure_idle_structural()?;
         self.ensure_mutable()?;
-        self.ensure_live_access(entity)?;
-        tag.validate_owner(&self.owner)?;
-        if !self.is_tag_component(tag) {
-            return Err(WorldError::WrongStorageKind {
-                name: format!("component {}", tag.index()),
-            });
-        }
+        let index = self.tag_index(entity, tag)?;
         let tick = self.issue_change_tick()?;
-        let added = self.insert_tag_index(entity, tag.index(), tick);
+        let added = self.insert_tag_index(entity, index, tick);
         if added {
-            self.emit_component_added(entity, tag.index());
+            self.emit_component_added(entity, index);
         }
         Ok(added)
     }
@@ -596,30 +590,44 @@ impl World {
     pub fn remove_tag(&mut self, entity: EntityId, tag: &ComponentId) -> Result<bool, WorldError> {
         self.ensure_idle_structural()?;
         self.ensure_mutable()?;
-        self.ensure_live_access(entity)?;
-        tag.validate_owner(&self.owner)?;
-        if !self.is_tag_component(tag) {
-            return Err(WorldError::WrongStorageKind {
-                name: format!("component {}", tag.index()),
-            });
-        }
-        let removed = self.remove_tag_index(entity, tag.index());
+        let index = self.tag_index(entity, tag)?;
+        let removed = self.remove_tag_index(entity, index);
         if removed {
-            self.emit_component_removed(entity, tag.index());
+            self.emit_component_removed(entity, index);
         }
         Ok(removed)
     }
 
     /// Whether `entity` carries tag `tag`.
+    #[inline]
     pub fn has_tag(&self, entity: EntityId, tag: &ComponentId) -> Result<bool, WorldError> {
-        self.ensure_live_access(entity)?;
-        tag.validate_owner(&self.owner)?;
-        if !self.is_tag_component(tag) {
-            return Err(WorldError::WrongStorageKind {
-                name: format!("component {}", tag.index()),
-            });
+        let index = self.tag_index(entity, tag)?;
+        Ok(self.allocator.stores().contains(entity.slot(), index))
+    }
+
+    /// The component index of a tag that can be used with a live entity.
+    #[inline]
+    fn tag_index(&self, entity: EntityId, tag: &ComponentId) -> Result<usize, WorldError> {
+        let usable = self.allocator.is_alive(entity)
+            && tag.belongs_to(&self.owner)
+            && self.registry.entry_is_tag(tag.index());
+        if usable {
+            Ok(tag.index())
+        } else {
+            Err(self.unusable_tag(entity, tag))
         }
-        Ok(self.allocator.stores().contains(entity.slot(), tag.index()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unusable_tag(&self, entity: EntityId, tag: &ComponentId) -> WorldError {
+        if let Err(error) = self.ensure_live_access(entity) {
+            return error;
+        }
+        match tag.validate_owner(&self.owner) {
+            Err(error) => error.into(),
+            Ok(()) => wrong_storage(&format!("component {}", tag.index())),
+        }
     }
 
     /// Read `T` from one entity, checking the entity before resolving the type.
