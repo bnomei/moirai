@@ -642,7 +642,7 @@ impl World {
     }
 
     /// Resolve storage for a live entity and registered type. The component may be absent.
-    #[inline(never)]
+    #[inline(always)]
     fn place_of(&self, entity: EntityId, type_id: TypeId) -> Option<ComponentPlace> {
         if !self.allocator.is_alive(entity) {
             return None;

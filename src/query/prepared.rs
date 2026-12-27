@@ -289,6 +289,7 @@ impl DeltaSet {
             .for_each(|slot| self.update(world, plan, &mut settled, slot));
     }
 
+    #[inline(always)]
     fn update(&mut self, world: &World, plan: &ResolvedPlan, settled: &mut Settled<'_>, slot: u32) {
         let entity = world.live_id(slot);
         let entity = entity.filter(|_| settled.passes(world, slot, plan));

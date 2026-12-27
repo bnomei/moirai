@@ -93,22 +93,28 @@ fn bind<T: 'static>(column: &mut dyn ErasedTableColumn) -> Option<Cells<'_, T>> 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Signature {
     components: Vec<u32>,
-    /// Bit `i` records membership of component index `i` below 32.
-    low: u32,
+    /// Column of each component index below 32, or [`NO_COLUMN`].
+    near: [u8; 32],
 }
+
+/// No column has this number: component indices below 32 are among the first 32 columns.
+const NO_COLUMN: u8 = u8::MAX;
 
 impl Signature {
     fn new(components: Vec<u32>) -> Self {
-        let bits = components.iter().filter(|&&i| i < 32).map(|&i| 1 << i);
-        let low = bits.fold(0, |low, bit| low | bit);
-        Self { components, low }
+        let mut near = [NO_COLUMN; 32];
+        for (column, &index) in components.iter().enumerate() {
+            if let Some(near) = near.get_mut(index as usize) {
+                *near = column as u8;
+            }
+        }
+        Self { components, near }
     }
 
     fn contains(&self, component_index: u32) -> bool {
-        if component_index < 32 {
-            self.low >> component_index & 1 != 0
-        } else {
-            self.components.binary_search(&component_index).is_ok()
+        match self.near.get(component_index as usize) {
+            Some(&column) => column != NO_COLUMN,
+            None => self.components.binary_search(&component_index).is_ok(),
         }
     }
 
@@ -120,18 +126,17 @@ impl Signature {
             .all(|term| !term.table || self.contains(term.index) == term.wanted)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn column(&self, component_index: u32) -> Option<usize> {
-        self.position(component_index)
+        match self.near.get(component_index as usize) {
+            Some(&column) => (column != NO_COLUMN).then_some(column as usize),
+            None => self.far_column(component_index),
+        }
     }
 
-    #[inline(always)]
-    fn position(&self, component_index: u32) -> Option<usize> {
-        if self.components.len() <= 16 {
-            self.components.iter().position(|&i| i == component_index)
-        } else {
-            self.components.binary_search(&component_index).ok()
-        }
+    #[inline(never)]
+    fn far_column(&self, component_index: u32) -> Option<usize> {
+        self.components.binary_search(&component_index).ok()
     }
 }
 
@@ -260,7 +265,7 @@ impl ArchetypeStorage {
         let location = self.location(entity);
         if let Some(location) = location {
             let archetype = location.archetype as usize;
-            if let Some(column) = self.signatures[archetype].position(component) {
+            if let Some(column) = self.signatures[archetype].column(component) {
                 return (archetype, column, location.row() as usize);
             }
         }
@@ -279,8 +284,9 @@ impl ArchetypeStorage {
         self.column_values(archetype, column)?.get(row)
     }
 
+    #[inline(always)]
     pub(crate) fn column_of(&self, archetype: u32, component_index: u32) -> Option<u32> {
-        let column = self.signatures[archetype as usize].position(component_index)?;
+        let column = self.signatures[archetype as usize].column(component_index)?;
         Some(column as u32)
     }
 
@@ -303,7 +309,7 @@ impl ArchetypeStorage {
     ) -> Option<(&mut T, &mut u64)> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        let column = self.signatures[archetype].position(component_index)?;
+        let column = self.signatures[archetype].column(component_index)?;
         self.columns[archetype][column]
             .as_any_mut()
             .downcast_mut::<TypedTableColumn<T>>()?
@@ -554,7 +560,7 @@ impl ArchetypeStorage {
 
     /// Returns row-aligned added or changed ticks, or an empty slice if the column is absent.
     pub(crate) fn run_ticks(&self, archetype: usize, component: u32, added: bool) -> &[u64] {
-        match self.signatures[archetype].position(component) {
+        match self.signatures[archetype].column(component) {
             Some(column) => self.columns[archetype][column].ticks(added),
             None => &[],
         }
@@ -625,7 +631,7 @@ impl ArchetypeStorage {
     ) -> Option<ChangeTick> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        let column = self.signatures[archetype].position(component_index)?;
+        let column = self.signatures[archetype].column(component_index)?;
         let row = location.row() as usize;
         self.columns[archetype][column].added_tick(row)
     }
@@ -637,7 +643,7 @@ impl ArchetypeStorage {
     ) -> Option<ChangeTick> {
         let location = self.location(entity)?;
         let archetype = location.archetype as usize;
-        let column = self.signatures[archetype].position(component_index)?;
+        let column = self.signatures[archetype].column(component_index)?;
         let row = location.row() as usize;
         self.columns[archetype][column].changed_tick(row)
     }
