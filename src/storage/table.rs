@@ -3,6 +3,7 @@
 //! Each [`TypedTableColumn`] is a dense value column with parallel added/changed tick arrays.
 //! [`ErasedTableColumn`] supports archetype migration without monomorphizing over every component.
 
+use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 
 use crate::time::ChangeTick;
@@ -28,9 +29,53 @@ pub(crate) trait ErasedTableColumn: Any {
 
 /// Dense component column inside one archetype table.
 pub(crate) struct TypedTableColumn<T: 'static> {
-    data: alloc::vec::Vec<T>,
-    added: alloc::vec::Vec<u64>,
-    changed: alloc::vec::Vec<u64>,
+    data: Vec<T>,
+    ticks: Ticks,
+}
+
+/// The added and changed tick of every row, kept in step with the values by table columns and
+/// sparse sets. One copy of the machine code serves all component types.
+#[derive(Default)]
+pub(crate) struct Ticks {
+    pub added: Vec<u64>,
+    pub changed: Vec<u64>,
+}
+
+impl Ticks {
+    pub fn of(&self, added: bool) -> &[u64] {
+        if added {
+            &self.added
+        } else {
+            &self.changed
+        }
+    }
+
+    #[inline(never)]
+    fn push(&mut self, tick: u64) {
+        self.added.push(tick);
+        self.changed.push(tick);
+    }
+
+    #[inline(never)]
+    fn swap_remove(&mut self, row: usize) {
+        self.added.swap_remove(row);
+        self.changed.swap_remove(row);
+    }
+
+    #[inline(always)]
+    fn move_row_to(&mut self, row: usize, destination: &mut Self) {
+        destination.added.push(self.added.swap_remove(row));
+        destination.changed.push(self.changed.swap_remove(row));
+    }
+
+    /// Marks a row changed, and added as well if it never was.
+    #[inline(never)]
+    fn stamp(&mut self, row: usize, tick: u64) {
+        if self.added[row] == 0 && self.changed[row] == 0 {
+            self.added[row] = tick;
+        }
+        self.changed[row] = tick;
+    }
 }
 
 /// Row-aligned value and changed-tick slices shared by table and sparse query visitors.
@@ -74,9 +119,8 @@ impl<'a, T> Cells<'a, T> {
 impl<T: 'static> TypedTableColumn<T> {
     pub fn new() -> Self {
         Self {
-            data: alloc::vec::Vec::new(),
-            added: alloc::vec::Vec::new(),
-            changed: alloc::vec::Vec::new(),
+            data: Vec::new(),
+            ticks: Ticks::default(),
         }
     }
 
@@ -85,33 +129,22 @@ impl<T: 'static> TypedTableColumn<T> {
     }
 
     pub(crate) fn replace_value(&mut self, row: usize, value: T, tick: ChangeTick) -> Option<T> {
-        if row >= self.data.len() {
-            let raw = tick.raw();
-            self.data.push(value);
-            self.added.push(raw);
-            self.changed.push(raw);
-            return None;
+        let raw = tick.raw();
+        if let Some(stored) = self.data.get_mut(row) {
+            self.ticks.stamp(row, raw);
+            return Some(core::mem::replace(stored, value));
         }
-        let replaced = core::mem::replace(&mut self.data[row], value);
-        let fresh = self.added[row] == 0 && self.changed[row] == 0;
-        self.stamp_row(row, tick, fresh);
-        Some(replaced)
+        self.data.push(value);
+        self.ticks.push(raw);
+        None
     }
 
     pub(crate) fn value_and_changed_mut(&mut self, row: usize) -> Option<(&mut T, &mut u64)> {
-        Some((self.data.get_mut(row)?, &mut self.changed[row]))
+        Some((self.data.get_mut(row)?, &mut self.ticks.changed[row]))
     }
 
     pub(crate) fn cells(&mut self) -> Cells<'_, T> {
-        Cells::new(&mut self.data, &mut self.changed)
-    }
-
-    fn stamp_row(&mut self, row: usize, tick: ChangeTick, is_new: bool) {
-        let raw = tick.raw();
-        if is_new {
-            self.added[row] = raw;
-        }
-        self.changed[row] = raw;
+        Cells::new(&mut self.data, &mut self.ticks.changed)
     }
 }
 
@@ -122,8 +155,7 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
 
     fn remove_row(&mut self, row: usize, output: Option<&mut dyn Any>) {
         let value = self.data.swap_remove(row);
-        self.added.swap_remove(row);
-        self.changed.swap_remove(row);
+        self.ticks.swap_remove(row);
         if let Some(output) = output {
             *output
                 .downcast_mut::<Option<T>>()
@@ -137,8 +169,7 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
             .downcast_mut::<TypedTableColumn<T>>()
             .expect("table column type mismatch");
         destination.data.push(self.data.swap_remove(row));
-        destination.added.push(self.added.swap_remove(row));
-        destination.changed.push(self.changed.swap_remove(row));
+        self.ticks.move_row_to(row, &mut destination.ticks);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -150,23 +181,23 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
     }
 
     fn mark_changed(&mut self, row: usize, tick: ChangeTick) {
-        self.changed[row] = tick.raw();
+        self.ticks.changed[row] = tick.raw();
     }
 
     fn added_tick(&self, row: usize) -> Option<ChangeTick> {
-        self.added.get(row).copied().map(ChangeTick::from_raw)
+        self.ticks.added.get(row).copied().map(ChangeTick::from_raw)
     }
 
     fn changed_tick(&self, row: usize) -> Option<ChangeTick> {
-        self.changed.get(row).copied().map(ChangeTick::from_raw)
+        self.ticks
+            .changed
+            .get(row)
+            .copied()
+            .map(ChangeTick::from_raw)
     }
 
     fn ticks(&self, added: bool) -> &[u64] {
-        if added {
-            &self.added
-        } else {
-            &self.changed
-        }
+        self.ticks.of(added)
     }
 }
 
@@ -197,7 +228,7 @@ mod tests {
         let tick = ChangeTick::from_raw(8);
         assert_eq!(column.replace_value(0, Score(1), ChangeTick::ZERO), None);
         assert_eq!(column.replace_value(0, Score(2), tick), Some(Score(1)));
-        assert_eq!(column.added[0], tick.raw());
+        assert_eq!(column.added_tick(0), Some(tick));
     }
 
     #[test]
