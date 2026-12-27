@@ -17,7 +17,6 @@ use crate::entity::EntityId;
 use crate::hash::FnvHasher;
 use crate::query::{QueryCursor, QueryError};
 use crate::storage::TypedSparseStorage;
-use crate::time::ChangeTick;
 use crate::world::query::filter::{Rows, Settled, Window, WindowTicks};
 use crate::world::query::plan::{ResolvedPlan, TraversalSource};
 use crate::world::World;
@@ -64,22 +63,29 @@ struct Column<'w, T: 'static> {
 }
 
 impl<'w, T: 'static> Column<'w, T> {
-    fn new(reading: &Reading<'w, '_>, index: usize, is_table: bool, empty: bool) -> Self {
-        let place = if empty {
-            Place::Run(&[])
-        } else if is_table {
+    /// A column that finds nothing until it is resolved.
+    #[inline(always)]
+    fn new(index: usize, is_table: bool) -> Self {
+        let place = if is_table {
             Place::Table {
                 archetype: u32::MAX,
                 values: &[],
             }
         } else {
-            match reading.world.typed_sparse_store(index) {
-                Some(store) if reading.sparse_driver() == Some(index) => Place::Run(store.values()),
-                Some(store) => Place::Sparse(store),
-                None => Place::Run(&[]),
-            }
+            Place::Run(&[])
         };
         Self { index, place }
+    }
+
+    /// Finds the store of a sparse component. Its rows are the run if it is the `driver`.
+    fn resolve(&mut self, world: &'w World, driver: Option<usize>) {
+        if let Place::Run(values) = &mut self.place {
+            match world.typed_sparse_store(self.index) {
+                Some(store) if driver == Some(self.index) => *values = store.values(),
+                Some(store) => self.place = Place::Sparse(store),
+                None => {}
+            }
+        }
     }
 }
 
@@ -106,6 +112,11 @@ trait Columns<'w> {
 
     fn type_key() -> usize;
 
+    /// The components, the only one twice.
+    fn indices(&self) -> [usize; 2];
+
+    fn resolve(&mut self, world: &'w World, driver: Option<usize>);
+
     /// Moves to the rows of one archetype table that satisfies the plan.
     fn enter(&mut self, world: &'w World, archetype: usize);
 
@@ -121,6 +132,14 @@ impl<'w, T: 'static> Columns<'w> for Column<'w, T> {
     #[inline(always)]
     fn type_key() -> usize {
         type_key::<T>()
+    }
+
+    fn indices(&self) -> [usize; 2] {
+        [self.index; 2]
+    }
+
+    fn resolve(&mut self, world: &'w World, driver: Option<usize>) {
+        Column::resolve(self, world, driver);
     }
 
     fn enter(&mut self, world: &'w World, archetype: usize) {
@@ -162,6 +181,15 @@ impl<'w, A: 'static, B: 'static> Columns<'w> for (Column<'w, A>, Column<'w, B>) 
         type_key::<(A, B)>()
     }
 
+    fn indices(&self) -> [usize; 2] {
+        [self.0.index, self.1.index]
+    }
+
+    fn resolve(&mut self, world: &'w World, driver: Option<usize>) {
+        self.0.resolve(world, driver);
+        self.1.resolve(world, driver);
+    }
+
     fn enter(&mut self, world: &'w World, archetype: usize) {
         self.0.enter(world, archetype);
         self.1.enter(world, archetype);
@@ -190,123 +218,120 @@ struct Open<'w> {
     passing: u32,
 }
 
-/// A traversal in progress: the current run of candidates and the tables still to visit.
-struct Walk<'w, 'c, C> {
+/// A traversal in progress: the current run of candidates and the tables still to visit. Holds
+/// what does not depend on the component types.
+///
+/// The first poll finds the candidates. Until then a reading is a few words, which callers can
+/// move for nothing; a full one costs them more than visiting some rows. The world stays borrowed
+/// in between, so the delay cannot be observed.
+pub(crate) struct Reading<'w, 'c> {
     world: &'w World,
     plan: &'w ResolvedPlan,
     window: Window,
     cursor: Option<&'c mut QueryCursor>,
+    pending: Option<Source<'w>>,
     /// What each candidate still has to pass, if anything.
     open: Option<Open<'w>>,
     rows: Rows<'w>,
     row: usize,
     archetypes: &'w [usize],
+}
+
+/// Where a reading gets its candidates.
+#[derive(Clone, Copy)]
+enum Source<'w> {
+    /// From the driver that the plan names.
+    Driver,
+    /// Live ids with structural terms already validated; only the change window remains. They come
+    /// from a refreshed cache or a strictly preflighted exact-id list, in stored order.
+    Listed(&'w [EntityId]),
+}
+
+/// A traversal and the components it reads.
+struct Walk<'w, 'c, C> {
+    reading: Reading<'w, 'c>,
     columns: C,
     /// Type-change key for the resolved columns; 0 for widening-safe slices or a stopped walk.
     bound: usize,
-    /// The key of a walk without `open`, else 0. One comparison tells [`Self::next`] that nothing
-    /// but the components is left to test and that the walk was not widened.
+    /// The key of a walk that found its candidates and has no `open`, else 0. One comparison tells
+    /// [`Self::next`] that nothing but the components is left to test and that the walk was not
+    /// widened.
     ready: usize,
 }
 
-/// The parts of a read that do not depend on its component types.
-pub(crate) struct Reading<'w, 'c> {
-    pub world: &'w World,
-    pub plan: &'w ResolvedPlan,
-    pub since: ChangeTick,
-    pub captured_now: ChangeTick,
-    pub cursor: Option<&'c mut QueryCursor>,
-    /// Live ids with structural terms already validated; only the change window remains.
-    /// May borrow a refreshed cache or a strictly preflighted exact-id list, in stored order.
-    pub materialized: Option<&'w [EntityId]>,
-    pub table_archetypes: Option<&'w [usize]>,
-}
-
 impl<'w, 'c> Reading<'w, 'c> {
-    /// Whether no row can match the change window, which spares an idle query its setup.
-    #[inline]
-    fn empty_window(&self) -> bool {
-        self.plan.windowed()
-            && self
-                .world
-                .window_is_empty(self.plan, self.since, self.captured_now)
+    #[inline(always)]
+    pub(crate) fn new(
+        world: &'w World,
+        plan: &'w ResolvedPlan,
+        window: Window,
+        cursor: Option<&'c mut QueryCursor>,
+        materialized: Option<&'w [EntityId]>,
+    ) -> Self {
+        Self {
+            world,
+            plan,
+            window,
+            cursor,
+            pending: Some(materialized.map_or(Source::Driver, Source::Listed)),
+            open: None,
+            rows: Rows::Live(&[]),
+            row: 0,
+            archetypes: &[],
+        }
     }
 
-    /// The sparse store whose rows drive this read.
-    fn sparse_driver(&self) -> Option<usize> {
-        match self.plan.traversal {
-            TraversalSource::Sparse { component_index } if self.materialized.is_none() => {
-                Some(component_index)
-            }
+    /// The sparse store whose rows drive a read from `source`.
+    fn sparse_driver(&self, source: Source<'_>) -> Option<usize> {
+        match (&self.plan.traversal, source) {
+            (TraversalSource::Sparse { component_index }, Source::Driver) => Some(*component_index),
             _ => None,
         }
     }
 
-    /// Resolve the driver before binding columns. Even an empty walk keeps its cursor until polled.
-    fn walk<C: Columns<'w>>(
-        self,
-        covered: [usize; 2],
-        columns: impl FnOnce(&Self, bool) -> C,
-    ) -> Result<Walk<'w, 'c, C>, QueryError> {
-        let Self { world, plan, .. } = self;
-        let (rows, open, empty) = if self.empty_window() {
-            (Rows::Live(&[]), None, true)
-        } else if let Some(ids) = self.materialized {
-            let open = plan.windowed().then_some(Settled::TERMS);
-            (Rows::Live(ids), open, ids.is_empty())
-        } else {
-            let (rows, tables, empty) = match &plan.traversal {
-                TraversalSource::All => {
-                    return Err(QueryError::WrongQuery {
-                        detail: "entity-only plan cannot back a typed query".into(),
-                    })
-                }
-                TraversalSource::Sparse { component_index } => {
-                    let slots = world.sparse_dense_slots(*component_index).ok_or_else(|| {
-                        QueryError::WrongStorageKind {
-                            name: alloc::format!("component {component_index}"),
-                        }
-                    })?;
-                    (Rows::Slots(slots), false, slots.is_empty())
-                }
-                TraversalSource::Table { .. } => {
-                    let tables = self.table_archetypes.unwrap_or_default();
-                    (Rows::Slots(&[]), true, tables.is_empty())
-                }
-                TraversalSource::Exact { ids } => {
-                    let ids = ids.ordered();
-                    (Rows::Exact(ids), false, ids.is_empty())
-                }
-            };
-            let open = if empty {
-                None
-            } else {
-                Settled::open(world, plan, covered, tables, true)
-            };
-            (rows, open, empty)
+    /// Finds the rows or tables to visit and what they still have to pass, in code that all
+    /// component types share. Returns whether there are any. Rows whose components are `covered`
+    /// need no test for them.
+    #[inline(never)]
+    fn find_candidates(&mut self, source: Source<'w>, covered: [usize; 2]) -> bool {
+        let (world, plan) = (self.world, self.plan);
+        // No row can match the change window of an idle query, which spares it the rest.
+        if world.window_is_empty(plan, self.window.0, self.window.1) {
+            return false;
+        }
+        let mut tables = false;
+        self.rows = match (source, &plan.traversal) {
+            (Source::Listed(ids), _) => Rows::Live(ids),
+            (_, TraversalSource::Exact { ids }) => Rows::Exact(ids.ordered()),
+            (_, TraversalSource::Sparse { component_index }) => Rows::Slots(
+                world
+                    .sparse_dense_slots(*component_index)
+                    .unwrap_or_default(),
+            ),
+            (_, TraversalSource::Table { component_index }) => {
+                self.archetypes = world.table_archetypes(*component_index).unwrap_or_default();
+                tables = true;
+                Rows::Slots(&[])
+            }
+            // Only entity queries have no driver.
+            (_, TraversalSource::All) => return false,
         };
-        let columns = columns(&self, empty);
-        let archetypes = self.table_archetypes.filter(|_| !empty);
-        let open = open.map(|settled| Open {
-            only_window: settled.only_window(),
-            settled,
-            ticks: world.window_ticks(plan, rows, None),
-            passing: 0,
-        });
-        let ready = if open.is_none() { C::type_key() } else { 0 };
-        Ok(Walk {
-            world,
-            plan,
-            window: (self.since, self.captured_now),
-            cursor: self.cursor,
-            open,
-            rows,
-            row: 0,
-            archetypes: archetypes.unwrap_or_default(),
-            columns,
-            bound: C::type_key(),
-            ready,
-        })
+        if self.rows.len() == 0 && self.archetypes.is_empty() {
+            return false;
+        }
+        let settled = match source {
+            Source::Listed(_) => plan.windowed().then_some(Settled::TERMS),
+            Source::Driver => Settled::open(world, plan, covered, tables, true),
+        };
+        if let Some(settled) = settled {
+            self.open = Some(Open {
+                only_window: settled.only_window(),
+                settled,
+                ticks: world.window_ticks(plan, self.rows, None),
+                passing: 0,
+            });
+        }
+        true
     }
 }
 
@@ -314,10 +339,11 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     #[inline(always)]
     fn stop_if_widened(&mut self) {
         if self.bound != 0 && self.bound != C::type_key() {
-            self.rows = Rows::Live(&[]);
-            self.row = 0;
-            self.open = None;
-            self.archetypes = &[];
+            self.reading.rows = Rows::Live(&[]);
+            self.reading.row = 0;
+            self.reading.open = None;
+            self.reading.archetypes = &[];
+            self.reading.pending = None;
             self.bound = 0;
         }
     }
@@ -326,13 +352,13 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     /// have to pass `open`, and rows without every component yield nothing.
     #[inline(always)]
     fn step(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let row = self.row;
-        let entity = self.rows.entity(self.world, row)?;
-        self.row = row + 1;
-        if !self.rows.is_live(self.world, entity) {
+        let row = self.reading.row;
+        let entity = self.reading.rows.entity(self.reading.world, row)?;
+        self.reading.row = row + 1;
+        if !self.reading.rows.is_live(self.reading.world, entity) {
             return Some(None);
         }
-        let item = self.columns.get(self.world, row, entity.slot());
+        let item = self.columns.get(self.reading.world, row, entity.slot());
         Some(item.map(|item| (entity, item)))
     }
 
@@ -340,26 +366,33 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     /// stretch of rows at once.
     #[inline(always)]
     fn step_open(&mut self) -> Option<Option<(EntityId, C::Item)>> {
-        let open = self.open.as_mut()?;
-        let (world, rows, plan) = (self.world, self.rows, self.plan);
+        let open = self.reading.open.as_mut()?;
+        let (world, rows, plan) = (self.reading.world, self.reading.rows, self.reading.plan);
         let row = if matches!(open.ticks, WindowTicks::Unknown) {
             while open.passing == 0 {
-                if self.row >= rows.len() {
+                if self.reading.row >= rows.len() {
                     return None;
                 }
                 let settled = &mut open.settled;
-                open.passing = world.matching_rows(rows, self.row, plan, settled, &self.window);
-                self.row += 32;
+                open.passing = world.matching_rows(
+                    rows,
+                    self.reading.row,
+                    plan,
+                    settled,
+                    &self.reading.window,
+                );
+                self.reading.row += 32;
             }
             let row = open.passing.trailing_zeros() as usize;
             open.passing &= open.passing - 1;
-            self.row - 32 + row
+            self.reading.row - 32 + row
         } else {
-            let row = world.next_in_window(open.ticks, rows, self.row, &self.window);
+            let row =
+                world.next_in_window(open.ticks, rows, self.reading.row, &self.reading.window);
             if row >= rows.len() {
                 return None;
             }
-            self.row = row + 1;
+            self.reading.row = row + 1;
             if !open.only_window && !world.row_passes(rows, row, plan, &mut open.settled) {
                 return Some(None);
             }
@@ -370,29 +403,44 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         Some(item.map(|item| (entity, item)))
     }
 
-    /// Moves to the next table with rows. Without one the walk is exhausted, which commits its
-    /// cursor.
+    /// Finds the candidates on the first call, then moves to the next table with rows. Without one
+    /// the walk is exhausted, which commits its cursor.
     #[inline(never)]
     fn next_run(&mut self) -> bool {
-        while let Some((&archetype, rest)) = self.archetypes.split_first() {
-            let slots = self.world.query_run(archetype, self.plan);
+        if let Some(source) = self.reading.pending.take() {
+            if self.reading.find_candidates(source, self.columns.indices()) {
+                let driver = self.reading.sparse_driver(source);
+                // Otherwise the column holds the values of the driver already.
+                if self.bound != 0 {
+                    self.columns.resolve(self.reading.world, driver);
+                }
+                if self.reading.open.is_none() {
+                    self.ready = C::type_key();
+                }
+                return true;
+            }
+        }
+        while let Some((&archetype, rest)) = self.reading.archetypes.split_first() {
+            let slots = self.reading.world.query_run(archetype, self.reading.plan);
             if slots.is_empty() {
-                self.archetypes = self.world.skip_empty_table_prefix(rest);
+                self.reading.archetypes = self.reading.world.skip_empty_table_prefix(rest);
                 continue;
             }
-            self.archetypes = rest;
-            self.rows = Rows::Slots(slots);
-            self.row = 0;
-            if let Some(open) = &mut self.open {
-                open.ticks = self
-                    .world
-                    .window_ticks(self.plan, self.rows, Some(archetype));
+            self.reading.archetypes = rest;
+            self.reading.rows = Rows::Slots(slots);
+            self.reading.row = 0;
+            if let Some(open) = &mut self.reading.open {
+                open.ticks = self.reading.world.window_ticks(
+                    self.reading.plan,
+                    self.reading.rows,
+                    Some(archetype),
+                );
             }
-            self.columns.enter(self.world, archetype);
+            self.columns.enter(self.reading.world, archetype);
             return true;
         }
-        if let Some(cursor) = self.cursor.take() {
-            cursor.commit(self.window.1);
+        if let Some(cursor) = self.reading.cursor.take() {
+            cursor.commit(self.reading.window.1);
         }
         false
     }
@@ -413,7 +461,7 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     fn search(&mut self) -> Option<(EntityId, C::Item)> {
         self.stop_if_widened();
         loop {
-            if self.open.is_some() {
+            if self.reading.open.is_some() {
                 while let Some(tested) = self.step_open() {
                     if tested.is_some() {
                         return tested;
@@ -437,10 +485,15 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
     fn fold<Acc>(mut self, mut acc: Acc, mut f: impl FnMut(Acc, EntityId, C::Item) -> Acc) -> Acc {
         self.stop_if_widened();
         loop {
-            if self.open.is_some() {
+            if self.reading.open.is_some() {
                 // Rows that passed may be left even if every row was tested.
                 acc = self.fold_open(acc, &mut f);
-            } else if self.rows.entity(self.world, self.row).is_some() {
+            } else if self
+                .reading
+                .rows
+                .entity(self.reading.world, self.reading.row)
+                .is_some()
+            {
                 acc = self.fold_run(acc, &mut f);
             }
             if !self.next_run() {
@@ -472,16 +525,16 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
         mut acc: Acc,
         f: &mut impl FnMut(Acc, EntityId, C::Item) -> Acc,
     ) -> Acc {
-        let (rows, mut row) = (self.rows, self.row);
+        let (rows, mut row) = (self.reading.rows, self.reading.row);
         if let (Rows::Slots(slots), Some(items)) = (rows, self.columns.rest(row)) {
             for (&slot, item) in slots[row..].iter().zip(items) {
-                acc = f(acc, self.world.row_entity(slot), item);
+                acc = f(acc, self.reading.world.row_entity(slot), item);
             }
             return acc;
         }
-        while let Some(entity) = rows.entity(self.world, row) {
-            if rows.is_live(self.world, entity) {
-                if let Some(item) = self.columns.get(self.world, row, entity.slot()) {
+        while let Some(entity) = rows.entity(self.reading.world, row) {
+            if rows.is_live(self.reading.world, entity) {
+                if let Some(item) = self.columns.get(self.reading.world, row, entity.slot()) {
                     acc = f(acc, entity, item);
                 }
             }
@@ -492,25 +545,29 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
 }
 
 impl<'w, 'c, T: 'static> Query1<'w, 'c, T> {
+    /// Fails if a sparse driver does not hold `T`.
+    #[inline(always)]
     pub(crate) fn new(reading: Reading<'w, 'c>) -> Result<Self, QueryError> {
-        let (world, plan) = (reading.world, reading.plan);
-        let driver = reading.sparse_driver();
+        let plan = reading.plan;
         let index = plan.primary_index;
-        let store = driver
-            .map(|i| world.sparse_store_by_index::<T>(i))
-            .transpose()?;
-        let mut walk = reading.walk([index; 2], |reading, empty| match store {
-            Some(store) => Column {
-                index,
-                place: Place::Run(store.values()),
-            },
-            None => Column::new(reading, index, plan.primary_is_table, empty),
-        })?;
-        if driver.is_some() {
+        let mut columns = Column::new(index, plan.primary_is_table);
+        let mut bound = type_key::<T>();
+        let driver = reading
+            .pending
+            .and_then(|source| reading.sparse_driver(source));
+        if let Some(driver) = driver {
             // This typed slice remains valid under covariance without another registry lookup.
-            walk.bound = 0;
+            columns.place = Place::Run(reading.world.sparse_store_by_index(driver)?.values());
+            bound = 0;
         }
-        Ok(Self { walk })
+        Ok(Self {
+            walk: Walk {
+                reading,
+                columns,
+                bound,
+                ready: 0,
+            },
+        })
     }
 }
 
@@ -531,18 +588,25 @@ impl<'w, T: 'static> Iterator for Query1<'w, '_, T> {
 }
 
 impl<'w, 'c, A: 'static, B: 'static> Query2<'w, 'c, A, B> {
+    #[inline(always)]
     pub(crate) fn new(
         reading: Reading<'w, 'c>,
         second_index: usize,
         second_is_table: bool,
-    ) -> Result<Self, QueryError> {
+    ) -> Self {
         let plan = reading.plan;
-        let walk = reading.walk([plan.primary_index, second_index], |reading, empty| {
-            let first = Column::new(reading, plan.primary_index, plan.primary_is_table, empty);
-            let second = Column::new(reading, second_index, second_is_table, empty);
-            (first, second)
-        })?;
-        Ok(Self { walk })
+        let columns = (
+            Column::new(plan.primary_index, plan.primary_is_table),
+            Column::new(second_index, second_is_table),
+        );
+        Self {
+            walk: Walk {
+                reading,
+                columns,
+                bound: type_key::<(A, B)>(),
+                ready: 0,
+            },
+        }
     }
 }
 
@@ -569,6 +633,7 @@ mod tests {
     use super::*;
     use crate::component::ComponentOptions;
     use crate::query::{ExactIdPolicy, QueryParams, QuerySpec};
+    use crate::time::ChangeTick;
     use crate::world::query::plan::Term;
     use crate::world::WorldBuilder;
 
@@ -595,15 +660,8 @@ mod tests {
         since: ChangeTick,
         materialized: Option<&'w [EntityId]>,
     ) -> Reading<'w, 'static> {
-        Reading {
-            world,
-            plan,
-            since,
-            captured_now: world.change_tick(),
-            cursor: None,
-            materialized,
-            table_archetypes: None,
-        }
+        let window = (since, world.change_tick());
+        Reading::new(world, plan, window, None, materialized)
     }
 
     fn plan(traversal: TraversalSource) -> ResolvedPlan {
@@ -624,20 +682,19 @@ mod tests {
     }
 
     #[test]
-    fn query2_rejects_plans_without_a_typed_driver() {
-        let world = sparse_world();
-        let unknown = plan(TraversalSource::Sparse {
+    fn plans_without_a_typed_driver_yield_nothing() {
+        let mut world = sparse_world();
+        let entity = world.spawn().expect("entity");
+        world.insert(entity, Pos(1)).expect("pos");
+        world.insert(entity, Vel(1)).expect("vel");
+        let unknown = TraversalSource::Sparse {
             component_index: 99,
-        });
-        assert!(matches!(
-            Query2::<Pos, Vel>::new(reading(&world, &unknown, ChangeTick::ZERO, None), 1, false),
-            Err(QueryError::WrongStorageKind { .. })
-        ));
-        let all = plan(TraversalSource::All);
-        assert!(matches!(
-            Query2::<Pos, Vel>::new(reading(&world, &all, ChangeTick::ZERO, None), 1, false),
-            Err(QueryError::WrongQuery { .. })
-        ));
+        };
+        for traversal in [unknown, TraversalSource::All] {
+            let plan = plan(traversal);
+            let reading = reading(&world, &plan, ChangeTick::ZERO, None);
+            assert_eq!(Query2::<Pos, Vel>::new(reading, 1, false).count(), 0);
+        }
     }
 
     #[test]
@@ -649,9 +706,8 @@ mod tests {
         world.insert(matched, Pos(2)).expect("matched pos");
         world.insert(matched, Vel(9)).expect("matched vel");
         let plan = plan(TraversalSource::Sparse { component_index: 0 });
-        let mut iter =
-            Query2::<Pos, Vel>::new(reading(&world, &plan, ChangeTick::ZERO, None), 1, false)
-                .expect("query2");
+        let reading = reading(&world, &plan, ChangeTick::ZERO, None);
+        let mut iter = Query2::<Pos, Vel>::new(reading, 1, false);
         assert_eq!(iter.next().map(|(_, pos, _)| pos.0), Some(2));
         assert!(iter.next().is_none());
     }
@@ -825,7 +881,7 @@ mod tests {
         ] {
             plan.changed_indices = changed_indices;
             let reading = reading(&world, &plan, since, Some(&ids));
-            let rows = Query2::<Pos, Vel>::new(reading, 1, false).expect("rows");
+            let rows = Query2::<Pos, Vel>::new(reading, 1, false);
             assert!(rows.map(|(id, _, _)| id).eq(expected.iter().copied()));
         }
     }

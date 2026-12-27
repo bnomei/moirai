@@ -65,17 +65,17 @@ impl World {
             Some(source) => Some(world.cached_query_entities(source, plan.fingerprint)?),
             None => None,
         };
-        Ok(Reading {
+        let plan = world
+            .cached_plan(plan.fingerprint)
+            .expect("plan was just resolved");
+        let window = (since, captured_now);
+        Ok(Reading::new(
             world,
-            plan: world
-                .cached_plan(plan.fingerprint)
-                .expect("plan was just resolved"),
-            since,
-            captured_now,
-            cursor: params.cursor,
+            plan,
+            window,
+            params.cursor,
             materialized,
-            table_archetypes: table_component.and_then(|index| world.table_archetypes(index)),
-        })
+        ))
     }
 
     #[inline]

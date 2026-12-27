@@ -428,30 +428,28 @@ impl Binding {
         second: Option<&mut Second>,
     ) -> Result<Reading<'w, 'c>, QueryError> {
         let run = self.start(world, window, second)?;
-        let materialized = self.materialization.validated_read_ids(&self.plan);
-        let table_component = match self.plan.traversal {
-            TraversalSource::Table { component_index } if materialized.is_none() => {
-                Some(component_index)
-            }
-            _ => None,
-        };
-        if let Some(index) = table_component {
-            world.ensure_table_archetypes(index);
-        }
-        let table_archetypes = table_component.map(|index| {
-            world
-                .table_archetypes(index)
-                .expect("table archetypes prepared")
-        });
-        Ok(Reading {
+        let materialized = self.read_from(world);
+        let window = (run.since, run.captured_now);
+        Ok(Reading::new(
             world,
-            plan: &self.plan,
-            since: run.since,
-            captured_now: run.captured_now,
-            cursor: run.cursor,
+            &self.plan,
+            window,
+            run.cursor,
             materialized,
-            table_archetypes,
-        })
+        ))
+    }
+
+    /// The listed ids to read, if any. Otherwise brings the list of tables up to date that a table
+    /// driver needs.
+    #[inline(never)]
+    fn read_from(&self, world: &mut World) -> Option<&[EntityId]> {
+        let materialized = self.materialization.validated_read_ids(&self.plan);
+        if let (None, TraversalSource::Table { component_index }) =
+            (materialized, &self.plan.traversal)
+        {
+            world.ensure_table_archetypes(*component_index);
+        }
+        materialized
     }
 
     fn choose_driver(&mut self, world: &World, second: &mut Second) {
@@ -490,6 +488,7 @@ impl Binding {
 
 impl<T: 'static> PreparedQuery1<T> {
     /// Read iterator over matches for the chosen [`QueryWindow`].
+    #[inline(always)]
     pub fn iter<'w, 'c>(
         &'w mut self,
         world: &'w mut World,
@@ -552,13 +551,18 @@ impl<T: 'static> PreparedQuery1<T> {
 
 impl<A: 'static, B: 'static> PreparedQuery2<A, B> {
     /// Read iterator over matches for the chosen [`QueryWindow`].
+    #[inline(always)]
     pub fn iter<'w, 'c>(
         &'w mut self,
         world: &'w mut World,
         window: QueryWindow<'c>,
     ) -> Result<Query2<'w, 'c, A, B>, QueryError> {
         let reading = self.binding.read(world, window, Some(&mut self.second))?;
-        Query2::new(reading, self.second.index, self.second.is_table)
+        Ok(Query2::new(
+            reading,
+            self.second.index,
+            self.second.is_table,
+        ))
     }
 
     /// Mutable traversal borrowing both components for each match.

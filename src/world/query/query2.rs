@@ -11,11 +11,8 @@ impl World {
         params: QueryParams<'c>,
     ) -> Result<Query2<'w, 'c, A, B>, QueryError> {
         let (plan, second_index, second_is_table) = self.resolve_query2_plan::<A, B>(spec)?;
-        Query2::new(
-            self.read_query(&plan, params)?,
-            second_index,
-            second_is_table,
-        )
+        let reading = self.read_query(&plan, params)?;
+        Ok(Query2::new(reading, second_index, second_is_table))
     }
 }
 
