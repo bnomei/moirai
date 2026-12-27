@@ -131,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_discards_commands_when_commit_emit_fails() {
+    fn flush_discards_commands_when_a_commit_fails() {
         let mut builder = WorldBuilder::new();
         builder
             .register_component::<Health>(ComponentOptions::sparse())
@@ -139,15 +139,14 @@ mod tests {
         let mut world = builder.build().expect("world");
         let entity = world.spawn().expect("spawn");
         world
-            .commands()
-            .expect("commands")
-            .insert(entity, Health(1))
-            .expect("queue");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.flush(),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
+            .allocator_mut()
+            .set_generation_for_test(entity, u32::MAX);
+        let exhausted = world.entity_from_slot(entity.slot());
+        let mut commands = world.commands().expect("commands");
+        commands.despawn(exhausted).expect("queue");
+        let spawned = commands.spawn().expect("reserve");
+        commands.insert(spawned, Health(1)).expect("queue");
+        assert!(matches!(world.flush(), Err(WorldError::Allocator(_))));
         assert!(!world.has_pending_commands());
     }
 

@@ -10,7 +10,7 @@ use crate::entity::EntityId;
 use crate::event::queue::EventStorage;
 use crate::event::registry::{EventId, EventOptions, EventRegistrationError, EventRegistry};
 use crate::operation::StageOperation;
-use crate::world::{WorldError, WorldOwner};
+use crate::world::WorldOwner;
 
 /// Payload emitted after a component addition commits.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,7 +81,8 @@ impl ComponentLifecycleRegistry {
         Ok(())
     }
 
-    /// Inlined with its counterpart, so that [`EventStorage::send_at`] is the shared call.
+    /// The builder gives lifecycle channels frame retention, so no push looks for a bound. A channel
+    /// that ran out of sequence numbers is closed and takes no more events.
     #[inline(always)]
     pub fn emit_added(
         &self,
@@ -89,16 +90,18 @@ impl ComponentLifecycleRegistry {
         owner: &WorldOwner,
         entity: EntityId,
         component_index: usize,
-    ) -> Result<(), WorldError> {
+    ) {
         let Some(event_index) = self
             .added_event_indices
             .get(component_index)
             .and_then(|id| *id)
         else {
-            return Ok(());
+            return;
         };
         let component = ComponentId::new(owner.clone(), component_index as u32);
-        storage.send_at(event_index as usize, ComponentAdded { entity, component })
+        if let Some(channel) = storage.admit(event_index as usize) {
+            channel.push_unbounded(ComponentAdded { entity, component });
+        }
     }
 
     #[inline(always)]
@@ -108,16 +111,18 @@ impl ComponentLifecycleRegistry {
         owner: &WorldOwner,
         entity: EntityId,
         component_index: usize,
-    ) -> Result<(), WorldError> {
+    ) {
         let Some(event_index) = self
             .removed_event_indices
             .get(component_index)
             .and_then(|id| *id)
         else {
-            return Ok(());
+            return;
         };
         let component = ComponentId::new(owner.clone(), component_index as u32);
-        storage.send_at(event_index as usize, ComponentRemoved { entity, component })
+        if let Some(channel) = storage.admit(event_index as usize) {
+            channel.push_unbounded(ComponentRemoved { entity, component });
+        }
     }
 
     pub fn added_event_id(&self, owner: &WorldOwner, component_index: usize) -> Option<EventId> {
@@ -193,12 +198,8 @@ mod tests {
         let lifecycle = ComponentLifecycleRegistry::new();
         let mut storage = EventStorage::new(0);
         let entity = EntityId::from_parts(0, 1);
-        lifecycle
-            .emit_added(&mut storage, &owner, entity, 0)
-            .expect("noop added");
-        lifecycle
-            .emit_removed(&mut storage, &owner, entity, 0)
-            .expect("noop removed");
+        lifecycle.emit_added(&mut storage, &owner, entity, 0);
+        lifecycle.emit_removed(&mut storage, &owner, entity, 0);
     }
 
     #[test]
@@ -217,7 +218,7 @@ mod tests {
         let added = lifecycle.added_event_id(&owner, 4).expect("added");
         storage
             .send(
-                &added,
+                added.index(),
                 ComponentAdded {
                     entity,
                     component: component.clone(),
@@ -240,7 +241,7 @@ mod tests {
         let added = lifecycle.added_event_id(&owner, 0).expect("added");
         storage
             .send(
-                &added,
+                added.index(),
                 ComponentAdded {
                     entity,
                     component: component.clone(),
@@ -249,7 +250,7 @@ mod tests {
             .expect("send added");
         let removed = lifecycle.removed_event_id(&owner, 0).expect("removed");
         storage
-            .send(&removed, ComponentRemoved { entity, component })
+            .send(removed.index(), ComponentRemoved { entity, component })
             .expect("send removed");
 
         lifecycle.clear_added_event_for_test(0);

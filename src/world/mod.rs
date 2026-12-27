@@ -203,14 +203,14 @@ impl World {
     }
 
     pub(crate) fn bump_query_topology(&mut self) {
-        self.query_topology_revision = self.query_topology_revision.saturating_add(1);
-        self.query_entity_revision = self.query_entity_revision.saturating_add(1);
+        self.query_topology_revision = self.query_topology_revision.wrapping_add(1);
+        self.query_entity_revision = self.query_entity_revision.wrapping_add(1);
     }
 
     pub(crate) fn bump_component_query_topology(&mut self, component_index: usize) {
-        self.query_topology_revision = self.query_topology_revision.saturating_add(1);
+        self.query_topology_revision = self.query_topology_revision.wrapping_add(1);
         if let Some(revision) = self.query_component_revisions.get_mut(component_index) {
-            *revision = revision.saturating_add(1);
+            *revision = revision.wrapping_add(1);
         }
     }
 
@@ -399,18 +399,16 @@ impl World {
 
         match write_result {
             Ok(()) => {
-                self.visit_component_indices(entity, Self::notify_component_added)?;
+                self.visit_component_indices(entity, Self::notify_component_added);
                 Ok(entity)
             }
             Err(error) => {
                 self.lifecycle_events_suppressed = true;
-                let rollback_result = self.remove_all_components(entity).and_then(|()| {
-                    self.allocator.free(entity).map_err(|allocator_error| {
-                        self.map_allocator_error(entity, allocator_error)
-                    })
-                });
+                self.remove_all_components(entity);
                 self.lifecycle_events_suppressed = false;
-                rollback_result?;
+                self.allocator
+                    .free(entity)
+                    .map_err(|error| self.map_allocator_error(entity, error))?;
                 Err(error)
             }
         }
@@ -453,7 +451,7 @@ impl World {
         self.ensure_idle_structural()?;
         self.ensure_mutable()?;
         self.ensure_live_access(entity)?;
-        self.remove_all_components(entity)?;
+        self.remove_all_components(entity);
         self.command_queue.recheck_all();
         self.allocator
             .free(entity)
@@ -490,14 +488,17 @@ impl World {
     ) -> Result<Option<T>, WorldError> {
         match place {
             ComponentPlace::Tag(index) => {
-                let added = self.insert_tag_index(entity, index, tick);
-                self.emit_component_added(entity, index, added)?;
+                if self.insert_tag_index(entity, index, tick) {
+                    self.emit_component_added(entity, index);
+                }
                 Ok(None)
             }
             ComponentPlace::Table(index) => {
                 let archetypes = &mut self.archetypes;
                 let replaced = archetypes.insert_table(entity, index as u32, value, tick);
-                self.emit_component_added(entity, index, replaced.is_none())?;
+                if replaced.is_none() {
+                    self.emit_component_added(entity, index);
+                }
                 Ok(replaced)
             }
             ComponentPlace::Sparse(index) => {
@@ -505,7 +506,7 @@ impl World {
                 let replaced = store.insert_with_tick(entity, value, tick);
                 if replaced.is_none() {
                     self.allocator.note_store(entity, index);
-                    self.emit_component_added(entity, index, true)?;
+                    self.emit_component_added(entity, index);
                 }
                 Ok(replaced)
             }
@@ -527,7 +528,9 @@ impl World {
         }
         let tick = self.issue_change_tick()?;
         let added = self.insert_tag_index(entity, tag.index(), tick);
-        self.emit_component_added(entity, tag.index(), added)?;
+        if added {
+            self.emit_component_added(entity, tag.index());
+        }
         Ok(added)
     }
 
@@ -545,7 +548,9 @@ impl World {
             });
         }
         let removed = self.remove_tag_index(entity, tag.index());
-        self.emit_component_removed_if(removed, entity, tag.index())?;
+        if removed {
+            self.emit_component_removed(entity, tag.index());
+        }
         Ok(removed)
     }
 
@@ -639,19 +644,24 @@ impl World {
         };
         match place {
             ComponentPlace::Tag(index) => {
-                let removed = self.remove_tag_index(entity, index);
-                self.emit_component_removed_if(removed, entity, index)?;
+                if self.remove_tag_index(entity, index) {
+                    self.emit_component_removed(entity, index);
+                }
                 Ok(None)
             }
             ComponentPlace::Table(index) => {
                 let removed = self.archetypes.remove_table(entity, index as u32);
-                self.emit_component_removed_if(removed.is_some(), entity, index)?;
+                if removed.is_some() {
+                    self.emit_component_removed(entity, index);
+                }
                 Ok(removed)
             }
             ComponentPlace::Sparse(index) => {
                 let removed = self.typed_sparse_store_mut::<T>(index)?.remove(entity);
                 self.allocator.forget_store(entity, index);
-                self.emit_component_removed_if(removed.is_some(), entity, index)?;
+                if removed.is_some() {
+                    self.emit_component_removed(entity, index);
+                }
                 Ok(removed)
             }
         }
@@ -873,7 +883,7 @@ impl World {
                 .release_reserved(entity)
                 .map_err(|error| self.map_allocator_error(entity, error));
         }
-        self.remove_all_components(entity)?;
+        self.remove_all_components(entity);
         self.allocator
             .free(entity)
             .map_err(|error| self.map_allocator_error(entity, error))?;
@@ -899,8 +909,9 @@ impl World {
         component_index: u32,
         tick: ChangeTick,
     ) -> Result<(), WorldError> {
-        let added = self.insert_tag_index(entity, component_index as usize, tick);
-        self.emit_component_added(entity, component_index as usize, added)?;
+        if self.insert_tag_index(entity, component_index as usize, tick) {
+            self.emit_component_added(entity, component_index as usize);
+        }
         Ok(())
     }
 
@@ -917,7 +928,7 @@ impl World {
         }
         // Dropping the value can unwind, so queries and readers learn of the removal first, as
         // they do when an entity despawns.
-        self.emit_component_removed(entity, index)?;
+        self.emit_component_removed(entity, index);
         if self.registry.entry_is_table(index) {
             self.archetypes.remove_table_index(entity, component_index);
         } else {
@@ -1012,9 +1023,9 @@ impl World {
     /// Unless suppressed for bundle rollback, notifications precede all drops. A sparse
     /// destructor panic stops subsequent stores, whereas archetype removal finishes its
     /// remaining columns with a drop guard.
-    fn remove_all_components(&mut self, entity: EntityId) -> Result<(), WorldError> {
+    fn remove_all_components(&mut self, entity: EntityId) {
         if !self.lifecycle_events_suppressed {
-            self.visit_component_indices(entity, Self::notify_component_removed)?;
+            self.visit_component_indices(entity, Self::notify_component_removed);
         }
         for word in 0..self.allocator.stores().words() {
             for index in self.allocator.stores().indices(entity.slot(), word) {
@@ -1027,28 +1038,26 @@ impl World {
             .iter()
             .any(|store| store.contains_entity(entity)));
         self.archetypes.remove_entity(entity);
-        Ok(())
     }
 
     // Lifecycle emission updates event channels and query revisions, never membership.
     fn visit_component_indices(
         &mut self,
         entity: EntityId,
-        mut emit: impl FnMut(&mut Self, EntityId, usize) -> Result<(), WorldError>,
-    ) -> Result<(), WorldError> {
+        mut emit: impl FnMut(&mut Self, EntityId, usize),
+    ) {
         for word in 0..self.allocator.stores().words() {
             for index in self.allocator.stores().indices(entity.slot(), word) {
-                emit(self, entity, index)?;
+                emit(self, entity, index);
             }
         }
         if let Some((archetype, _)) = self.archetypes.locate(entity.slot()) {
             let mut column = 0;
             while let Some(index) = self.archetypes.component_at(archetype, column) {
-                emit(self, entity, index as usize)?;
+                emit(self, entity, index as usize);
                 column += 1;
             }
         }
-        Ok(())
     }
 
     fn ensure_sparse_kind(&self, component_id: &ComponentId) -> Result<(), WorldError> {
@@ -1691,22 +1700,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_tag_propagates_emit_errors() {
-        let mut builder = WorldBuilder::new();
-        let tag = builder
-            .register_component::<Player>(ComponentOptions::tag())
-            .expect("tag");
-        let mut world = builder.build().expect("build");
-        let entity = world.spawn().expect("spawn");
-        world.add_tag(entity, &tag).expect("add");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.remove_tag(entity, &tag),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
-    }
-
-    #[test]
     fn sparse_remove_emits_component_removed() {
         use crate::event::EventReaderStart;
 
@@ -1721,18 +1714,6 @@ mod tests {
             Some(1)
         );
         assert!(world.read_event(&mut reader).expect("read").is_some());
-    }
-
-    #[test]
-    fn sparse_remove_propagates_emit_errors() {
-        let mut world = test_world();
-        let entity = world.spawn().expect("spawn");
-        world.insert(entity, Marker(1)).expect("insert");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.remove::<Marker>(entity),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
     }
 
     #[test]
@@ -1817,18 +1798,6 @@ mod tests {
         world.insert(entity, TableComp(1)).expect("insert");
         world.despawn(entity).expect("despawn");
         assert!(!world.is_alive(entity));
-    }
-
-    #[test]
-    fn remove_generic_on_table_propagates_emit_errors() {
-        let mut world = table_world();
-        let entity = world.spawn().expect("spawn");
-        world.insert(entity, TableComp(4)).expect("insert");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.remove::<TableComp>(entity),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
     }
 
     #[test]
@@ -2002,22 +1971,6 @@ mod tests {
         assert!(world.remove::<Player>(entity).expect("remove").is_none());
         assert!(!world.has_tag(entity, &tag).expect("gone"));
         assert!(world.read_event(&mut reader).expect("read").is_some());
-    }
-
-    #[test]
-    fn remove_generic_on_tag_propagates_emit_errors() {
-        let mut builder = WorldBuilder::new();
-        let tag = builder
-            .register_component::<Player>(ComponentOptions::tag())
-            .expect("tag");
-        let mut world = builder.build().expect("build");
-        let entity = world.spawn().expect("spawn");
-        world.add_tag(entity, &tag).expect("add");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.remove::<Player>(entity),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
     }
 
     #[test]
@@ -2215,8 +2168,7 @@ mod tests {
         );
         world.bump_component_query_topology(usize::MAX);
         let entity = world.spawn().expect("spawn");
-        world
-            .emit_component_added(entity, usize::MAX, true)
-            .expect("nobody listens to an unknown component");
+        // Nobody listens to an unknown component.
+        world.emit_component_added(entity, usize::MAX);
     }
 }

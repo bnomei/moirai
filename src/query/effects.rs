@@ -155,7 +155,7 @@ impl<'w> QueryEffects<'w> {
         };
         self.events
             .storage
-            .send(id, event)
+            .send(id.index(), event)
             .map_err(|error| QueryError::WrongQuery {
                 detail: alloc::format!("{error:?}"),
             })

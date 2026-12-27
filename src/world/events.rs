@@ -5,24 +5,29 @@
 
 use core::any::{type_name, TypeId};
 
+use crate::entity::EntityId;
 use crate::event::{ComponentAdded, ComponentRemoved, EventReader, EventReaderStart};
-use crate::world::{EventReadError, World, WorldError};
+use crate::world::{EventReadError, World, WorldError, WorldEvents};
 
 impl World {
     /// Send one instance of registered event `E`.
     pub fn send<E: Clone + 'static>(&mut self, event: E) -> Result<(), WorldError> {
-        if let Some(id) = self.run_guard.declared_emit(TypeId::of::<E>(), &self.owner) {
-            return self.events.storage.send(id, event);
-        }
-        let event_id = self
-            .events
-            .registry
-            .id_of::<E>(&self.owner)
-            .ok_or_else(|| WorldError::UnregisteredEvent {
-                name: alloc::string::String::from(type_name::<E>()),
-            })?;
+        let index = match self.run_guard.declared_emit(TypeId::of::<E>(), &self.owner) {
+            Some(id) => id.index(),
+            None => self.undeclared_emit(TypeId::of::<E>(), type_name::<E>())?,
+        };
+        self.events.storage.send(index, event)
+    }
+
+    #[inline(never)]
+    fn undeclared_emit(&self, type_id: TypeId, name: &str) -> Result<usize, WorldError> {
+        let event_id =
+            self.event_id_of_type(type_id)
+                .ok_or_else(|| WorldError::UnregisteredEvent {
+                    name: alloc::string::String::from(name),
+                })?;
         self.ensure_event_emit_allowed(&event_id)?;
-        self.events.storage.send(&event_id, event)
+        Ok(event_id.index())
     }
 
     /// Open a reader for registered event `E` starting at `start`.
@@ -58,7 +63,7 @@ impl World {
                 name: alloc::format!("undeclared event {}", reader.event_id.index()),
             });
         }
-        self.events.storage.read_next(&self.owner, reader)
+        self.events.storage.read_next(reader)
     }
 
     /// Reader for component-added lifecycle events of `T`.
@@ -180,83 +185,39 @@ impl World {
         self.events.storage.clear_frame(operation);
     }
 
-    pub(crate) fn emit_component_added(
-        &mut self,
-        entity: crate::entity::EntityId,
-        component_index: usize,
-        is_new: bool,
-    ) -> Result<(), WorldError> {
-        if !is_new {
-            return Ok(());
-        }
+    pub(crate) fn emit_component_added(&mut self, entity: EntityId, component_index: usize) {
         // Suppressed notifications may never follow, but the row exists.
         if let Some(tick) = self.last_added_ticks.get_mut(component_index) {
             *tick = self.change_tick;
         }
-        if self.lifecycle_events_suppressed {
-            return Ok(());
+        if !self.lifecycle_events_suppressed {
+            self.notify_component_added(entity, component_index);
         }
-        self.notify_component_added(entity, component_index)
     }
 
     /// Inlined into its two callers, which otherwise pass everything through a second call.
     #[inline(always)]
-    pub(super) fn notify_component_added(
-        &mut self,
-        entity: crate::entity::EntityId,
-        component_index: usize,
-    ) -> Result<(), WorldError> {
+    pub(super) fn notify_component_added(&mut self, entity: EntityId, component_index: usize) {
         self.record_component_query_topology(entity, component_index);
-        match self.events.lifecycle.emit_added(
-            &mut self.events.storage,
-            &self.owner,
-            entity,
-            component_index,
-        ) {
-            Ok(()) | Err(WorldError::EventChannelClosed) => Ok(()),
-            Err(error) => Err(error),
-        }
+        let WorldEvents {
+            lifecycle, storage, ..
+        } = &mut self.events;
+        lifecycle.emit_added(storage, &self.owner, entity, component_index);
     }
 
-    pub(crate) fn emit_component_removed_if(
-        &mut self,
-        should_emit: bool,
-        entity: crate::entity::EntityId,
-        component_index: usize,
-    ) -> Result<(), WorldError> {
-        match should_emit {
-            true => self.emit_component_removed(entity, component_index),
-            false => Ok(()),
+    pub(crate) fn emit_component_removed(&mut self, entity: EntityId, component_index: usize) {
+        if !self.lifecycle_events_suppressed {
+            self.notify_component_removed(entity, component_index);
         }
-    }
-
-    pub(crate) fn emit_component_removed(
-        &mut self,
-        entity: crate::entity::EntityId,
-        component_index: usize,
-    ) -> Result<(), WorldError> {
-        if self.lifecycle_events_suppressed {
-            return Ok(());
-        }
-        self.notify_component_removed(entity, component_index)
     }
 
     #[inline(always)]
-    pub(super) fn notify_component_removed(
-        &mut self,
-        entity: crate::entity::EntityId,
-        component_index: usize,
-    ) -> Result<(), WorldError> {
+    pub(super) fn notify_component_removed(&mut self, entity: EntityId, component_index: usize) {
         self.record_component_query_topology(entity, component_index);
-        match self.events.lifecycle.emit_removed(
-            &mut self.events.storage,
-            &self.owner,
-            entity,
-            component_index,
-        ) {
-            Ok(()) | Err(WorldError::EventChannelClosed) => Ok(()),
-            Err(error) => Err(error),
-        }
+        let WorldEvents {
+            lifecycle, storage, ..
+        } = &mut self.events;
+        lifecycle.emit_removed(storage, &self.owner, entity, component_index);
     }
 }
 
@@ -294,7 +255,7 @@ mod tests {
     struct Damage(u32);
 
     #[test]
-    fn bulk_notifications_rebase_mid_visit_and_stop_at_failed_send() {
+    fn bulk_notifications_rebase_mid_visit_and_pass_a_closed_channel() {
         for adding in [true, false] {
             let mut b = WorldBuilder::new();
             b.register_component::<u8>(ComponentOptions::sparse())
@@ -310,36 +271,31 @@ mod tests {
             let before = w.change_tick();
             let target = (!adding).then(|| w.spawn_bundle(bundle).unwrap());
             let first = w.lifecycle_event_id(TypeId::of::<u8>(), adding).unwrap();
-            let second = w.lifecycle_event_id(TypeId::of::<u16>(), adding).unwrap();
-            w.events.storage.clear_channels_for_test();
-            w.events
-                .storage
-                .ensure_channel(second.index(), crate::event::EventRetention::Manual);
-            w.set_event_sequence_for_test(first.index(), 0, true);
+            w.set_event_sequence_for_test(first.index(), u64::MAX, false);
             w.query_delta_next_sequence = u64::MAX - 1;
             let cursor = w.register_query_delta_cursor();
 
-            let result = match target {
-                None => w.spawn_bundle(bundle).map(|_| ()),
-                Some(e) => w.despawn(e),
+            let e = match target {
+                None => w.spawn_bundle(bundle).unwrap(),
+                Some(e) => w.despawn(e).map(|()| e).unwrap(),
             };
-            assert!(matches!(result, Err(WorldError::UnregisteredEvent { .. })));
             assert_eq!(cursor.get(), 0);
-            assert_eq!(w.query_delta_next_sequence, 3);
+            assert_eq!(w.query_delta_next_sequence, 4);
             assert!(w
                 .query_delta_changes
                 .iter()
                 .map(|c| c.component_index)
-                .eq([0, 1, 2]));
-            let e = w.entity_ids().next().unwrap();
-            assert_eq!(w.get::<u8>(e).unwrap(), Some(&0));
-            assert_eq!(w.get::<u64>(e).unwrap(), Some(&3));
+                .eq([0, 1, 2, 3]));
+            assert_eq!(w.is_alive(e), adding);
             let spec = crate::query::QuerySpec::new().added::<u64>();
             let mut added = w
                 .prepare_query1::<u8>(spec, crate::query::QueryPolicy::Prepared)
                 .unwrap();
             let window = crate::query::QueryWindow::Since(before);
-            assert_eq!(added.iter(&mut w, window).unwrap().count(), 1);
+            assert_eq!(
+                added.iter(&mut w, window).unwrap().count(),
+                usize::from(adding)
+            );
             if adding {
                 let mut r = w
                     .on_add_reader::<u16>(EventReaderStart::OldestRetained)
@@ -430,68 +386,22 @@ mod tests {
     }
 
     #[test]
-    fn emit_component_added_propagates_non_closed_send_errors() {
+    fn suppressed_removals_send_nothing() {
         let mut builder = WorldBuilder::new();
         builder
             .register_component::<Health>(ComponentOptions::sparse())
             .expect("register");
         let mut world = builder.build().expect("world");
         let entity = world.spawn().expect("spawn");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.emit_component_added(entity, 0, true),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
-    }
-
-    #[test]
-    fn emit_component_removed_if_skips_emit_when_not_requested() {
-        let mut builder = WorldBuilder::new();
-        builder
-            .register_component::<Health>(ComponentOptions::sparse())
-            .expect("register");
-        let mut world = builder.build().expect("world");
-        let entity = world.spawn().expect("spawn");
-        world.insert(entity, Health(1)).expect("insert");
         let mut reader = world
             .on_remove_reader::<Health>(EventReaderStart::OldestRetained)
             .expect("reader");
-
-        world
-            .emit_component_removed_if(false, entity, 0)
-            .expect("skip emit");
-        assert!(world
-            .read_event(&mut reader)
-            .expect("read after skip")
-            .is_none());
-
-        world.lifecycle_events_suppressed = true;
-        assert!(world.remove::<Health>(entity).expect("remove").is_some());
-        assert!(world.read_event(&mut reader).expect("suppressed").is_none());
-        world.lifecycle_events_suppressed = false;
-        world
-            .emit_component_removed_if(true, entity, 0)
-            .expect("emit");
-        let event = world
-            .read_event(&mut reader)
-            .expect("read after emit")
-            .expect("removed event");
-        assert_eq!(event.entity, entity);
-    }
-
-    #[test]
-    fn emit_component_removed_propagates_non_closed_send_errors() {
-        let mut builder = WorldBuilder::new();
-        builder
-            .register_component::<Health>(ComponentOptions::sparse())
-            .expect("register");
-        let mut world = builder.build().expect("world");
-        let entity = world.spawn().expect("spawn");
-        world.insert(entity, Health(1)).expect("insert");
-        world.events.storage.clear_channels_for_test();
-        assert!(matches!(
-            world.emit_component_removed(entity, 0),
-            Err(WorldError::UnregisteredEvent { .. })
-        ));
+        for suppressed in [true, false] {
+            world.insert(entity, Health(1)).expect("insert");
+            world.lifecycle_events_suppressed = suppressed;
+            assert!(world.remove::<Health>(entity).expect("remove").is_some());
+            let event = world.read_event(&mut reader).expect("read");
+            assert_eq!(event.is_none(), suppressed);
+        }
     }
 }

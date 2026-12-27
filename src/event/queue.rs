@@ -6,9 +6,10 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::any::Any;
+use core::any::{Any, TypeId};
 use core::marker::PhantomData;
 
+use crate::event::component::{ComponentAdded, ComponentRemoved};
 use crate::event::registry::{EventId, EventRetention};
 use crate::operation::StageOperation;
 use crate::world::{EventReadError, WorldError, WorldOwner};
@@ -19,9 +20,9 @@ pub(crate) struct EventStorage {
     dirty_frame_channels: [Vec<usize>; 2],
 }
 
-struct EventChannel {
-    /// The [`Entries`] of the channel's event type, from its first event on.
-    entries: Option<Box<dyn Any>>,
+/// One event type's queue. Only [`EventStorage::admit`] hands one out for writing.
+pub(crate) struct EventChannel {
+    stored: Stored,
     active_len: usize,
     next_sequence: u64,
     oldest_retained: u64,
@@ -33,6 +34,15 @@ struct EventChannel {
 /// The active entries of a channel, oldest first, then recycled ones. The payload of a recycled entry
 /// is dropped when a later event takes its place.
 type Entries<E> = VecDeque<EventEntry<E>>;
+
+/// The [`Entries`] of a channel's event type, from its first event on. Structural changes send most
+/// events, so those types are known without a downcast.
+enum Stored {
+    Nothing,
+    Added(Entries<ComponentAdded>),
+    Removed(Entries<ComponentRemoved>),
+    Other(Box<dyn Any>),
+}
 
 struct EventEntry<E> {
     sequence: u64,
@@ -66,8 +76,8 @@ pub struct EventReader<E> {
 
 #[cold]
 #[inline(never)]
-fn no_channel(index: usize) -> WorldError {
-    WorldError::UnregisteredEvent {
+fn unreadable(index: usize) -> EventReadError {
+    EventReadError::UnregisteredEvent {
         name: alloc::format!("event {index}"),
     }
 }
@@ -113,107 +123,94 @@ impl EventStorage {
         }
     }
 
-    pub fn send<E: Clone + 'static>(
-        &mut self,
-        event_id: &EventId,
-        event: E,
-    ) -> Result<(), WorldError> {
-        self.send_at(event_id.index(), event)
+    #[inline]
+    pub fn send<E: 'static>(&mut self, index: usize, event: E) -> Result<(), WorldError> {
+        if let Some(channel) = self.admit_shared(index) {
+            channel.push(event);
+            return Ok(());
+        }
+        Err(self.refusal(index))
     }
 
-    pub(crate) fn send_at<E: Clone + 'static>(
-        &mut self,
-        index: usize,
-        event: E,
-    ) -> Result<(), WorldError> {
-        let Some(channel) = self.channels.get_mut(index) else {
-            return Err(no_channel(index));
-        };
+    /// The channel at `index`, with its sequence advanced for the event that the caller pushes next.
+    /// [`Self::refusal`] tells why there is none.
+    #[inline(always)]
+    pub(crate) fn admit(&mut self, index: usize) -> Option<&mut EventChannel> {
+        let channel = self.channels.get_mut(index)?;
         if channel.closed {
-            return Err(WorldError::EventChannelClosed);
+            return None;
         }
-        let sequence = match channel.next_sequence.checked_add(1) {
-            Some(sequence) => sequence,
-            None => {
-                channel.closed = true;
-                return Err(WorldError::EventChannelClosed);
-            }
+        let Some(sequence) = channel.next_sequence.checked_add(1) else {
+            channel.closed = true;
+            return None;
         };
-        let capacity = match channel.retention {
-            EventRetention::Bounded(capacity) => Some(capacity),
-            EventRetention::Manual => None,
-            EventRetention::Frame(operation) => {
-                if !channel.queued_for_frame_clear {
-                    // Replacing a recycled payload can panic in Drop. Cleanup must still
-                    // advance the lag floor for this sequence, even if no entry was added.
-                    self.dirty_frame_channels[operation as usize].push(index);
-                    channel.queued_for_frame_clear = true;
-                }
-                None
+        if let EventRetention::Frame(operation) = channel.retention {
+            if !channel.queued_for_frame_clear {
+                // Replacing a recycled payload can panic in Drop. Cleanup must still
+                // advance the lag floor for this sequence, even if no entry was added.
+                self.dirty_frame_channels[operation as usize].push(index);
+                channel.queued_for_frame_clear = true;
             }
-        };
+        }
         channel.next_sequence = sequence;
-        match capacity {
-            Some(capacity) => channel.push_bounded(capacity, sequence, event),
-            None => channel.push_event(sequence, event),
-        }
-        Ok(())
+        Some(channel)
     }
 
+    /// [`Self::admit`] for all types that a program sends.
+    #[inline(never)]
+    fn admit_shared(&mut self, index: usize) -> Option<&mut EventChannel> {
+        self.admit(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refusal(&self, index: usize) -> WorldError {
+        match self.channels.get(index) {
+            Some(_) => WorldError::EventChannelClosed,
+            None => WorldError::UnregisteredEvent {
+                name: alloc::format!("event {index}"),
+            },
+        }
+    }
+
+    /// Reads the next event for a reader of this world, whose owner the caller has checked.
     pub fn read_next<'a, E: Clone + 'static>(
         &self,
-        owner: &WorldOwner,
         reader: &'a mut EventReader<E>,
     ) -> Result<Option<&'a E>, EventReadError> {
-        reader.validate_owner(owner)?;
-        if !reader.event_id.has_owner(owner) {
-            return Err(EventReadError::OwnerMismatch {
-                name: alloc::format!("event {}", reader.event_id.index()),
-            });
-        }
-        let channel = self.channels.get(reader.event_id.index()).ok_or_else(|| {
-            EventReadError::UnregisteredEvent {
-                name: alloc::format!("event {}", reader.event_id.index()),
-            }
-        })?;
-        let cursor = reader.cursor;
-        if cursor < channel.oldest_retained {
-            let dropped = channel.oldest_retained - cursor;
+        let index = reader.event_id.index();
+        let Some(channel) = self.channels.get(index) else {
+            return Err(unreadable(index));
+        };
+        let Some(behind) = reader.cursor.checked_sub(channel.oldest_retained) else {
+            let dropped = channel.oldest_retained - reader.cursor;
             reader.cursor = channel.oldest_retained;
             return Err(EventReadError::Lagged { dropped });
-        }
-        let position = channel.position_after(cursor);
-        let Some(position) = position else {
+        };
+        if behind >= channel.active_len as u64 {
             if channel.closed {
                 return Err(EventReadError::ChannelClosed);
             }
             return Ok(None);
+        }
+        // A widened reader asks for another type than the channel holds.
+        let Some(entries) = channel.entries::<E>() else {
+            return Err(unreadable(index));
         };
-        let entry = channel
-            .entries::<E>()
-            .ok_or_else(|| EventReadError::UnregisteredEvent {
-                name: alloc::format!("event {}", reader.event_id.index()),
-            })?
-            .get(position)
+        let entry = entries
+            .get(behind as usize)
             .expect("active event position must be present");
         let sequence = entry.sequence;
         let event = entry.payload.clone();
-        // Take the box first so a panic dropping the previous clone leaves the cache empty.
-        reader.last_payload = Some(match reader.last_payload.take() {
-            Some(mut payload) => match payload.downcast_mut::<E>() {
-                Some(slot) => {
-                    *slot = event;
-                    payload
-                }
-                None => Box::new(event),
-            },
-            None => Box::new(event),
-        });
-        reader.cursor = sequence;
-        Ok(reader
+        let cached = reader
             .last_payload
-            .as_deref()
-            .and_then(|p| p.downcast_ref()))
+            .get_or_insert_with(|| Box::new(None::<E>))
+            .downcast_mut::<Option<E>>()
+            .expect("a reader that found its channel has one type");
+        // Emptied first, so a panic dropping the previous clone leaves nothing behind.
+        drop(cached.take());
+        reader.cursor = sequence;
+        Ok(Some(cached.insert(event)))
     }
 
     pub fn create_reader<E: Clone + 'static>(
@@ -306,10 +303,25 @@ impl EventStorage {
     }
 }
 
+impl Stored {
+    #[cold]
+    #[inline(never)]
+    fn new<E: 'static>() -> Self {
+        let event = TypeId::of::<E>();
+        if event == TypeId::of::<ComponentAdded>() {
+            Self::Added(Entries::new())
+        } else if event == TypeId::of::<ComponentRemoved>() {
+            Self::Removed(Entries::new())
+        } else {
+            Self::Other(Box::new(Entries::<E>::new()))
+        }
+    }
+}
+
 impl EventChannel {
     fn new(retention: EventRetention) -> Self {
         Self {
-            entries: None,
+            stored: Stored::Nothing,
             active_len: 0,
             next_sequence: 0,
             oldest_retained: 0,
@@ -320,18 +332,41 @@ impl EventChannel {
     }
 
     fn entries<E: 'static>(&self) -> Option<&Entries<E>> {
-        self.entries.as_deref()?.downcast_ref()
+        // Each arm knows its type, so only `Other` has to ask for it.
+        match &self.stored {
+            Stored::Nothing => None,
+            Stored::Added(entries) => (entries as &dyn Any).downcast_ref(),
+            Stored::Removed(entries) => (entries as &dyn Any).downcast_ref(),
+            Stored::Other(entries) => entries.downcast_ref(),
+        }
     }
 
+    #[inline(always)]
     fn entries_mut<E: 'static>(&mut self) -> &mut Entries<E> {
-        self.entries
-            .get_or_insert_with(|| Box::new(Entries::<E>::new()))
-            .downcast_mut()
-            .expect("a channel holds one type of event")
+        if matches!(self.stored, Stored::Nothing) {
+            self.stored = Stored::new::<E>();
+        }
+        match &mut self.stored {
+            Stored::Nothing => None,
+            Stored::Added(entries) => (entries as &mut dyn Any).downcast_mut(),
+            Stored::Removed(entries) => (entries as &mut dyn Any).downcast_mut(),
+            Stored::Other(entries) => entries.downcast_mut(),
+        }
+        .expect("a channel holds one type of event")
+    }
+
+    /// Stores the event that this channel was admitted for.
+    #[inline]
+    pub(crate) fn push<E: 'static>(&mut self, payload: E) {
+        match self.retention {
+            EventRetention::Bounded(capacity) => self.push_bounded(capacity, payload),
+            _ => self.push_unbounded(payload),
+        }
     }
 
     #[inline(never)]
-    fn push_bounded<E: 'static>(&mut self, capacity: usize, sequence: u64, payload: E) {
+    fn push_bounded<E: 'static>(&mut self, capacity: usize, payload: E) {
+        let sequence = self.next_sequence;
         if self.active_len == capacity && (1..=REPLACE_AT_ONCE_MAX).contains(&capacity) {
             let entries = self.entries_mut::<E>();
             if capacity > 1 {
@@ -343,21 +378,20 @@ impl EventChannel {
             self.oldest_retained = entries[0].sequence.saturating_sub(1);
             return;
         }
-        self.push_event(sequence, payload);
+        self.push_unbounded(payload);
         while self.active_len > capacity {
             self.entries_mut::<E>().rotate_left(1);
             self.active_len -= 1;
         }
-        self.oldest_retained = self
-            .before_first_active::<E>()
-            .unwrap_or(self.next_sequence);
+        self.oldest_retained = self.before_first_active::<E>().unwrap_or(sequence);
     }
 
+    /// [`Self::push`] for a channel without a bound.
     #[inline(always)]
-    fn push_event<E: 'static>(&mut self, sequence: u64, payload: E) {
-        let active_len = self.active_len;
+    pub(crate) fn push_unbounded<E: 'static>(&mut self, payload: E) {
+        let (sequence, at) = (self.next_sequence, self.active_len);
         let entries = self.entries_mut::<E>();
-        if let Some(entry) = entries.get_mut(active_len) {
+        if let Some(entry) = entries.get_mut(at) {
             entry.payload = payload;
             entry.sequence = sequence;
         } else {
@@ -370,12 +404,6 @@ impl EventChannel {
     fn before_first_active<E: 'static>(&self) -> Option<u64> {
         let first = self.entries::<E>()?.front()?;
         (self.active_len != 0).then(|| first.sequence.saturating_sub(1))
-    }
-
-    fn position_after(&self, sequence: u64) -> Option<usize> {
-        let offset = sequence.checked_sub(self.oldest_retained)?;
-        let position = usize::try_from(offset).ok()?;
-        (position < self.active_len).then_some(position)
     }
 }
 
@@ -448,11 +476,11 @@ mod tests {
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
 
         assert!(matches!(
-            storage.send(&EventId::new(owner.clone(), 99), Damage(1)),
+            storage.send(99, Damage(1)),
             Err(WorldError::UnregisteredEvent { .. })
         ));
 
-        storage.send(&event_id, Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(1)).expect("one");
 
         let mut wrong = storage
             .create_reader::<Other>(
@@ -462,7 +490,7 @@ mod tests {
             )
             .expect("wrong reader");
         assert!(matches!(
-            storage.read_next(&owner, &mut wrong),
+            storage.read_next(&mut wrong),
             Err(EventReadError::UnregisteredEvent { .. })
         ));
 
@@ -473,10 +501,7 @@ mod tests {
                 EventReaderStart::OldestRetained,
             )
             .expect("reader");
-        assert!(storage
-            .read_next(&owner, &mut reader)
-            .expect("read")
-            .is_some());
+        assert!(storage.read_next(&mut reader).expect("read").is_some());
 
         let other_owner = WorldOwner::new();
         assert!(matches!(
@@ -519,7 +544,7 @@ mod tests {
             event_id.index(),
             EventRetention::Frame(StageOperation::Update),
         );
-        storage.send(&event_id, Damage(1)).expect("send");
+        storage.send(event_id.index(), Damage(1)).expect("send");
         {
             let _reader = storage
                 .create_reader::<Damage>(
@@ -530,17 +555,14 @@ mod tests {
                 .expect("reader");
         }
         storage
-            .send(&event_id, Damage(2))
+            .send(event_id.index(), Damage(2))
             .expect("send after reader drop");
         let mut reader = storage
             .create_reader::<Damage>(owner.clone(), event_id, EventReaderStart::OldestRetained)
             .expect("late");
         for expected in [1, 2] {
             assert_eq!(
-                storage
-                    .read_next(&owner, &mut reader)
-                    .expect("read")
-                    .map(|d| d.0),
+                storage.read_next(&mut reader).expect("read").map(|d| d.0),
                 Some(expected)
             );
         }
@@ -554,10 +576,10 @@ mod tests {
             .expect("register");
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(1)).expect("open");
+        storage.send(event_id.index(), Damage(1)).expect("open");
         storage.channels[event_id.index()].closed = true;
         assert!(matches!(
-            storage.send(&event_id, Damage(2)),
+            storage.send(event_id.index(), Damage(2)),
             Err(WorldError::EventChannelClosed)
         ));
     }
@@ -583,7 +605,7 @@ mod tests {
             _marker: PhantomData,
         };
         assert!(matches!(
-            storage.read_next(&owner, &mut reader),
+            storage.read_next(&mut reader),
             Err(EventReadError::UnregisteredEvent { .. })
         ));
     }
@@ -601,33 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn read_next_rejects_event_id_owner_mismatch() {
-        let mut builder = WorldBuilder::new();
-        let event_id = builder
-            .add_event::<Damage>(EventOptions::manual())
-            .expect("register");
-        let owner = builder.owner_for_test();
-        let mut storage = EventStorage::new(1);
-        storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(1)).expect("send");
-
-        let mut reader = storage
-            .create_reader::<Damage>(
-                owner.clone(),
-                event_id.clone(),
-                EventReaderStart::OldestRetained,
-            )
-            .expect("reader");
-        reader.event_id = EventId::new(WorldOwner::new(), event_id.index() as u32);
-        assert!(matches!(
-            storage.read_next(&owner, &mut reader),
-            Err(EventReadError::OwnerMismatch { name })
-                if name == alloc::format!("event {}", event_id.index())
-        ));
-    }
-
-    #[test]
-    fn a_reader_replaces_a_cached_payload_of_another_type() {
+    fn a_reader_finds_an_event_in_a_recycled_entry() {
         let mut builder = WorldBuilder::new();
         let event_id = builder
             .add_event::<Damage>(EventOptions::frame(StageOperation::Update))
@@ -638,11 +634,11 @@ mod tests {
             event_id.index(),
             EventRetention::Frame(StageOperation::Update),
         );
-        storage.send(&event_id, Damage(1)).expect("seed");
+        storage.send(event_id.index(), Damage(1)).expect("seed");
         storage.set_channel_state_for_test(event_id.index(), 6, false);
         storage.clear_frame(StageOperation::Update);
         storage
-            .send(&event_id, Damage(2))
+            .send(event_id.index(), Damage(2))
             .expect("replace recycled payload");
 
         let mut reader = storage
@@ -652,9 +648,8 @@ mod tests {
                 EventReaderStart::OldestRetained,
             )
             .expect("reader");
-        reader.last_payload = Some(Box::new(Other(9)));
         let read = storage
-            .read_next(&owner, &mut reader)
+            .read_next(&mut reader)
             .expect("read")
             .expect("retained event");
         assert_eq!(read.0, 2);
@@ -663,8 +658,6 @@ mod tests {
         storage.set_channel_state_for_test(event_id.index(), 7, false);
         assert_eq!(storage.channels[0].oldest_retained, 7);
         storage.set_channel_state_for_test(99, 8, false);
-
-        assert!(storage.channels[0].position_after(u64::MAX).is_none());
     }
 
     #[test]
@@ -703,9 +696,9 @@ mod tests {
             event_id.index(),
             EventRetention::Frame(StageOperation::Update),
         );
-        storage.send(&event_id, Damage(1)).expect("one");
-        storage.send(&event_id, Damage(2)).expect("two");
-        storage.send(&event_id, Damage(3)).expect("three");
+        storage.send(event_id.index(), Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(2)).expect("two");
+        storage.send(event_id.index(), Damage(3)).expect("three");
         let mut reader = storage
             .create_reader::<Damage>(
                 owner.clone(),
@@ -714,21 +707,15 @@ mod tests {
             )
             .expect("reader");
         for _ in 0..3 {
-            assert!(storage
-                .read_next(&owner, &mut reader)
-                .expect("read")
-                .is_some());
+            assert!(storage.read_next(&mut reader).expect("read").is_some());
         }
-        storage.send(&event_id, Damage(4)).expect("four");
+        storage.send(event_id.index(), Damage(4)).expect("four");
         let mut reader = storage
             .create_reader::<Damage>(owner.clone(), event_id, EventReaderStart::OldestRetained)
             .expect("fresh");
         for expected in [1, 2, 3, 4] {
             assert_eq!(
-                storage
-                    .read_next(&owner, &mut reader)
-                    .expect("read")
-                    .map(|d| d.0),
+                storage.read_next(&mut reader).expect("read").map(|d| d.0),
                 Some(expected)
             );
         }
@@ -754,7 +741,7 @@ mod tests {
         let owner = builder.owner_for_test();
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(42)).expect("send");
+        storage.send(event_id.index(), Damage(42)).expect("send");
 
         let mut reader_a = storage
             .create_reader::<Damage>(
@@ -769,14 +756,14 @@ mod tests {
 
         assert_eq!(
             storage
-                .read_next(&owner, &mut reader_a)
+                .read_next(&mut reader_a)
                 .expect("read a")
                 .map(|d| d.0),
             Some(42)
         );
         assert_eq!(
             storage
-                .read_next(&owner, &mut reader_b)
+                .read_next(&mut reader_b)
                 .expect("read b")
                 .map(|d| d.0),
             Some(42)
@@ -792,8 +779,8 @@ mod tests {
         let owner = builder.owner_for_test();
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(1)).expect("one");
-        storage.send(&event_id, Damage(2)).expect("two");
+        storage.send(event_id.index(), Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(2)).expect("two");
 
         let mut parent = storage
             .create_reader::<Damage>(
@@ -803,27 +790,25 @@ mod tests {
             )
             .expect("parent");
         let mut fork = storage.fork_reader(&owner, &parent).expect("fork");
-        let _ = storage
-            .read_next(&owner, &mut parent)
-            .expect("parent consumes one");
+        let _ = storage.read_next(&mut parent).expect("parent consumes one");
 
         assert_eq!(
             storage
-                .read_next(&owner, &mut fork)
+                .read_next(&mut fork)
                 .expect("fork first")
                 .map(|d| d.0),
             Some(1)
         );
         assert_eq!(
             storage
-                .read_next(&owner, &mut fork)
+                .read_next(&mut fork)
                 .expect("fork second")
                 .map(|d| d.0),
             Some(2)
         );
         assert_eq!(
             storage
-                .read_next(&owner, &mut parent)
+                .read_next(&mut parent)
                 .expect("parent second")
                 .map(|d| d.0),
             Some(2)
@@ -839,24 +824,18 @@ mod tests {
         let owner = builder.owner_for_test();
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(10)).expect("one");
-        storage.send(&event_id, Damage(20)).expect("two");
+        storage.send(event_id.index(), Damage(10)).expect("one");
+        storage.send(event_id.index(), Damage(20)).expect("two");
 
         let mut late = storage
             .create_reader::<Damage>(owner.clone(), event_id, EventReaderStart::OldestRetained)
             .expect("late");
         assert_eq!(
-            storage
-                .read_next(&owner, &mut late)
-                .expect("first")
-                .map(|d| d.0),
+            storage.read_next(&mut late).expect("first").map(|d| d.0),
             Some(10)
         );
         assert_eq!(
-            storage
-                .read_next(&owner, &mut late)
-                .expect("second")
-                .map(|d| d.0),
+            storage.read_next(&mut late).expect("second").map(|d| d.0),
             Some(20)
         );
     }
@@ -870,9 +849,9 @@ mod tests {
         let owner = builder.owner_for_test();
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Bounded(2));
-        storage.send(&event_id, Damage(1)).expect("one");
-        storage.send(&event_id, Damage(2)).expect("two");
-        storage.send(&event_id, Damage(3)).expect("three");
+        storage.send(event_id.index(), Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(2)).expect("two");
+        storage.send(event_id.index(), Damage(3)).expect("three");
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 2);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(2));
@@ -882,22 +861,19 @@ mod tests {
             .expect("late");
         assert_eq!(
             storage
-                .read_next(&owner, &mut late)
+                .read_next(&mut late)
                 .expect("second retained")
                 .map(|d| d.0),
             Some(2)
         );
         assert_eq!(
             storage
-                .read_next(&owner, &mut late)
+                .read_next(&mut late)
                 .expect("third retained")
                 .map(|d| d.0),
             Some(3)
         );
-        assert!(storage
-            .read_next(&owner, &mut late)
-            .expect("drain")
-            .is_none());
+        assert!(storage.read_next(&mut late).expect("drain").is_none());
     }
 
     #[test]
@@ -916,10 +892,10 @@ mod tests {
                 EventReaderStart::OldestRetained,
             )
             .expect("reader");
-        storage.send(&event_id, Damage(1)).expect("one");
-        storage.send(&event_id, Damage(2)).expect("two");
+        storage.send(event_id.index(), Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(2)).expect("two");
         assert!(matches!(
-            storage.read_next(&owner, &mut reader),
+            storage.read_next(&mut reader),
             Err(EventReadError::Lagged { dropped: 1 })
         ));
     }
@@ -942,7 +918,7 @@ mod tests {
 
         for value in 0..total {
             storage
-                .send(&event_id, Damage(value as u32))
+                .send(event_id.index(), Damage(value as u32))
                 .expect("overflowing send");
         }
 
@@ -954,12 +930,12 @@ mod tests {
         );
         let dropped = (total - capacity) as u64;
         assert_eq!(
-            storage.read_next(&owner, &mut slow),
+            storage.read_next(&mut slow),
             Err(EventReadError::Lagged { dropped })
         );
         assert_eq!(
             storage
-                .read_next(&owner, &mut slow)
+                .read_next(&mut slow)
                 .expect("slow reader catches up")
                 .map(|event| event.0),
             Some((total - capacity) as u32)
@@ -971,14 +947,14 @@ mod tests {
         for expected in (total - capacity)..total {
             assert_eq!(
                 storage
-                    .read_next(&owner, &mut oldest)
+                    .read_next(&mut oldest)
                     .expect("retained read")
                     .map(|event| event.0),
                 Some(expected as u32)
             );
         }
         assert!(storage
-            .read_next(&owner, &mut oldest)
+            .read_next(&mut oldest)
             .expect("retained events drained")
             .is_none());
     }
@@ -1008,16 +984,16 @@ mod tests {
         let mut existing = storage
             .create_reader::<Damage>(owner.clone(), event_id.clone(), EventReaderStart::FromNow)
             .expect("existing");
-        storage.send(&event_id, Damage(1)).expect("one");
-        storage.send(&event_id, Damage(2)).expect("two");
+        storage.send(event_id.index(), Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(2)).expect("two");
         storage.clear_frame(StageOperation::Update);
 
         assert!(matches!(
-            storage.read_next(&owner, &mut existing),
+            storage.read_next(&mut existing),
             Err(EventReadError::Lagged { dropped: 2 })
         ));
         assert!(storage
-            .read_next(&owner, &mut existing)
+            .read_next(&mut existing)
             .expect("caught up")
             .is_none());
 
@@ -1029,13 +1005,13 @@ mod tests {
             )
             .expect("late");
         assert!(storage
-            .read_next(&owner, &mut late)
+            .read_next(&mut late)
             .expect("starts at boundary")
             .is_none());
-        storage.send(&event_id, Damage(3)).expect("three");
+        storage.send(event_id.index(), Damage(3)).expect("three");
         assert_eq!(
             storage
-                .read_next(&owner, &mut late)
+                .read_next(&mut late)
                 .expect("new frame")
                 .map(|event| event.0),
             Some(3)
@@ -1054,7 +1030,7 @@ mod tests {
             EventRetention::Frame(StageOperation::Update),
         );
         for value in 0..4 {
-            storage.send(&event_id, Damage(value)).expect("send");
+            storage.send(event_id.index(), Damage(value)).expect("send");
         }
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 4);
@@ -1065,7 +1041,7 @@ mod tests {
         assert_eq!(channel.active_len, 0);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
 
-        storage.send(&event_id, Damage(9)).expect("reuse");
+        storage.send(event_id.index(), Damage(9)).expect("reuse");
         let channel = &storage.channels[event_id.index()];
         assert_eq!(channel.active_len, 1);
         assert_eq!(channel.entries::<Damage>().map(VecDeque::len), Some(4));
@@ -1082,8 +1058,8 @@ mod tests {
         let owner = builder.owner_for_test();
         let mut storage = EventStorage::new(1);
         storage.ensure_channel(event_id.index(), EventRetention::Manual);
-        storage.send(&event_id, Damage(1)).expect("one");
-        storage.send(&event_id, Damage(2)).expect("two");
+        storage.send(event_id.index(), Damage(1)).expect("one");
+        storage.send(event_id.index(), Damage(2)).expect("two");
         let mut slow = storage
             .create_reader::<Damage>(
                 owner.clone(),
@@ -1091,17 +1067,14 @@ mod tests {
                 EventReaderStart::OldestRetained,
             )
             .expect("slow");
-        let _ = storage.read_next(&owner, &mut slow).expect("consume one");
-        storage.send(&event_id, Damage(3)).expect("three");
+        let _ = storage.read_next(&mut slow).expect("consume one");
+        storage.send(event_id.index(), Damage(3)).expect("three");
         let mut fast = storage
             .create_reader::<Damage>(owner.clone(), event_id.clone(), EventReaderStart::FromNow)
             .expect("fast");
-        storage.send(&event_id, Damage(4)).expect("four");
+        storage.send(event_id.index(), Damage(4)).expect("four");
         assert_eq!(
-            storage
-                .read_next(&owner, &mut fast)
-                .expect("read")
-                .map(|d| d.0),
+            storage.read_next(&mut fast).expect("read").map(|d| d.0),
             Some(4)
         );
     }
