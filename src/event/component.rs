@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     use crate::event::queue::{EventReader, EventStorage};
     use crate::event::EventReaderStart;
-    use crate::world::EventReadError;
+    use crate::world::{EventReadError, WorldError};
 
     #[test]
     fn default_registry_has_no_slots() {
@@ -260,6 +260,11 @@ mod tests {
             storage.notify(LifecycleKind::Added, entity(1), index);
             storage.notify(LifecycleKind::Removed, entity(2), index);
         }
+        // Only the world notifies, so nothing can be sent to a lifecycle channel.
+        assert_eq!(
+            storage.send(added.index(), 0),
+            Err(WorldError::EventChannelClosed)
+        );
         let mut added = reader(&storage, &owner, added);
         let expected = ComponentAdded {
             entity: entity(1),

@@ -137,25 +137,19 @@ impl<'w> BundleWriter<'w> {
     }
 
     /// Announces that all components of a tuple bundle are inserted next.
-    /// Returns false for a bundle that [`World::learn_bundle`] should learn.
+    /// Returns the world if it should learn the bundle through [`World::learn_bundle`].
     #[inline(always)]
-    fn begin(&mut self, bundle: TypeId) -> bool {
+    fn begin(&mut self, bundle: TypeId) -> Option<&mut World> {
         match &mut self.target {
             BundleTarget::Immediate(world) if world.has_tables() => {
-                world.place_bundle(self.entity, bundle)
+                let known = world.place_bundle(self.entity, bundle);
+                (!known).then_some(world)
             }
             BundleTarget::Queued(queue) => {
                 queue.begin_bundle(bundle);
-                true
+                None
             }
-            _ => true,
-        }
-    }
-
-    #[cold]
-    fn learn(&mut self, bundle: TypeId, types: &[TypeId]) {
-        if let BundleTarget::Immediate(world) = &mut self.target {
-            world.learn_bundle(bundle, types);
+            _ => None,
         }
     }
 
@@ -222,8 +216,8 @@ macro_rules! impl_bundle_tuple {
         #[allow(non_snake_case)]
         impl<$($name: 'static),+> Bundle for ($($name,)+) {
             fn write(self, writer: &mut BundleWriter<'_>) -> Result<(), WorldError> {
-                if !writer.begin(TypeId::of::<Self>()) {
-                    writer.learn(TypeId::of::<Self>(), &[$(TypeId::of::<$name>()),+]);
+                if let Some(world) = writer.begin(TypeId::of::<Self>()) {
+                    world.learn_bundle(TypeId::of::<Self>(), &[$(TypeId::of::<$name>()),+]);
                 }
                 let ($($name,)+) = self;
                 $(writer.insert($name)?;)+

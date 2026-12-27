@@ -843,6 +843,23 @@ mod tests {
     }
 
     #[test]
+    fn next_newer_continues_past_groups_of_ticks_after_the_window() {
+        let window = (ChangeTick::from_raw(5), ChangeTick::from_raw(7));
+        let mut ticks = [9; 30];
+        for row in [8, 15, 29] {
+            ticks[row] = 6 + row as u64 % 2;
+        }
+        let mut found = next_newer(&ticks, 0, &window);
+        assert_eq!(
+            [found.pop(), found.pop(), found.pop()],
+            [Some(8), Some(15), None]
+        );
+        let mut found = next_newer(&ticks, found.end, &window);
+        assert_eq!([found.pop(), found.pop()], [Some(29), None]);
+        assert_eq!(next_newer(&ticks, found.end, &window).rows, 0);
+    }
+
+    #[test]
     fn tick_in_window_rejects_missing_ticks() {
         assert!(!tick_in_window(
             None,

@@ -30,6 +30,15 @@ enum Channel {
     Lifecycle(LifecycleKind, u32),
 }
 
+impl Channel {
+    fn sent(&mut self) -> Option<&mut EventChannel> {
+        match self {
+            Self::Sent(channel) => Some(channel),
+            Self::Lifecycle(..) => None,
+        }
+    }
+}
+
 /// What a channel retains: positions after `oldest_retained`, up to `active_len`.
 pub(crate) struct Span {
     pub oldest_retained: u64,
@@ -172,9 +181,7 @@ impl EventStorage {
     // Avoid duplicating sequence and retention checks for every event type.
     #[inline(never)]
     fn admit(&mut self, index: usize) -> Option<&mut EventChannel> {
-        let Channel::Sent(channel) = self.channels.get_mut(index)? else {
-            return None;
-        };
+        let channel = self.channels.get_mut(index)?.sent()?;
         if channel.closed {
             return None;
         }
@@ -364,11 +371,11 @@ impl EventStorage {
     pub fn clear_frame(&mut self, operation: StageOperation) {
         let sent = &mut self.dirty_frame_channels[operation as usize];
         for &index in sent.iter() {
-            if let Channel::Sent(channel) = &mut self.channels[index] {
-                channel.active_len = 0;
-                channel.oldest_retained = channel.next_sequence;
-                channel.queued_for_frame_clear = false;
-            }
+            let channel = self.channels[index].sent();
+            let channel = channel.expect("only sent events queue their channel");
+            channel.active_len = 0;
+            channel.oldest_retained = channel.next_sequence;
+            channel.queued_for_frame_clear = false;
         }
         sent.clear();
         if operation == StageOperation::Update {

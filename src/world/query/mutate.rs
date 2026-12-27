@@ -686,11 +686,12 @@ impl World {
             }));
         }
         let mut found = self.next_in_window(ticks, rows, 0, &window);
-        while let Some(row) = found.pop() {
-            scratch.push(ids[row]);
-            if found.rows == 0 {
-                found = self.next_in_window(ticks, rows, found.end, &window);
+        while found.rows != 0 {
+            let end = found.end;
+            while let Some(row) = found.pop() {
+                scratch.push(ids[row]);
             }
+            found = self.next_in_window(ticks, rows, end, &window);
         }
         PreparedCandidates::Scratch(scratch)
     }
