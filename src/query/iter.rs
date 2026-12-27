@@ -334,6 +334,32 @@ impl<'w, 'c> Reading<'w, 'c> {
         true
     }
 
+    /// Moves to the next table with rows and returns its archetype. Without one the walk is
+    /// exhausted, which commits its cursor. All component types share this code.
+    #[inline(never)]
+    fn next_table(&mut self) -> Option<usize> {
+        while let Some((&archetype, rest)) = self.archetypes.split_first() {
+            let slots = self.world.query_run(archetype, self.plan);
+            if slots.is_empty() {
+                self.archetypes = self.world.skip_empty_table_prefix(rest);
+                continue;
+            }
+            self.archetypes = rest;
+            self.rows = Rows::Slots(slots);
+            self.row = 0;
+            if let Some(open) = &mut self.open {
+                open.ticks = self
+                    .world
+                    .window_ticks(self.plan, self.rows, Some(archetype));
+            }
+            return Some(archetype);
+        }
+        if let Some(cursor) = self.cursor.take() {
+            cursor.commit(self.window.1);
+        }
+        None
+    }
+
     /// The next live row of the current run that passes `open`, if there is anything to pass.
     #[inline(always)]
     fn next_candidate(&mut self) -> Option<(usize, EntityId)> {
@@ -459,29 +485,15 @@ impl<'w, C: Columns<'w>> Walk<'w, '_, C> {
                 return true;
             }
         }
-        while let Some((&archetype, rest)) = self.reading.archetypes.split_first() {
-            let slots = self.reading.world.query_run(archetype, self.reading.plan);
-            if slots.is_empty() {
-                self.reading.archetypes = self.reading.world.skip_empty_table_prefix(rest);
-                continue;
-            }
-            self.reading.archetypes = rest;
-            self.reading.rows = Rows::Slots(slots);
-            self.reading.row = 0;
-            if let Some(open) = &mut self.reading.open {
-                open.ticks = self.reading.world.window_ticks(
-                    self.reading.plan,
-                    self.reading.rows,
-                    Some(archetype),
-                );
-            }
-            self.columns.enter(self.reading.world, archetype);
-            return true;
+        // Most walks have one run and no cursor, and end here.
+        if self.reading.archetypes.is_empty() && self.reading.cursor.is_none() {
+            return false;
         }
-        if let Some(cursor) = self.reading.cursor.take() {
-            cursor.commit(self.reading.window.1);
-        }
-        false
+        let Some(archetype) = self.reading.next_table() else {
+            return false;
+        };
+        self.columns.enter(self.reading.world, archetype);
+        true
     }
 
     /// Most candidates match when nothing is left to test, so the first is read without entering a
