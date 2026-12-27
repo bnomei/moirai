@@ -94,22 +94,46 @@ impl RequestedName<'_> {
     }
 }
 
+/// What an entity holds of a component, and where.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComponentKind {
+    /// Membership in a sparse store.
+    Tag,
+    /// A value in the table of the entity's archetype.
+    Table,
+    /// A value in a sparse store.
+    Sparse,
+}
+
+impl ComponentKind {
+    fn of(options: ComponentOptions) -> Self {
+        match (options.is_tag(), options.storage()) {
+            (true, _) => Self::Tag,
+            (false, StorageKind::Table) => Self::Table,
+            (false, StorageKind::Sparse) => Self::Sparse,
+        }
+    }
+
+    fn storage(self) -> StorageKind {
+        match self {
+            Self::Table => StorageKind::Table,
+            Self::Tag | Self::Sparse => StorageKind::Sparse,
+        }
+    }
+}
+
 pub(crate) struct ComponentEntry {
     name: Cow<'static, str>,
     type_id: Option<TypeId>,
-    is_tag: bool,
-    storage: StorageKind,
+    kind: ComponentKind,
     size: usize,
     align: usize,
 }
 
 impl ComponentEntry {
-    pub(crate) fn is_tag(&self) -> bool {
-        self.is_tag
-    }
-
-    pub(crate) fn is_table(&self) -> bool {
-        self.storage == StorageKind::Table
+    #[inline]
+    pub(crate) fn kind(&self) -> ComponentKind {
+        self.kind
     }
 }
 
@@ -340,22 +364,30 @@ impl ComponentRegistry {
     }
 
     pub fn storage_kind(&self, id: &ComponentId) -> Option<StorageKind> {
-        self.entries.get(id.index()).map(|entry| entry.storage)
+        self.entries
+            .get(id.index())
+            .map(|entry| entry.kind.storage())
     }
 
     #[allow(dead_code)]
     pub fn is_tag(&self, id: &ComponentId) -> Option<bool> {
-        self.entries.get(id.index()).map(|entry| entry.is_tag)
+        self.entries
+            .get(id.index())
+            .map(|entry| entry.kind == ComponentKind::Tag)
     }
 
     pub(crate) fn entry_is_tag(&self, index: usize) -> bool {
-        self.entries.get(index).is_some_and(ComponentEntry::is_tag)
+        self.has_kind(index, ComponentKind::Tag)
     }
 
     pub(crate) fn entry_is_table(&self, index: usize) -> bool {
+        self.has_kind(index, ComponentKind::Table)
+    }
+
+    fn has_kind(&self, index: usize, kind: ComponentKind) -> bool {
         self.entries
             .get(index)
-            .is_some_and(ComponentEntry::is_table)
+            .is_some_and(|entry| entry.kind == kind)
     }
 
     pub(crate) fn component_name(&self, id: &ComponentId) -> String {
@@ -428,12 +460,7 @@ impl ComponentRegistry {
                 continue;
             }
             let same_layout = entry.size == size && entry.align == align;
-            if same_name
-                && same_type
-                && same_layout
-                && entry.is_tag == options.is_tag()
-                && entry.storage == options.storage()
-            {
+            if same_name && same_type && same_layout && entry.kind == ComponentKind::of(options) {
                 return Ok(ComponentId::new(owner.clone(), index as u32));
             }
             return Err(if !same_typed_id {
@@ -451,7 +478,7 @@ impl ComponentRegistry {
                         entry.size,
                         entry.align,
                         entry.type_id,
-                        entry.storage,
+                        entry.kind.storage(),
                         name,
                         size,
                         align,
@@ -474,8 +501,7 @@ impl ComponentRegistry {
         self.entries.push(ComponentEntry {
             name: requested.into_stored(),
             type_id,
-            is_tag: options.is_tag(),
-            storage: options.storage(),
+            kind: ComponentKind::of(options),
             size,
             align,
         });

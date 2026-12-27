@@ -18,12 +18,20 @@ enum SlotState {
     Retired,
 }
 
+#[derive(Copy, Clone)]
+struct Slot {
+    generation: u32,
+    state: SlotState,
+}
+
 /// Generational entity allocator with explicit occupancy states.
 #[allow(dead_code)]
 pub(crate) struct EntityAllocator {
     owner: u32,
-    generations: Vec<u32>,
-    states: Vec<SlotState>,
+    slots: Vec<Slot>,
+    /// The generation of each live slot, and 0 for others. No entity has generation 0, so one
+    /// lookup decides whether an id is alive.
+    live: Vec<u32>,
     stores: StoreBits,
     free: Vec<u32>,
     next: u32,
@@ -59,8 +67,8 @@ impl EntityAllocator {
     pub(crate) fn with_owner(owner: u32, components: usize) -> Self {
         Self {
             owner,
-            generations: Vec::new(),
-            states: Vec::new(),
+            slots: Vec::new(),
+            live: Vec::new(),
             stores: StoreBits::new(components),
             free: Vec::new(),
             next: 0,
@@ -71,8 +79,8 @@ impl EntityAllocator {
 
     pub fn counts(&self) -> AllocatorCounts {
         let mut retired = 0u32;
-        for state in &self.states {
-            if *state == SlotState::Retired {
+        for slot in &self.slots {
+            if slot.state == SlotState::Retired {
                 retired += 1;
             }
         }
@@ -98,7 +106,8 @@ impl EntityAllocator {
         self.ensure_owner(id)?;
         let slot = id.slot() as usize;
         self.ensure_state(slot, SlotState::Reserved, id.generation())?;
-        self.states[slot] = SlotState::Live;
+        self.slots[slot].state = SlotState::Live;
+        self.live[slot] = id.generation();
         self.reserved_count -= 1;
         self.live_count += 1;
         Ok(())
@@ -113,22 +122,19 @@ impl EntityAllocator {
     }
 
     pub(crate) fn live_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
-        self.states
+        self.live
             .iter()
             .enumerate()
-            .filter(|&(_, state)| *state == SlotState::Live)
+            .filter(|&(_, &generation)| generation != 0)
             .take(self.live_count as usize)
-            .map(|(slot, _)| {
-                EntityId::from_owned_parts(self.owner, slot as u32, self.generations[slot])
+            .map(|(slot, &generation)| {
+                EntityId::from_owned_parts(self.owner, slot as u32, generation)
             })
     }
 
     #[inline]
     pub fn is_alive(&self, id: EntityId) -> bool {
-        let slot = id.slot() as usize;
-        id.owner() == self.owner
-            && self.generations.get(slot) == Some(&id.generation())
-            && self.states.get(slot) == Some(&SlotState::Live)
+        id.owner() == self.owner && self.live.get(id.slot() as usize) == Some(&id.generation())
     }
 
     /// Reconstructs the live handle for a slot taken from component storage.
@@ -141,13 +147,13 @@ impl EntityAllocator {
         self.row_entities()(slot)
     }
 
-    /// [`Self::row_entity`] for a loop, which then looks the generations up only once.
+    /// [`Self::row_entity`] for a loop, which then looks the column up only once.
     #[inline(always)]
     pub(crate) fn row_entities(&self) -> impl Fn(u32) -> EntityId + '_ {
-        let (owner, generations) = (self.owner, &self.generations[..]);
+        let (owner, live) = (self.owner, &self.live[..]);
         move |slot| {
-            debug_assert_eq!(self.states[slot as usize], SlotState::Live);
-            let generation = generations.get(slot as usize).map_or(0, |&found| found);
+            debug_assert_eq!(self.slots[slot as usize].state, SlotState::Live);
+            let generation = live.get(slot as usize).map_or(0, |&found| found);
             EntityId::from_owned_parts(owner, slot, generation)
         }
     }
@@ -165,10 +171,15 @@ impl EntityAllocator {
 
     pub fn free(&mut self, id: EntityId) -> Result<(), AllocatorError> {
         self.ensure_owner(id)?;
-        let slot = id.slot() as usize;
-        self.ensure_state(slot, SlotState::Live, id.generation())?;
+        self.ensure_state(id.slot() as usize, SlotState::Live, id.generation())?;
+        self.free_live(id)
+    }
+
+    /// [`Self::free`] for an id that is known to be alive.
+    pub(crate) fn free_live(&mut self, id: EntityId) -> Result<(), AllocatorError> {
+        debug_assert!(self.is_alive(id));
         self.live_count -= 1;
-        self.recycle_slot(slot)
+        self.recycle_slot(id.slot() as usize)
     }
 
     fn alloc_live(&mut self) -> EntityId {
@@ -179,17 +190,24 @@ impl EntityAllocator {
 
     fn acquire_slot(&mut self, state: SlotState) -> (u32, u32) {
         if let Some(slot) = self.free.pop() {
-            let slot = slot as usize;
-            let generation = self.generations[slot];
-            self.states[slot] = state;
-            return (slot as u32, generation);
+            let entry = &mut self.slots[slot as usize];
+            entry.state = state;
+            let generation = entry.generation;
+            if state == SlotState::Live {
+                self.live[slot as usize] = generation;
+            }
+            return (slot, generation);
         }
 
         let slot = self.next;
         self.next = self.next.checked_add(1).expect("slot index overflow");
-        self.generations.push(INITIAL_GENERATION);
-        self.states.push(state);
-        (slot, INITIAL_GENERATION)
+        let generation = INITIAL_GENERATION;
+        self.slots.push(Slot { generation, state });
+        self.live.push(match state {
+            SlotState::Live => generation,
+            _ => 0,
+        });
+        (slot, generation)
     }
 
     /// Records a new row in a sparse store for a validated entity in this allocator.
@@ -213,15 +231,17 @@ impl EntityAllocator {
     }
 
     fn recycle_slot(&mut self, slot: usize) -> Result<(), AllocatorError> {
-        match self.generations[slot].checked_add(1) {
+        self.live[slot] = 0;
+        let entry = &mut self.slots[slot];
+        match entry.generation.checked_add(1) {
             Some(next_generation) => {
-                self.generations[slot] = next_generation;
-                self.states[slot] = SlotState::Free;
+                entry.generation = next_generation;
+                entry.state = SlotState::Free;
                 self.free.push(slot as u32);
                 Ok(())
             }
             None => {
-                self.states[slot] = SlotState::Retired;
+                entry.state = SlotState::Retired;
                 Err(AllocatorError::GenerationOverflow)
             }
         }
@@ -261,18 +281,22 @@ impl EntityAllocator {
     }
 
     fn slot_state(&self, slot: usize) -> Option<(SlotState, u32)> {
-        let generation = *self.generations.get(slot)?;
-        Some((self.states[slot], generation))
+        let entry = self.slots.get(slot)?;
+        Some((entry.state, entry.generation))
     }
 
     #[cfg(test)]
     pub(crate) fn generation_for_slot(&self, slot: usize) -> u32 {
-        self.generations.get(slot).copied().unwrap_or(0)
+        self.slots.get(slot).map_or(0, |entry| entry.generation)
     }
 
     #[cfg(test)]
     pub(crate) fn set_generation_for_test(&mut self, id: EntityId, generation: u32) {
-        self.generations[id.slot() as usize] = generation;
+        let slot = id.slot() as usize;
+        self.slots[slot].generation = generation;
+        if self.slots[slot].state == SlotState::Live {
+            self.live[slot] = generation;
+        }
     }
 
     #[cfg(test)]

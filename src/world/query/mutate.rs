@@ -523,12 +523,11 @@ impl World {
         second_is_table: bool,
     ) -> bool {
         if second_is_table {
-            self.archetype_has_component(entity, second_index as u32)
+            self.archetypes.has_component(entity, second_index as u32)
         } else {
-            self.sparse_stores
-                .get(second_index)
-                .map(|store| store.contains_entity(entity))
-                .unwrap_or(false)
+            self.allocator
+                .stores()
+                .contains(entity.slot(), second_index)
         }
     }
 

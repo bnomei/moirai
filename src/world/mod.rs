@@ -38,7 +38,7 @@ use core::any::{type_name, TypeId};
 use core::cell::{Cell, RefCell};
 
 use crate::command::{CommandOp, CommandQueue, ErasedComponentValue};
-use crate::component::{ComponentEntry, ComponentId, ComponentRegistry, StorageKind};
+use crate::component::{ComponentEntry, ComponentId, ComponentKind, ComponentRegistry};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
 use crate::resource::ResourceStore;
@@ -116,13 +116,12 @@ enum ComponentPlace {
 }
 
 impl ComponentPlace {
+    #[inline]
     fn of(index: usize, entry: &ComponentEntry) -> Self {
-        if entry.is_table() {
-            Self::Table(index)
-        } else if entry.is_tag() {
-            Self::Tag(index)
-        } else {
-            Self::Sparse(index)
+        match entry.kind() {
+            ComponentKind::Tag => Self::Tag(index),
+            ComponentKind::Table => Self::Table(index),
+            ComponentKind::Sparse => Self::Sparse(index),
         }
     }
 }
@@ -454,7 +453,7 @@ impl World {
         self.remove_all_components(entity);
         self.command_queue.recheck_all();
         self.allocator
-            .free(entity)
+            .free_live(entity)
             .map_err(|error| self.map_allocator_error(entity, error))?;
         self.bump_query_topology();
         Ok(())
@@ -563,7 +562,7 @@ impl World {
                 name: format!("component {}", tag.index()),
             });
         }
-        Ok(self.tag_store(tag.index()).contains(entity))
+        Ok(self.allocator.stores().contains(entity.slot(), tag.index()))
     }
 
     /// Read `T` from one entity, checking the entity before resolving the type.
@@ -579,7 +578,7 @@ impl World {
             }
             Some(ComponentPlace::Sparse(index)) => self
                 .typed_sparse_store::<T>(index)
-                .map(|store| store.get(entity))
+                .map(|store| store.at_slot(entity.slot()))
                 .ok_or_else(|| wrong_storage(type_name::<T>())),
             None => Err(self.no_place(entity, type_name::<T>())),
         }
@@ -669,8 +668,20 @@ impl World {
 
     /// Number of entities storing sparse component `T`.
     pub fn len_sparse<T: 'static>(&self) -> Result<usize, WorldError> {
-        let component_id = self.component_id::<T>()?;
-        Ok(self.sparse_store::<T>(component_id)?.len())
+        self.sparse_len(TypeId::of::<T>(), type_name::<T>())
+    }
+
+    #[inline(never)]
+    fn sparse_len(&self, type_id: TypeId, name: &str) -> Result<usize, WorldError> {
+        let (index, entry) = self
+            .registry
+            .find_type(type_id)
+            .ok_or_else(|| unregistered(name))?;
+        match entry.kind() {
+            ComponentKind::Sparse => Ok(self.sparse_stores[index].len()),
+            ComponentKind::Table => Err(wrong_storage(&format!("component {index}"))),
+            ComponentKind::Tag => Err(wrong_storage(name)),
+        }
     }
 
     pub(crate) fn owner(&self) -> &WorldOwner {
@@ -709,23 +720,10 @@ impl World {
     }
 
     pub(crate) fn entity_has_component(&self, entity: EntityId, index: usize) -> bool {
-        if self.registry.entry_is_tag(index) {
-            return self.entity_has_tag(entity, index);
-        }
         if self.registry.entry_is_table(index) {
-            return self.archetype_has_component(entity, index as u32);
+            return self.archetypes.has_component(entity, index as u32);
         }
-        self.sparse_stores
-            .get(index)
-            .map(|store| store.contains_entity(entity))
-            .unwrap_or(false)
-    }
-
-    pub(crate) fn entity_has_tag(&self, entity: EntityId, index: usize) -> bool {
-        self.sparse_stores
-            .get(index)
-            .map(|store| store.contains_entity(entity))
-            .unwrap_or(false)
+        self.allocator.stores().contains(entity.slot(), index)
     }
 
     pub(crate) fn component_added_tick(
@@ -765,10 +763,6 @@ impl World {
         index: usize,
     ) -> Option<&TypedSparseStorage<T>> {
         self.sparse_stores.get(index)?.typed()
-    }
-
-    fn archetype_has_component(&self, entity: EntityId, component_index: u32) -> bool {
-        self.archetypes.has_component(entity, component_index)
     }
 
     pub(crate) fn command_queue_mut(&mut self) -> &mut CommandQueue {
@@ -972,19 +966,6 @@ impl World {
             .ok_or_else(|| unregistered(type_name::<T>()))
     }
 
-    fn sparse_store<T: 'static>(
-        &self,
-        component_id: ComponentId,
-    ) -> Result<&TypedSparseStorage<T>, WorldError> {
-        self.ensure_sparse_kind(&component_id)?;
-        self.sparse_stores
-            .get(component_id.index())
-            .and_then(|store| store.typed::<T>())
-            .ok_or_else(|| WorldError::WrongStorageKind {
-                name: String::from(type_name::<T>()),
-            })
-    }
-
     fn typed_sparse_store_mut<T: 'static>(
         &mut self,
         index: usize,
@@ -993,13 +974,6 @@ impl World {
             .get_mut(index)
             .and_then(|store| store.typed_mut::<T>())
             .ok_or_else(|| wrong_storage(type_name::<T>()))
-    }
-
-    fn tag_store(&self, index: usize) -> &crate::storage::TagSparseStorage {
-        self.sparse_stores
-            .get(index)
-            .and_then(|store| store.tag())
-            .expect("tag store exists for tag component")
     }
 
     fn tag_store_mut(&mut self, index: usize) -> &mut crate::storage::TagSparseStorage {
@@ -1057,18 +1031,6 @@ impl World {
                 emit(self, entity, index as usize);
                 column += 1;
             }
-        }
-    }
-
-    fn ensure_sparse_kind(&self, component_id: &ComponentId) -> Result<(), WorldError> {
-        match self.registry.storage_kind(component_id) {
-            Some(StorageKind::Sparse) => Ok(()),
-            Some(StorageKind::Table) => Err(WorldError::WrongStorageKind {
-                name: format!("component {}", component_id.index()),
-            }),
-            None => Err(WorldError::UnregisteredComponent {
-                name: format!("component {}", component_id.index()),
-            }),
         }
     }
 
@@ -1821,16 +1783,6 @@ mod tests {
     }
 
     #[test]
-    fn ensure_sparse_kind_rejects_table_component() {
-        let world = table_world();
-        let id = world.registry_id_of::<TableComp>().expect("id");
-        assert!(matches!(
-            world.ensure_sparse_kind(&id),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
-    }
-
-    #[test]
     fn commit_remove_sparse_missing_entity_is_noop() {
         let mut world = test_world();
         let entity = world.spawn().expect("spawn");
@@ -1882,22 +1834,8 @@ mod tests {
         let mut world = test_world();
         let marker_id = world.registry_id_of::<Marker>().expect("marker");
         assert!(matches!(
-            world.sparse_store::<TableComp>(marker_id.clone()),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
-        assert!(matches!(
             world.typed_sparse_store_mut::<TableComp>(marker_id.index()),
             Err(WorldError::WrongStorageKind { .. })
-        ));
-    }
-
-    #[test]
-    fn ensure_sparse_kind_rejects_unregistered_component_id() {
-        let world = test_world();
-        let bogus = ComponentId::new(world.owner().clone(), 99);
-        assert!(matches!(
-            world.ensure_sparse_kind(&bogus),
-            Err(WorldError::UnregisteredComponent { .. })
         ));
     }
 
@@ -2069,15 +2007,6 @@ mod tests {
             .commit_remove_index(entity, index, tick)
             .expect("remove tag");
         assert!(!world.has_tag(entity, &tag).expect("removed"));
-    }
-
-    #[test]
-    fn commit_remove_index_without_store_is_noop() {
-        let mut world = test_world();
-        let entity = world.spawn().expect("spawn");
-        world
-            .commit_remove_index(entity, 99, ChangeTick::from_raw(1))
-            .expect("noop");
     }
 
     #[test]

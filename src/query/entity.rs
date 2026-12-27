@@ -3,9 +3,7 @@
 //! [`QueryIds`] and [`QueryEntities`] materialize id-only query results. [`EntityRef`] exposes
 //! read-only component access for one entity during entity-only traversal.
 
-use alloc::string::String;
 use alloc::vec::Vec;
-use core::any::type_name;
 
 use crate::entity::EntityId;
 use crate::time::ChangeTick;
@@ -26,13 +24,8 @@ impl<'w> EntityRef<'w> {
 
     /// Whether the entity currently has the registered component type.
     pub fn has<T: 'static>(self) -> Result<bool, WorldError> {
-        let id =
-            self.world
-                .registry_id_of::<T>()
-                .ok_or_else(|| WorldError::UnregisteredComponent {
-                    name: String::from(type_name::<T>()),
-                })?;
-        Ok(self.world.entity_has_component(self.entity, id.index()))
+        let index = self.world.component_index::<T>()?;
+        Ok(self.world.entity_has_component(self.entity, index))
     }
 
     /// Borrows the component value when present.
