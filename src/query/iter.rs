@@ -397,17 +397,27 @@ impl<'w, 'c> Reading<'w, 'c> {
         let open = self.open.as_mut()?;
         let (world, rows, plan) = (self.world, self.rows, self.plan);
         if matches!(open.ticks, WindowTicks::Unknown) {
-            while open.passing == 0 {
-                if self.row >= rows.len() {
+            let settled = &mut open.settled;
+            let mut from = self.row;
+            let passing = loop {
+                if from >= rows.len() {
+                    self.row = from;
                     return None;
                 }
-                let settled = &mut open.settled;
-                open.passing = world.matching_rows(rows, self.row, plan, settled, &self.window);
-                self.row += 32;
-            }
-            let row = open.passing.trailing_zeros() as usize;
-            open.passing &= open.passing - 1;
-            return Some(self.row - 32 + row);
+                let passing = match rows {
+                    Rows::Slots(slots) if !plan.windowed() => {
+                        settled.passing(world, &slots[from..slots.len().min(from + 32)], plan)
+                    }
+                    _ => world.matching_rows(rows, from, plan, settled, &self.window),
+                };
+                if passing != 0 {
+                    break passing;
+                }
+                from += 32;
+            };
+            self.row = from + 32;
+            open.passing = passing & (passing - 1);
+            return Some(from + passing.trailing_zeros() as usize);
         }
         loop {
             let row = world.next_in_window(open.ticks, rows, self.row, &self.window);

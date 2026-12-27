@@ -166,9 +166,6 @@ impl World {
         window: &Window,
     ) -> u32 {
         let window = plan.windowed().then_some(*window);
-        if let (Rows::Slots(slots), None) = (rows, window) {
-            return settled.passing(self, &slots[from..slots.len().min(from + 32)], plan);
-        }
         (0..32).fold(0, |passing, at| {
             let matches = rows.entity(self, from + at).is_some_and(|entity| {
                 rows.is_live(self, entity) && row_matches(self, entity, plan, settled, window)
