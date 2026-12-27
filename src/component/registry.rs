@@ -113,14 +113,16 @@ impl ComponentEntry {
     }
 }
 
-const EMPTY: u16 = u16::MAX;
+/// Bits of a type ID that a bucket keeps above the registration slot.
+const TAG: u32 = 0xffff_0000;
+const EMPTY: u32 = u32::MAX;
 
-/// A type ID already is a hash, so its own bits choose the bucket.
+/// A type ID already is a hash, so its own bits choose the bucket and tag it.
 #[inline(always)]
-fn type_bucket(type_id: TypeId, mask: usize) -> usize {
+fn type_bits(type_id: TypeId) -> u64 {
     let mut bits = TypeIdBits(0);
     type_id.hash(&mut bits);
-    bits.finish() as usize & mask
+    bits.finish()
 }
 
 struct TypeIdBits(u64);
@@ -142,33 +144,44 @@ impl Hasher for TypeIdBits {
 /// Maps component or resource types to their original registration slots.
 /// Untyped tags keep their slots but have no entry in the hash table.
 #[derive(Clone, Default)]
-pub(crate) struct TypeDirectory(Box<[u16]>);
+pub(crate) struct TypeDirectory(Box<[u32]>);
 
 impl TypeDirectory {
-    /// Builds the index at seal time. It stays empty if the registry has no typed entries or more
-    /// entries than a bucket can name, or if the buckets cannot be allocated.
+    /// Builds the index at seal time. A type whose tag also belongs to a neighbor would find
+    /// that one, which more buckets nearly always resolve. The index stays empty if they do not,
+    /// if a bucket cannot name every entry, or if memory runs out.
     pub(crate) fn new(len: usize, type_at: &dyn Fn(usize) -> Option<TypeId>) -> Self {
-        if len > usize::from(u16::MAX) {
-            return Self::default();
-        }
-        let typed = (0..len).filter_map(type_at).count();
-        // Colliding types cost a second search on every lookup, so most buckets stay empty.
-        let count = (4 * typed).next_power_of_two();
-        let mut slots = Vec::new();
-        if typed != 0 && slots.try_reserve_exact(count).is_ok() {
-            slots.resize(count, EMPTY);
-            let mask = count - 1;
-            for ordinal in 0..len {
-                if let Some(type_id) = type_at(ordinal) {
-                    let mut bucket = type_bucket(type_id, mask);
-                    while slots[bucket] != EMPTY {
-                        bucket = (bucket + 1) & mask;
-                    }
-                    slots[bucket] = ordinal as u16;
+        let typed = |index| type_at(index).map(|type_id| (index, type_id));
+        // Colliding types cost a second search on many lookups, so most buckets stay empty.
+        let count = 4 * (0..len).filter_map(typed).count();
+        [1, 2, 4]
+            .into_iter()
+            .map(|more| {
+                let count = (more * count).next_power_of_two();
+                Self::filled(count, (0..len).filter_map(typed))
+            })
+            .find(|built| {
+                (0..len)
+                    .filter_map(typed)
+                    .all(|(index, type_id)| built.likely(type_id) == Some(index))
+            })
+            .unwrap_or_default()
+    }
+
+    fn filled(count: usize, types: impl Iterator<Item = (usize, TypeId)>) -> Self {
+        let mut buckets = Vec::new();
+        if buckets.try_reserve_exact(count).is_ok() {
+            buckets.resize(count, EMPTY);
+            for (index, type_id) in types {
+                let bits = type_bits(type_id);
+                let mut bucket = bits as usize & (count - 1);
+                while buckets[bucket] != EMPTY {
+                    bucket = (bucket + 1) & (count - 1);
                 }
+                buckets[bucket] = (bits >> 32) as u32 & TAG | u32::from(index as u16);
             }
         }
-        Self(slots.into_boxed_slice())
+        Self(buckets.into_boxed_slice())
     }
 
     /// The first entry to compare with `type_id`, nearly always the right one. It can also belong
@@ -176,7 +189,29 @@ impl TypeDirectory {
     #[inline(always)]
     pub(crate) fn candidate(&self, type_id: TypeId) -> Option<usize> {
         let mask = self.0.len().checked_sub(1)?;
-        Some(self.0[type_bucket(type_id, mask)] as usize)
+        Some(usize::from(
+            self.0[type_bits(type_id) as usize & mask] as u16,
+        ))
+    }
+
+    /// The entry of a registered type. An unregistered one can get the entry of another type, so
+    /// this suits callers with a proof of their own. An empty index finds nothing.
+    #[inline(always)]
+    pub(crate) fn likely(&self, type_id: TypeId) -> Option<usize> {
+        let mask = self.0.len().checked_sub(1)?;
+        let bits = type_bits(type_id);
+        let mut bucket = bits as usize & mask;
+        loop {
+            let entry = self.0[bucket];
+            let index = entry ^ ((bits >> 32) as u32 & TAG);
+            if index < u32::from(u16::MAX) {
+                return Some(index as usize);
+            }
+            if entry == EMPTY {
+                return None;
+            }
+            bucket = (bucket + 1) & mask;
+        }
     }
 
     /// Resolves collisions against the full type ID, or scans a registry without an index.
@@ -193,13 +228,13 @@ impl TypeDirectory {
         let Some(mask) = self.0.len().checked_sub(1) else {
             return (0..len).find(|&index| type_at(index) == Some(type_id));
         };
-        let mut bucket = type_bucket(type_id, mask);
+        let mut bucket = type_bits(type_id) as usize & mask;
         loop {
             let candidate = self.0[bucket];
             if candidate == EMPTY {
                 return None;
             }
-            let index = candidate as usize;
+            let index = usize::from(candidate as u16);
             if type_at(index) == Some(type_id) {
                 return Some(index);
             }

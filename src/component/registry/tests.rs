@@ -13,19 +13,20 @@ struct Position {
 }
 struct DroppingTag(#[allow(dead_code)] String);
 
+macro_rules! array_types {
+    ($($len:literal)*) => { [$(TypeId::of::<[(); $len]>()),*] };
+}
+
 #[test]
 fn sealed_directory_distinguishes_colliding_hits_and_misses() {
     // With two typed entries the directory has eight buckets. Any seventeen distinct
     // types supply three sharing a home bucket, on any toolchain.
-    macro_rules! array_types {
-        ($($len:literal)*) => { [$(TypeId::of::<[(); $len]>()),*] };
-    }
     let ids = array_types!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     let group = (0..8)
         .map(|bucket| {
             ids.iter()
                 .copied()
-                .filter(|&id| type_bucket(id, 7) == bucket)
+                .filter(|&id| type_bits(id) & 7 == bucket)
                 .collect::<Vec<_>>()
         })
         .find(|group| group.len() >= 3)
@@ -84,6 +85,28 @@ fn registries_too_large_for_the_directory_still_find_their_types() {
         let type_at = |index: usize| (index == len - 1).then_some(wanted);
         let directory = TypeDirectory::new(len, &type_at);
         assert_eq!(directory.search(wanted, len, type_at), Some(len - 1));
+        assert_eq!(
+            directory.likely(wanted).is_some(),
+            len == usize::from(u16::MAX)
+        );
+    }
+}
+
+#[test]
+fn directory_tags_find_every_registered_type() {
+    // Forty types share some of their buckets, and some of their neighbors' buckets.
+    let ids = array_types!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+        20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
+    );
+    for len in 0..=ids.len() {
+        let directory = TypeDirectory::new(len, &|index| Some(ids[index]));
+        for (index, &id) in ids[..len].iter().enumerate() {
+            assert_eq!(directory.likely(id), Some(index));
+        }
+        for &id in &ids[len..] {
+            assert!(directory.likely(id).map_or(true, |index| index < len));
+        }
     }
 }
 

@@ -206,8 +206,34 @@ impl ResourceStore {
     }
 
     pub fn get<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
-        let index = self.accessible_index::<R>()?;
-        Ok(self.entries[index].as_ref().map(ResourceEntry::get::<R>))
+        let type_id = TypeId::of::<R>();
+        // The downcast proves the type, so finding the entry leaves that comparison out.
+        if let Some(value) = self
+            .likely(type_id)
+            .and_then(|entry| entry.value.downcast_ref())
+        {
+            return Ok(Some(value));
+        }
+        self.absent(type_id, type_name::<R>()).map(|()| None)
+    }
+
+    /// The present entry of a registered type. An unregistered type can get the entry of another.
+    #[inline(never)]
+    fn likely(&self, type_id: TypeId) -> Option<&ResourceEntry> {
+        let index = match self.directory.likely(type_id) {
+            Some(index) => index,
+            None => self.search(type_id)?,
+        };
+        self.entries[index].as_ref()
+    }
+
+    /// Why a type has no value: `Ok` if its slot is vacant.
+    #[inline(never)]
+    fn absent(&self, type_id: TypeId, name: &str) -> Result<(), WorldError> {
+        match self.index_of(type_id) {
+            Some(index) if self.scoped != Some(index) => Ok(()),
+            found => Err(inaccessible(found.is_some(), name)),
+        }
     }
 
     #[cfg(test)]
