@@ -354,14 +354,14 @@ impl World {
     pub(crate) fn begin_system_run(
         &mut self,
         operation: crate::operation::StageOperation,
-        event_access: Rc<guard::EventAccess>,
+        event_access: Option<Rc<guard::EventAccess>>,
     ) -> Result<(), WorldError> {
         if !self.run_guard.is_idle() {
             return Err(WorldError::NestedRun);
         }
         self.run_guard = RunGuard::Running {
             operation,
-            event_access: Some(event_access),
+            event_access,
         };
         Ok(())
     }

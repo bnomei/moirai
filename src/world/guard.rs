@@ -22,6 +22,7 @@ pub(crate) enum RunGuard {
     Idle,
     Running {
         operation: StageOperation,
+        /// `None` for a system that declared no events.
         event_access: Option<Rc<EventAccess>>,
     },
 }
@@ -53,27 +54,19 @@ impl RunGuard {
 
     pub fn permits_emit(&self, event_id: &EventId) -> bool {
         match self {
-            Self::Idle
-            | Self::Running {
-                event_access: None, ..
-            } => true,
-            Self::Running {
-                event_access: Some(access),
-                ..
-            } => access.emitted.iter().any(|(_, id)| id == event_id),
+            Self::Idle => true,
+            Self::Running { event_access, .. } => event_access
+                .as_ref()
+                .is_some_and(|access| access.emitted.iter().any(|(_, id)| id == event_id)),
         }
     }
 
     pub fn permits_consume(&self, event_id: &EventId) -> bool {
         match self {
-            Self::Idle
-            | Self::Running {
-                event_access: None, ..
-            } => true,
-            Self::Running {
-                event_access: Some(access),
-                ..
-            } => access.consumed.contains(event_id),
+            Self::Idle => true,
+            Self::Running { event_access, .. } => event_access
+                .as_ref()
+                .is_some_and(|access| access.consumed.contains(event_id)),
         }
     }
 }

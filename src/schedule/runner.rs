@@ -98,7 +98,7 @@ fn run_stage_inner(
         });
 
         world
-            .begin_system_run(operation, alloc::rc::Rc::clone(&system.event_access))
+            .begin_system_run(operation, system.event_access.clone())
             .map_err(|error| RunOutcome {
                 fault_stage: Some(stage_label.to_string()),
                 fault_system: Some(system.name.clone()),
@@ -221,10 +221,11 @@ fn evaluate_system_conditions(
         }
     }
 
-    system
-        .conditions
-        .iter()
-        .all(|condition| condition.evaluate(world, context))
+    system.conditions.is_empty()
+        || system
+            .conditions
+            .iter()
+            .all(|condition| condition.evaluate(world, context))
 }
 
 // Keep event construction lazy when no observer is installed.
@@ -277,7 +278,7 @@ mod tests {
                 in_set_index: None,
                 conditions: Box::default(),
                 id: SystemId::new(owner, 0, 1),
-                event_access: alloc::rc::Rc::new(crate::world::guard::EventAccess::default()),
+                event_access: None,
             }],
             update_stage_order: vec![0],
             render_stage_order: Vec::new(),

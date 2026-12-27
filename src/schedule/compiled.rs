@@ -32,7 +32,7 @@ pub(crate) struct CompiledSystem {
     pub conditions: Box<[Condition]>,
     pub in_set_index: Option<usize>,
     pub id: SystemId,
-    pub event_access: Rc<crate::world::guard::EventAccess>,
+    pub event_access: Option<Rc<crate::world::guard::EventAccess>>,
 }
 
 /// Frozen schedule graph and per-operation stage indices used by the runner.
@@ -142,7 +142,7 @@ mod tests {
             in_set_index: None,
             conditions: Box::default(),
             id: SystemId::new(schedule.owner.clone(), 0, schedule.generation),
-            event_access: Rc::new(crate::world::guard::EventAccess::default()),
+            event_access: None,
         });
         assert_eq!(schedule.system_name(0), "work");
     }

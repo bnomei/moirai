@@ -202,7 +202,6 @@ mod tests {
         let mut reader = world
             .event_reader::<Ping>(EventReaderStart::OldestRetained)
             .expect("reader");
-        world.begin_run(StageOperation::Update).expect("begin");
         world
             .for_each_mut_with_effects::<Ping>(
                 &crate::query::QuerySpec::new(),
@@ -210,7 +209,6 @@ mod tests {
                 |_, _, effects| effects.send(Ping(2)).map(|_| ()),
             )
             .expect("send");
-        world.end_run();
         assert_eq!(
             world.read_event(&mut reader).expect("read").map(|p| p.0),
             Some(2)
@@ -239,7 +237,6 @@ mod tests {
         let entity = world.spawn().expect("spawn");
         world.insert(entity, Ping(1)).expect("insert");
         world.set_event_sequence_for_test(2, 0, true);
-        world.begin_run(StageOperation::Update).expect("begin");
         let err = world
             .for_each_mut_with_effects::<Ping>(
                 &crate::query::QuerySpec::new(),
@@ -247,8 +244,9 @@ mod tests {
                 |_, _, effects| effects.send(Ping(2)).map(|_| ()),
             )
             .expect_err("closed");
-        world.end_run();
-        assert!(matches!(err, QueryError::WrongQuery { .. }));
+        assert!(
+            matches!(&err, QueryError::WrongQuery { detail } if !detail.contains("undeclared"))
+        );
     }
 
     #[test]

@@ -405,7 +405,6 @@ impl ScheduleBuilder {
             }
         }
 
-        let mut empty_event_access = None;
         let mut compiled_systems = Vec::with_capacity(self.systems.len());
         for (
             index,
@@ -459,16 +458,10 @@ impl ScheduleBuilder {
                     index as u32,
                     generation,
                 ),
-                event_access: {
-                    let access = compiled_event_access
-                        .next()
-                        .expect("validated system access");
-                    if system.event_roles.is_empty() {
-                        Rc::clone(empty_event_access.get_or_insert_with(|| Rc::new(access)))
-                    } else {
-                        Rc::new(access)
-                    }
-                },
+                event_access: compiled_event_access
+                    .next()
+                    .filter(|_| !system.event_roles.is_empty())
+                    .map(Rc::new),
             });
         }
 
