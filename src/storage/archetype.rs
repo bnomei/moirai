@@ -6,6 +6,7 @@
 //! rows before recycling slots. Entities without table components have no archetype location.
 
 use crate::component::{ComponentId, ComponentRegistry, StorageKind};
+use crate::downcast::Erased;
 use crate::entity::EntityId;
 use crate::storage::table::{put, Cells, ErasedTableColumn, Ticks, TypedTableColumn};
 use crate::time::ChangeTick;
@@ -15,7 +16,7 @@ use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 use core::num::NonZeroU32;
 
-pub(crate) type TableColumnFactory = fn() -> Box<dyn ErasedTableColumn>;
+pub(crate) type TableColumnFactory = fn() -> Erased<dyn ErasedTableColumn>;
 
 const WORD_BITS: usize = usize::BITS as usize;
 const ALIGNED: &str = "table columns and entity slots stay aligned";
@@ -25,7 +26,7 @@ const ALIGNED: &str = "table columns and entity slots stay aligned";
 /// mismatch stops acquisition. `wanted` contains column positions, requested types, and stamps.
 #[cold]
 fn stamp_unbound_row(
-    columns: &mut [Box<dyn ErasedTableColumn>],
+    columns: &mut [Erased<dyn ErasedTableColumn>],
     wanted: &mut [(usize, TypeId, bool)],
     row: usize,
     tick: ChangeTick,
@@ -44,15 +45,18 @@ fn stamp_unbound_row(
 
 #[inline]
 fn two_columns(
-    columns: &mut [Box<dyn ErasedTableColumn>],
+    columns: &mut [Erased<dyn ErasedTableColumn>],
     a: usize,
     b: usize,
-) -> (&mut dyn ErasedTableColumn, &mut dyn ErasedTableColumn) {
+) -> (
+    &mut Erased<dyn ErasedTableColumn>,
+    &mut Erased<dyn ErasedTableColumn>,
+) {
     let (low, high) = columns.split_at_mut(a.max(b));
     if a < b {
-        (&mut *low[a], &mut *high[0])
+        (&mut low[a], &mut high[0])
     } else {
-        (&mut *high[0], &mut *low[b])
+        (&mut high[0], &mut low[b])
     }
 }
 
@@ -62,14 +66,14 @@ fn two_columns(
 pub(crate) struct Table<'a> {
     pub slots: &'a [u32],
     signature: &'a Signature,
-    columns: &'a mut [Box<dyn ErasedTableColumn>],
+    columns: &'a mut [Erased<dyn ErasedTableColumn>],
 }
 
 impl<'a> Table<'a> {
     #[inline(always)]
     pub(crate) fn column<T: 'static>(self, index: usize) -> Cells<'a, T> {
         let at = self.signature.column(index as u32).expect(ALIGNED);
-        bind(&mut *self.columns[at]).expect(ALIGNED)
+        bind(&mut self.columns[at]).expect(ALIGNED)
     }
 
     #[inline(always)]
@@ -84,8 +88,8 @@ impl<'a> Table<'a> {
     }
 }
 
-fn bind<T: 'static>(column: &mut dyn ErasedTableColumn) -> Option<Cells<'_, T>> {
-    let column = column.as_any_mut().downcast_mut::<TypedTableColumn<T>>()?;
+fn bind<T: 'static>(column: &mut Erased<dyn ErasedTableColumn>) -> Option<Cells<'_, T>> {
+    let column = column.downcast_mut::<TypedTableColumn<T>>()?;
     Some(column.cells())
 }
 
@@ -166,7 +170,7 @@ impl Location {
 /// The iterator advances before each removal, and each column detaches its value and ticks
 /// before dropping it. Drop therefore resumes at the next column; a second panic aborts.
 struct RowRemoval<'a> {
-    columns: core::slice::IterMut<'a, Box<dyn ErasedTableColumn>>,
+    columns: core::slice::IterMut<'a, Erased<dyn ErasedTableColumn>>,
     row: usize,
 }
 
@@ -200,7 +204,7 @@ struct Edge {
 pub(crate) struct ArchetypeStorage {
     column_factories: Vec<Option<TableColumnFactory>>,
     signatures: Vec<Signature>,
-    columns: Vec<Vec<Box<dyn ErasedTableColumn>>>,
+    columns: Vec<Vec<Erased<dyn ErasedTableColumn>>>,
     entity_slots: Vec<Vec<u32>>,
     // Bit i is set exactly while entity_slots[i] is nonempty. Shared by every driver.
     occupied: Vec<usize>,
@@ -277,6 +281,7 @@ impl ArchetypeStorage {
         (archetype as usize, edge.column as usize, row as usize)
     }
 
+    #[inline(always)]
     pub fn get_table<T: 'static>(&self, entity: EntityId, component_index: u32) -> Option<&T> {
         let (archetype, row) = self.locate(entity.slot())?;
         let column = self.column_of(archetype, component_index)?;
@@ -292,7 +297,7 @@ impl ArchetypeStorage {
     /// The values in a column of the given archetype, if the column holds `T`.
     #[inline(always)]
     pub(crate) fn column_values<T: 'static>(&self, archetype: u32, column: u32) -> Option<&[T]> {
-        let column = self.columns[archetype as usize][column as usize].as_any();
+        let column = &self.columns[archetype as usize][column as usize];
         Some(column.downcast_ref::<TypedTableColumn<T>>()?.values())
     }
 
@@ -310,7 +315,6 @@ impl ArchetypeStorage {
         let archetype = location.archetype as usize;
         let column = self.signatures[archetype].column(component_index)?;
         self.columns[archetype][column]
-            .as_any_mut()
             .downcast_mut::<TypedTableColumn<T>>()?
             .value_and_changed_mut(location.row() as usize)
     }
@@ -395,7 +399,7 @@ impl ArchetypeStorage {
             let archetype = location.archetype;
             let at = self.signatures[archetype as usize].column(component_index as u32);
             let mut cells =
-                at.map(|at| bind::<T>(&mut *self.columns[archetype as usize][at]).expect(ALIGNED));
+                at.map(|at| bind::<T>(&mut self.columns[archetype as usize][at]).expect(ALIGNED));
             loop {
                 if let Some(cells) = &mut cells {
                     visit(
@@ -443,7 +447,7 @@ impl ArchetypeStorage {
             };
             let archetype = location.archetype;
             let columns = &mut self.columns[archetype as usize];
-            let Some(mut cells) = bind::<T>(&mut *columns[at]) else {
+            let Some(mut cells) = bind::<T>(&mut columns[at]) else {
                 let wanted = &mut [(at, TypeId::of::<T>(), STAMP)];
                 stamp_unbound_row(columns, wanted, location.row() as usize, tick);
                 return visit(entity, tick, None);
@@ -796,10 +800,10 @@ impl ArchetypeStorage {
         let old_high = &mut old_high[usize::from(removes)..];
         let new_high = &mut new_high[usize::from(!removes)..];
         for (old, new) in old_low.iter_mut().zip(new_low) {
-            old.move_row_to(row, new.as_mut());
+            old.move_row_to(row, new);
         }
         for (old, new) in old_high.iter_mut().zip(new_high) {
-            old.move_row_to(row, new.as_mut());
+            old.move_row_to(row, new);
         }
         let new_row = self.append_entity_slot(entity, destination);
         if removes {
@@ -850,8 +854,8 @@ impl ArchetypeStorage {
 }
 
 pub(crate) fn table_column_factory<T: 'static>() -> TableColumnFactory {
-    fn factory<T: 'static>() -> Box<dyn ErasedTableColumn> {
-        Box::new(TypedTableColumn::<T>::new())
+    fn factory<T: 'static>() -> Erased<dyn ErasedTableColumn> {
+        Erased::new(Box::new(TypedTableColumn::<T>::new()))
     }
     factory::<T>
 }

@@ -2,7 +2,7 @@
 name = "moirai-for-games"
 version = "0.7.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.86"
 description = "A small deterministic no_std ECS for constrained and headless games"
 readme = "README.md"
 homepage = "https://github.com/bnomei/moirai"
@@ -33,6 +33,7 @@ path = "src/lib.rs"
 default = []
 std = []
 testkit = []
+unsafe-downcast = []
 bench-internals = []
 
 [dependencies]

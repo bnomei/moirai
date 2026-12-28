@@ -584,7 +584,7 @@ pub(crate) fn row_matches(
     window: Option<Window>,
 ) -> bool {
     settled.passes(world, entity.slot(), plan)
-        && window.map_or(true, |(since, captured_now)| {
+        && window.is_none_or(|(since, captured_now)| {
             entity_matches_temporal(world, entity, plan, since, captured_now)
         })
 }

@@ -31,7 +31,7 @@ fi
 source "$HOME/.cargo/env"
 rustup toolchain install stable --profile minimal \
     --component clippy,rustfmt,llvm-tools-preview
-rustup toolchain install 1.75.0 --profile minimal
+rustup toolchain install 1.86.0 --profile minimal
 
 step "configuring persistent tool paths"
 profile_marker="# moirai orb tool paths"

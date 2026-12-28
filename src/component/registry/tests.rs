@@ -66,6 +66,7 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
     assert_eq!(registry.directory.0.len(), 8);
     assert_eq!(registry.index_of_type(group[0]), Some(0));
     assert_eq!(registry.index_of_type(group[1]), Some(7));
+    assert_eq!(registry.likely(type_bits(group[1])), Some(7));
     assert_eq!(registry.index_of_type(group[2]), None);
     let marker = registry
         .register_typed::<Marker>(&owner, None, ComponentOptions::tag())
@@ -73,7 +74,9 @@ fn sealed_directory_distinguishes_colliding_hits_and_misses() {
     // Registration drops the directory, and a scan still finds every type.
     assert_eq!(registry.directory.0.len(), 0);
     assert_eq!(registry.index_of_type(group[1]), Some(7));
+    assert_eq!(registry.likely(type_bits(group[1])), Some(7));
     assert_eq!(registry.index_of_type(group[2]), None);
+    assert_eq!(registry.likely(type_bits(group[2])), None);
     assert_eq!(marker.index(), 8);
     assert_eq!(registry.seal().id_of::<Marker>(&owner), Some(marker));
 }
@@ -86,7 +89,7 @@ fn registries_too_large_for_the_directory_still_find_their_types() {
         let directory = TypeDirectory::new(len, &type_at);
         assert_eq!(directory.search(wanted, len, type_at), Some(len - 1));
         assert_eq!(
-            directory.likely(wanted).is_some(),
+            directory.likely(type_bits(wanted)).is_some(),
             len == usize::from(u16::MAX)
         );
     }
@@ -101,10 +104,12 @@ fn directory_tags_find_every_registered_type() {
     for len in 0..=ids.len() {
         let directory = TypeDirectory::new(len, &|index| Some(ids[index]));
         for (index, &id) in ids[..len].iter().enumerate() {
-            assert_eq!(directory.likely(id), Some(index));
+            assert_eq!(directory.likely(type_bits(id)), Some(index));
         }
         for &id in &ids[len..] {
-            assert!(directory.likely(id).map_or(true, |index| index < len));
+            assert!(directory
+                .likely(type_bits(id))
+                .is_none_or(|index| index < len));
         }
     }
 }
@@ -507,5 +512,5 @@ fn name_conflict_detects_matching_name_with_different_layout() {
 fn directory_without_memory_stays_empty_and_finds_nothing() {
     let directory = TypeDirectory::filled(usize::MAX, core::iter::empty());
     assert!(directory.0.is_empty());
-    assert_eq!(directory.likely(TypeId::of::<u8>()), None);
+    assert_eq!(directory.likely(type_bits(TypeId::of::<u8>())), None);
 }

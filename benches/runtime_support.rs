@@ -3,7 +3,10 @@ use core::time::Duration;
 use divan::{counter::ItemsCount, Bencher};
 use moirai::schedule::{stage, Condition, System};
 use moirai::world::WorldBuilder;
-use moirai::{AppBuilder, DenseEntityScratch, FixedConfig, Revision, RevisionKey};
+use moirai::{
+    AppBuilder, ComponentOptions, DenseEntityScratch, EntityId, FixedConfig, Revision, RevisionKey,
+    StorageKind, World,
+};
 
 fn main() {
     divan::main();
@@ -89,6 +92,93 @@ fn resource_scope_mut_present(bencher: Bencher) {
                 })
                 .expect("scope")
         });
+}
+
+/// One of several types that system bodies reach one by one, without a query.
+struct Value<const TYPE: usize>(u32);
+
+/// A world with four resources and 16 entities that carry four components each.
+fn typed_access_world(storage: StorageKind) -> (World, Vec<EntityId>) {
+    let options = || match storage {
+        StorageKind::Sparse => ComponentOptions::sparse(),
+        StorageKind::Table => ComponentOptions::table(),
+    };
+    let mut builder = WorldBuilder::new();
+    macro_rules! register {
+        ($($ty:literal)*) => {$(
+            builder.insert_resource(Value::<$ty>($ty));
+            builder.register_component::<Value<$ty>>(options()).expect("component");
+        )*};
+    }
+    register!(0 1 2 3);
+    let mut world = builder.build().expect("world");
+    let values = || (Value::<0>(0), Value::<1>(1), Value::<2>(2), Value::<3>(3));
+    let spawn = |_| world.spawn_bundle(values()).expect("spawn");
+    let ids = (0..16).map(spawn).collect();
+    (world, ids)
+}
+
+#[divan::bench]
+fn resource_read_four_types(bencher: Bencher) {
+    fn read<const TYPE: usize>(world: &World) -> u32 {
+        world.resource::<Value<TYPE>>().unwrap().expect("present").0
+    }
+    let (world, _) = typed_access_world(StorageKind::Sparse);
+    bencher.counter(ItemsCount::new(4_usize)).bench_local(|| {
+        let world = divan::black_box(&world);
+        read::<0>(world) + read::<1>(world) + read::<2>(world) + read::<3>(world)
+    });
+}
+
+#[divan::bench]
+fn resource_write_four_types(bencher: Bencher) {
+    fn write<const TYPE: usize>(world: &mut World) {
+        let value = world.resource_mut::<Value<TYPE>>().unwrap();
+        value.expect("present").0 += 1;
+    }
+    let (mut world, _) = typed_access_world(StorageKind::Sparse);
+    bencher.counter(ItemsCount::new(4_usize)).bench_local(|| {
+        let world = divan::black_box(&mut world);
+        write::<0>(world);
+        write::<1>(world);
+        write::<2>(world);
+        write::<3>(world);
+    });
+}
+
+#[divan::bench(args = [StorageKind::Sparse, StorageKind::Table])]
+fn component_read_by_id_16x4(bencher: Bencher, storage: StorageKind) {
+    fn read<const TYPE: usize>(world: &World, id: EntityId) -> u32 {
+        world.get::<Value<TYPE>>(id).unwrap().expect("present").0
+    }
+    let (world, ids) = typed_access_world(storage);
+    bencher.counter(ItemsCount::new(64_usize)).bench_local(|| {
+        let world = divan::black_box(&world);
+        ids.iter().fold(0, |sum, &id| {
+            sum + read::<0>(world, id)
+                + read::<1>(world, id)
+                + read::<2>(world, id)
+                + read::<3>(world, id)
+        })
+    });
+}
+
+#[divan::bench(args = [StorageKind::Sparse, StorageKind::Table])]
+fn component_write_by_id_16x4(bencher: Bencher, storage: StorageKind) {
+    fn write<const TYPE: usize>(world: &mut World, id: EntityId) {
+        let value = world.get_mut::<Value<TYPE>>(id).unwrap();
+        value.expect("present").0 += 1;
+    }
+    let (mut world, ids) = typed_access_world(storage);
+    bencher.counter(ItemsCount::new(64_usize)).bench_local(|| {
+        let world = divan::black_box(&mut world);
+        for &id in &ids {
+            write::<0>(world, id);
+            write::<1>(world, id);
+            write::<2>(world, id);
+            write::<3>(world, id);
+        }
+    });
 }
 
 #[derive(Clone, Copy, Debug)]

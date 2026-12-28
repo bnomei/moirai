@@ -156,18 +156,30 @@ jobs:
       - run: cargo bench --no-run
 
   msrv:
-    name: MSRV library check (Rust 1.75)
+    name: MSRV library check (Rust 1.86)
     needs: [fmt]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.75.0
+      - uses: dtolnay/rust-toolchain@1.86.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv-${{ runner.os }}-${{ runner.arch }}
           save-if: ${{ github.event_name != 'pull_request' }}
           cache-on-failure: true
-      - run: cargo check --lib --no-default-features
+      # Name the toolchain, because rust-toolchain.toml would select stable.
+      - run: cargo +1.86.0 check --lib --no-default-features
+      - run: cargo +1.86.0 check --lib --no-default-features --features unsafe-downcast
+
+  miri:
+    name: Miri (unsafe-downcast)
+    needs: [fmt]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@miri
+      # Name the toolchain, because rust-toolchain.toml would select stable.
+      - run: cargo +nightly miri test --lib --features unsafe-downcast -- downcast:: storage:: resource:: plan_cache::
 
   audit:
     name: Dependency audit

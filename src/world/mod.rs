@@ -38,11 +38,11 @@ use core::any::{type_name, Any, TypeId};
 use core::cell::{Cell, RefCell};
 
 use crate::command::{Batch, CommandOp, CommandQueue, ErasedComponentValue};
-use crate::component::{ComponentEntry, ComponentId, ComponentKind, ComponentRegistry};
+use crate::component::{type_bits, ComponentEntry, ComponentId, ComponentKind, ComponentRegistry};
 use crate::entity::{AllocatorError, EntityAllocator, EntityId};
 use crate::event::{ComponentLifecycleRegistry, EventRegistry, EventStorage};
 use crate::resource::ResourceStore;
-use crate::storage::{ArchetypeStorage, SparseStore, TypedSparseStorage};
+use crate::storage::{ArchetypeStorage, ErasedSparseStorage, SparseStore, TypedSparseStorage};
 use crate::time::{ChangeTick, ChangeTickError, WorldTick};
 
 use self::guard::RunGuard;
@@ -635,17 +635,31 @@ impl World {
     /// Use [`Self::has_tag`] for tag membership and [`Self::reader`] for repeated
     /// lookups of the same type.
     pub fn get<T: 'static>(&self, entity: EntityId) -> Result<Option<&T>, WorldError> {
-        match self.place_of(entity, TypeId::of::<T>()) {
-            Some(ComponentPlace::Tag(_)) => Ok(None),
-            Some(ComponentPlace::Table(index)) => {
-                Ok(self.archetypes.get_table(entity, index as u32))
-            }
-            Some(ComponentPlace::Sparse(index)) => self
-                .typed_sparse_store::<T>(index)
-                .map(|store| store.at_slot(entity.slot()))
-                .ok_or_else(|| wrong_storage(type_name::<T>())),
-            None => Err(self.no_place(entity, type_name::<T>())),
+        let type_id = TypeId::of::<T>();
+        let Some(index) = self.likely_index(entity, type_bits(type_id)) else {
+            return Err(self.no_place(entity, type_name::<T>()));
+        };
+        if let Some(store) = self.typed_sparse_store::<T>(index) {
+            return Ok(store.at_slot(entity.slot()));
         }
+        if let Some(value) = self.archetypes.get_table(entity, index as u32) {
+            return Ok(Some(value));
+        }
+        match self.registry.kind_at(index, type_id) {
+            Some(ComponentKind::Table | ComponentKind::Tag) => Ok(None),
+            Some(ComponentKind::Sparse) => Err(wrong_storage(type_name::<T>())),
+            None => Err(unregistered(type_name::<T>())),
+        }
+    }
+
+    /// Returns the component index of a registered type on a live entity from its [`type_bits`].
+    /// An unregistered type may get the index of another one, whose storage holds no such value.
+    #[inline(never)]
+    fn likely_index(&self, entity: EntityId, bits: u64) -> Option<usize> {
+        if !self.allocator.is_alive(entity) {
+            return None;
+        }
+        self.registry.likely(bits)
     }
 
     /// Resolve storage for a live entity and registered type. The component may be absent.
@@ -674,20 +688,27 @@ impl World {
     /// Tags have no mutable value and return [`WorldError::WrongStorageKind`].
     pub fn get_mut<T: 'static>(&mut self, entity: EntityId) -> Result<Option<&mut T>, WorldError> {
         self.ensure_mutable()?;
-        let entry = match self.place_of(entity, TypeId::of::<T>()) {
-            None => return Err(self.no_place(entity, type_name::<T>())),
-            Some(ComponentPlace::Tag(_)) => return Err(wrong_storage(type_name::<T>())),
-            Some(ComponentPlace::Table(index)) => self
-                .archetypes
-                .table_value_and_changed_mut(entity, index as u32),
-            Some(ComponentPlace::Sparse(index)) => self
-                .sparse_stores
-                .get_mut(index)
-                .and_then(|store| store.typed_mut::<T>())
-                .ok_or_else(|| wrong_storage(type_name::<T>()))?
-                .slot_mut(entity.slot()),
+        let type_id = TypeId::of::<T>();
+        let Some(index) = self.likely_index(entity, type_bits(type_id)) else {
+            return Err(self.no_place(entity, type_name::<T>()));
         };
-        let Some((value, changed)) = entry else {
+        let store = self.sparse_stores.get_mut(index);
+        let found = match store.and_then(SparseStore::typed_mut::<T>) {
+            Some(store) => store.slot_mut(entity.slot()),
+            None => {
+                let archetypes = &mut self.archetypes;
+                let found = archetypes.table_value_and_changed_mut(entity, index as u32);
+                if found.is_none() {
+                    return match self.registry.kind_at(index, type_id) {
+                        Some(ComponentKind::Table) => Ok(None),
+                        Some(_) => Err(wrong_storage(type_name::<T>())),
+                        None => Err(unregistered(type_name::<T>())),
+                    };
+                }
+                found
+            }
+        };
+        let Some((value, changed)) = found else {
             return Ok(None);
         };
         *changed = Self::issue_tick(&mut self.change_tick, &mut self.mutation_poisoned)?.raw();
@@ -731,14 +752,18 @@ impl World {
     /// Number of entities storing sparse data component `T`.
     /// Registered tags and table components return [`WorldError::WrongStorageKind`].
     pub fn len_sparse<T: 'static>(&self) -> Result<usize, WorldError> {
-        self.sparse_len(TypeId::of::<T>())
-            .ok_or_else(|| self.no_sparse_len(TypeId::of::<T>(), type_name::<T>()))
+        let type_id = TypeId::of::<T>();
+        self.likely_store(type_bits(type_id))
+            .and_then(SparseStore::typed::<T>)
+            .map(ErasedSparseStorage::len)
+            .ok_or_else(|| self.no_sparse_len(type_id, type_name::<T>()))
     }
 
+    /// Returns the sparse store of a registered type from its [`type_bits`]. An unregistered
+    /// type may get the store of another one.
     #[inline(never)]
-    fn sparse_len(&self, type_id: TypeId) -> Option<usize> {
-        let (index, entry) = self.registry.find_type(type_id)?;
-        (entry.kind() == ComponentKind::Sparse).then(|| self.sparse_stores[index].len())
+    fn likely_store(&self, bits: u64) -> Option<&SparseStore> {
+        self.sparse_stores.get(self.registry.likely(bits)?)
     }
 
     #[cold]
@@ -2033,23 +2058,57 @@ mod tests {
         let mut world = test_world();
         let entity = world.spawn().expect("spawn");
         let index = world.registry_id_of::<Marker>().expect("id").index();
-        world.sparse_stores[index] = SparseStore::new_tag();
-        assert!(matches!(
-            world.reader::<Marker>(),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
-        assert!(matches!(
-            world.insert(entity, Marker(1)),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
-        assert!(matches!(
-            world.get::<Marker>(entity),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
-        assert!(matches!(
-            world.get_mut::<Marker>(entity),
-            Err(WorldError::WrongStorageKind { .. })
-        ));
+        for store in [SparseStore::new_tag(), SparseStore::new_typed::<[u64; 4]>()] {
+            world.sparse_stores[index] = store;
+            assert!(matches!(
+                world.reader::<Marker>(),
+                Err(WorldError::WrongStorageKind { .. })
+            ));
+            assert!(matches!(
+                world.insert(entity, Marker(1)),
+                Err(WorldError::WrongStorageKind { .. })
+            ));
+            assert!(matches!(
+                world.get::<Marker>(entity),
+                Err(WorldError::WrongStorageKind { .. })
+            ));
+            assert!(matches!(
+                world.get_mut::<Marker>(entity),
+                Err(WorldError::WrongStorageKind { .. })
+            ));
+            assert!(world.len_sparse::<Marker>().is_err());
+        }
+    }
+
+    #[test]
+    fn a_component_type_that_shares_an_index_entry_is_refused() {
+        for options in [ComponentOptions::sparse(), ComponentOptions::table()] {
+            let mut builder = WorldBuilder::new();
+            builder
+                .register_component::<Marker>(options)
+                .expect("register");
+            let mut world = builder.build().expect("build");
+            let entity = world.spawn_bundle((Marker(1),)).expect("spawn");
+            let tick = world.change_tick;
+
+            // Index entries keep 16 bits of a type ID, so an unregistered type can match one.
+            let other = TypeId::of::<Other>();
+            world.registry.collide_with_first(other);
+            assert_eq!(world.likely_index(entity, type_bits(other)), Some(0));
+            assert!(matches!(
+                world.get::<Other>(entity),
+                Err(WorldError::UnregisteredComponent { .. })
+            ));
+            assert!(matches!(
+                world.get_mut::<Other>(entity),
+                Err(WorldError::UnregisteredComponent { .. })
+            ));
+            assert!(matches!(
+                world.len_sparse::<Other>(),
+                Err(WorldError::UnregisteredComponent { .. })
+            ));
+            assert_eq!(world.change_tick, tick);
+        }
     }
 
     #[test]

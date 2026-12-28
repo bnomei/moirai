@@ -20,7 +20,8 @@ echo "== production coverage union =="
 scripts/verify_coverage_union.sh
 
 echo "== msrv =="
-cargo +1.75 check --lib --no-default-features
+cargo +1.86.0 check --lib --no-default-features
+cargo +1.86.0 check --lib --no-default-features --features unsafe-downcast
 
 echo "== docs =="
 cargo test --doc --package moirai-for-games --all-features --locked

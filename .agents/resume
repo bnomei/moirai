@@ -11,5 +11,5 @@ for command in cargo rustup uv cargo-llvm-cov; do
 done
 
 rustup run stable rustc --version >/dev/null
-rustup run 1.75.0 rustc --version >/dev/null
+rustup run 1.86.0 rustc --version >/dev/null
 echo "resume: Rust and repository tooling are ready"

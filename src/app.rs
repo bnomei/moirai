@@ -189,7 +189,7 @@ impl App {
         );
 
         let frame_delta = duration_from_seconds(delta_seconds)?;
-        let fixed_stage_selected = plan.map_or(true, |plan| plan.fixed_stage.is_some());
+        let fixed_stage_selected = plan.is_none_or(|plan| plan.fixed_stage.is_some());
         let fixed_config = self.schedule.fixed_config().copied();
         let mut next_tick = self.world.world_tick();
         next_tick

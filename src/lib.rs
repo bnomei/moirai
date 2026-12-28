@@ -30,7 +30,8 @@
 //! ```
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "unsafe-downcast"), forbid(unsafe_code))]
+#![cfg_attr(feature = "unsafe-downcast", deny(unsafe_code))]
 
 extern crate alloc;
 
@@ -40,6 +41,8 @@ extern crate std;
 mod app;
 mod command;
 pub mod diagnostics;
+#[cfg_attr(feature = "unsafe-downcast", allow(unsafe_code))]
+mod downcast;
 pub mod event;
 pub mod examples;
 mod hash;

@@ -88,9 +88,7 @@ impl<T: 'static> ErasedComponentValue for T {
 }
 
 /// Queued values of one component type.
-trait QueuedValues {
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-
+trait QueuedValues: Any {
     /// Moves the oldest value to `row`, dropping any previous value. Returns `true` for a new row.
     fn store_first(&mut self, stored: &mut dyn Any, row: usize) -> bool;
 
@@ -99,10 +97,6 @@ trait QueuedValues {
 }
 
 impl<T: 'static> QueuedValues for VecDeque<T> {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
     fn store_first(&mut self, stored: &mut dyn Any, row: usize) -> bool {
         let value = self.pop_front().expect("queued insert has a value");
         put(stored, row, value).is_none()
@@ -119,7 +113,7 @@ impl Batch {
     #[inline(always)]
     fn try_insert<T: 'static>(&mut self, entity: EntityId, index: usize, value: T) -> Option<T> {
         let values = match self.values.get_mut(index) {
-            Some(Some(values)) => values.as_any_mut().downcast_mut::<VecDeque<T>>(),
+            Some(Some(values)) => (&mut **values as &mut dyn Any).downcast_mut::<VecDeque<T>>(),
             _ => None,
         };
         let Some(values) = values else {

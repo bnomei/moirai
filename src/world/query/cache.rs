@@ -87,7 +87,7 @@ impl QueryTopologySnapshot {
 
     pub(crate) fn dependencies_are_current(&self, world: &World) -> bool {
         self.entity_revision
-            .map_or(true, |revision| revision == world.query_entity_revision)
+            .is_none_or(|revision| revision == world.query_entity_revision)
             && self.component_revisions.iter().all(|&(index, revision)| {
                 world.query_component_revisions.get(index).copied() == Some(revision)
             })
@@ -341,9 +341,12 @@ mod tests {
         let all_plan = world
             .resolve_entity_plan(&QuerySpec::new())
             .expect("all plan");
+        let entity = world.spawn().expect("spawn");
         let all_snapshot = QueryTopologySnapshot::capture(&world, &all_plan);
-        assert!(all_snapshot.entity_revision.is_some());
-        assert!(all_snapshot.component_revisions.is_empty());
+        world.insert(entity, Position(1)).expect("insert");
+        assert!(all_snapshot.dependencies_are_current(&world));
+        world.spawn().expect("spawn another");
+        assert!(!all_snapshot.dependencies_are_current(&world));
     }
 
     #[test]

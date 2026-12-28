@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use core::any::type_name;
 use core::any::{Any, TypeId};
 
-use crate::component::TypeDirectory;
+use crate::component::{type_bits, TypeDirectory};
+use crate::downcast::Erased;
 use crate::time::ChangeTick;
 use crate::world::WorldError;
 
@@ -37,13 +38,21 @@ impl Slots {
         }
     }
 
-    /// Returns a candidate slot; callers must validate the value's type before access.
+    /// Returns a candidate slot from the [`type_bits`] of a type; callers must validate the
+    /// value's type before access.
     #[inline(always)]
-    fn likely(&self, type_id: TypeId) -> Option<usize> {
-        match self.directory.likely(type_id) {
+    fn likely(&self, bits: u64) -> Option<usize> {
+        match self.directory.likely(bits) {
             Some(index) => Some(index),
-            None => self.search(type_id),
+            None => self.scan(bits),
         }
+    }
+
+    /// Finds registered types without the directory.
+    #[cold]
+    #[inline(never)]
+    fn scan(&self, bits: u64) -> Option<usize> {
+        self.types.iter().position(|&id| type_bits(id) == bits)
     }
 
     #[inline(never)]
@@ -73,7 +82,7 @@ impl Slots {
 }
 
 pub(crate) struct ScopedResource<R> {
-    value: Box<dyn Any>,
+    value: Erased<dyn Any>,
     added: ChangeTick,
     changed: ChangeTick,
     marker: core::marker::PhantomData<fn() -> R>,
@@ -94,7 +103,7 @@ impl<R: 'static> ScopedResource<R> {
 }
 
 struct ResourceEntry {
-    value: Box<dyn Any>,
+    value: Erased<dyn Any>,
     added: ChangeTick,
     changed: ChangeTick,
 }
@@ -175,7 +184,7 @@ impl ResourceStore {
     pub fn take_for_scope_at<R: 'static>(&mut self, index: usize) -> Option<ScopedResource<R>> {
         self.slots.scoped = Some(index);
         self.entries[index].take().map(|entry| {
-            debug_assert!(entry.value.is::<R>());
+            debug_assert!(entry.value.downcast_ref::<R>().is_some());
             ScopedResource {
                 value: entry.value,
                 added: entry.added,
@@ -214,7 +223,7 @@ impl ResourceStore {
         let slot = &mut self.entries[index];
         debug_assert!(slot.is_none());
         *slot = Some(ResourceEntry {
-            value,
+            value: Erased::new(value),
             added: tick,
             changed: tick,
         });
@@ -245,15 +254,17 @@ impl ResourceStore {
         Ok(self.entries[index].take().map(|entry| {
             *entry
                 .value
+                .into_box()
                 .downcast::<R>()
                 .expect("resource type matches registration")
         }))
     }
 
+    #[inline]
     pub fn get<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
         let type_id = TypeId::of::<R>();
         // The candidate is unverified until the value downcasts to R.
-        let found = self.likely(type_id);
+        let found = self.likely(type_bits(type_id));
         if let Some(value) = found.and_then(|entry| entry.value.downcast_ref()) {
             return Ok(Some(value));
         }
@@ -261,6 +272,7 @@ impl ResourceStore {
     }
 
     /// The value, marked changed at the next tick. Running out of ticks poisons the world.
+    #[inline]
     pub fn get_mut<R: 'static>(
         &mut self,
         last: &mut ChangeTick,
@@ -268,7 +280,7 @@ impl ResourceStore {
     ) -> Result<Option<&mut R>, WorldError> {
         let type_id = TypeId::of::<R>();
         if !*poisoned {
-            let found = likely_mut(&self.slots, &mut self.entries, type_id)
+            let found = likely_mut(&self.slots, &mut self.entries, type_bits(type_id))
                 .and_then(|entry| Some((entry.value.downcast_mut()?, &mut entry.changed)));
             if let Some((value, changed)) = found {
                 if let Ok(tick) = last.issue() {
@@ -285,8 +297,8 @@ impl ResourceStore {
 
     /// Returns an occupied candidate entry whose value still requires type validation.
     #[inline(never)]
-    fn likely(&self, type_id: TypeId) -> Option<&ResourceEntry> {
-        self.entries[self.slots.likely(type_id)?].as_ref()
+    fn likely(&self, bits: u64) -> Option<&ResourceEntry> {
+        self.entries[self.slots.likely(bits)?].as_ref()
     }
 
     #[cfg(test)]
@@ -351,9 +363,9 @@ impl ResourceStore {
 fn likely_mut<'a>(
     slots: &Slots,
     entries: &'a mut [Option<ResourceEntry>],
-    type_id: TypeId,
+    bits: u64,
 ) -> Option<&'a mut ResourceEntry> {
-    entries[slots.likely(type_id)?].as_mut()
+    entries[slots.likely(bits)?].as_mut()
 }
 
 #[cold]
@@ -422,6 +434,33 @@ mod tests {
     }
 
     #[test]
+    fn a_type_that_shares_an_index_entry_is_refused() {
+        let mut store = ResourceStore::new();
+        let index = store.register::<Score>();
+        let (mut tick, mut poisoned) = (ChangeTick::from_raw(1), false);
+        assert!(store.insert_at(index, Score(1), tick).is_none());
+        // Without an index, a scan finds registered types only.
+        assert_eq!(store.get(), Ok(Some(&Score(1))));
+        assert!(store.get::<Other>().is_err());
+
+        // Index entries keep 16 bits of a type ID, so an unregistered type can match one.
+        store.slots.directory = TypeDirectory::new(1, &|_| Some(TypeId::of::<Other>()));
+        assert_eq!(
+            store.slots.likely(type_bits(TypeId::of::<Other>())),
+            Some(index)
+        );
+        assert!(matches!(
+            store.get::<Other>(),
+            Err(WorldError::UnregisteredResource { .. })
+        ));
+        assert!(matches!(
+            store.get_mut::<Other>(&mut tick, &mut poisoned),
+            Err(WorldError::UnregisteredResource { .. })
+        ));
+        assert_eq!((tick, poisoned), (ChangeTick::from_raw(1), false));
+    }
+
+    #[test]
     fn duplicate_register_returns_existing_index() {
         let mut store = ResourceStore::new();
         let first = store.register::<Score>();
@@ -460,7 +499,7 @@ mod tests {
         assert!(matches!(
             other.restore_scope(
                 ScopedResource::<Score> {
-                    value: Box::new(Score(2)),
+                    value: Erased::new(Box::new(Score(2))),
                     added: tick,
                     changed: tick,
                     marker: core::marker::PhantomData,

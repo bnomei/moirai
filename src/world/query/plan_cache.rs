@@ -147,4 +147,32 @@ mod tests {
         let found = any.iter(&mut world, QueryWindow::All).unwrap();
         assert_eq!(found.count(), ids.len());
     }
+
+    #[test]
+    fn a_plan_found_by_a_colliding_hash_cannot_reach_another_type() {
+        for options in [ComponentOptions::sparse(), ComponentOptions::table()] {
+            let mut builder = WorldBuilder::new();
+            builder.register_component::<u8>(options).unwrap();
+            builder.register_component::<[u64; 8]>(options).unwrap();
+            let mut world = builder.build().unwrap();
+            let id = world.spawn().unwrap();
+            world.insert(id, 1u8).unwrap();
+            world.insert(id, [2u64; 8]).unwrap();
+
+            // Plans are cached by a 64-bit hash alone. Let the wide type find the byte's plan.
+            let spec = QuerySpec::new();
+            let byte = world.resolve_query1_plan::<u8>(&spec).unwrap();
+            let wide = world.resolve_query1_plan::<[u64; 8]>(&spec).unwrap();
+            world.resolved_plan_cache.insert(wide.fingerprint, byte);
+            let mut query = world
+                .prepare_query1::<[u64; 8]>(spec, QueryPolicy::Prepared)
+                .unwrap();
+            let read = query.iter(&mut world, QueryWindow::All);
+            assert_eq!(read.map_or(0, Iterator::count), 0);
+            assert!(query
+                .for_each_mut(&mut world, QueryWindow::All, |_, _| Ok(()))
+                .is_err());
+            assert_eq!(world.get::<u8>(id), Ok(Some(&1)));
+        }
+    }
 }

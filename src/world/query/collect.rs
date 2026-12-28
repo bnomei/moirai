@@ -90,7 +90,7 @@ fn collect_rows(
             let mut settled = Settled::unvouched(world, plan);
             out.extend(ids.ordered().iter().copied().filter(|&entity| {
                 entity_matches_structural(world, entity, plan, &mut settled)
-                    && window.map_or(true, |(since, captured_now)| {
+                    && window.is_none_or(|(since, captured_now)| {
                         entity_matches_temporal(world, entity, plan, since, captured_now)
                     })
             }))
@@ -157,7 +157,7 @@ fn collect_groups(
                 .allocator
                 .row_entity(slots[rows.trailing_zeros() as usize]);
             rows &= rows - 1;
-            if window.map_or(true, |(since, captured_now)| {
+            if window.is_none_or(|(since, captured_now)| {
                 entity_matches_temporal(world, entity, plan, since, captured_now)
             }) {
                 out.push(entity);

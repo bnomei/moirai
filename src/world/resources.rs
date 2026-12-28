@@ -92,11 +92,13 @@ impl World {
     }
 
     /// Immutable access to resource `R`.
+    #[inline]
     pub fn resource<R: 'static>(&self) -> Result<Option<&R>, WorldError> {
         self.resources.get::<R>()
     }
 
     /// Mutable access to resource `R`, issuing a change tick when present.
+    #[inline]
     pub fn resource_mut<R: 'static>(&mut self) -> Result<Option<&mut R>, WorldError> {
         self.resources
             .get_mut(&mut self.change_tick, &mut self.mutation_poisoned)

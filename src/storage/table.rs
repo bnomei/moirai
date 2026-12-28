@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 
+use crate::downcast::Erased;
 use crate::time::ChangeTick;
 
 /// Column operations used while relocating entities between archetype tables.
@@ -17,9 +18,7 @@ pub(crate) trait ErasedTableColumn: Any {
     fn remove_row(&mut self, row: usize, output: Option<&mut dyn Any>);
     /// Transfers a valid row and both ticks to a column of the same component type, without
     /// dropping the value or marking it newly added or changed.
-    fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn);
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn move_row_to(&mut self, row: usize, destination: &mut Erased<dyn ErasedTableColumn>);
     /// Splits row-aligned ticks from the component's `Vec<T>` for [`put`].
     fn parts(&mut self) -> (&mut Ticks, &mut dyn Any);
     fn mark_changed(&mut self, row: usize, tick: ChangeTick);
@@ -169,21 +168,12 @@ impl<T: 'static> ErasedTableColumn for TypedTableColumn<T> {
         }
     }
 
-    fn move_row_to(&mut self, row: usize, destination: &mut dyn ErasedTableColumn) {
+    fn move_row_to(&mut self, row: usize, destination: &mut Erased<dyn ErasedTableColumn>) {
         let destination = destination
-            .as_any_mut()
             .downcast_mut::<TypedTableColumn<T>>()
             .expect("table column type mismatch");
         destination.data.push(self.data.swap_remove(row));
         self.ticks.move_row_to(row, &mut destination.ticks);
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 
     fn parts(&mut self) -> (&mut Ticks, &mut dyn Any) {

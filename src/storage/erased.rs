@@ -7,6 +7,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use crate::downcast::Erased;
 use crate::entity::EntityId;
 use crate::storage::sparse::{grow_to, Rows, SlotCells, SlotValues, SparseSet};
 use crate::storage::table::Cells;
@@ -14,7 +15,7 @@ use crate::time::ChangeTick;
 
 /// Sparse storage operations visible to the world without monomorphizing over `T`.
 #[allow(dead_code)]
-pub(crate) trait ErasedSparseStorage {
+pub(crate) trait ErasedSparseStorage: Any {
     fn remove_entity(&mut self, entity: EntityId);
     fn contains_entity(&self, entity: EntityId) -> bool;
     fn len(&self) -> usize;
@@ -23,8 +24,6 @@ pub(crate) trait ErasedSparseStorage {
     fn dense_slots(&self) -> &[u32];
     /// Returns the slot-to-row mapping and row-aligned added or changed ticks.
     fn ticks(&self, added: bool) -> (&[u32], &[u64]);
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
     /// Splits row metadata from the component's `Vec<T>` for [`put`](crate::storage::put).
     fn parts(&mut self) -> (&mut Rows, &mut dyn Any);
 }
@@ -116,14 +115,6 @@ impl<T: 'static> ErasedSparseStorage for TypedSparseStorage<T> {
 
     fn ticks(&self, added: bool) -> (&[u32], &[u64]) {
         self.set.ticks(added)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 
     fn parts(&mut self) -> (&mut Rows, &mut dyn Any) {
@@ -325,7 +316,7 @@ pub(crate) enum SparseStore {
     /// Zero-sized tag marker population.
     Tag(TagSparseStorage),
     /// Typed or dynamically erased payload storage.
-    Erased(Box<dyn ErasedSparseStorage>),
+    Erased(Erased<dyn ErasedSparseStorage>),
     /// Inert placeholder for unregistered or unused indices.
     Empty,
 }
@@ -337,7 +328,7 @@ impl SparseStore {
     }
 
     pub fn new_typed<T: 'static>() -> Self {
-        Self::Erased(Box::new(TypedSparseStorage::<T>::new()))
+        Self::Erased(Erased::new(Box::new(TypedSparseStorage::<T>::new())))
     }
 
     pub fn new_empty() -> Self {
@@ -370,14 +361,14 @@ impl SparseStore {
 
     pub fn typed_mut<T: 'static>(&mut self) -> Option<&mut TypedSparseStorage<T>> {
         match self {
-            Self::Erased(store) => store.as_any_mut().downcast_mut(),
+            Self::Erased(store) => store.downcast_mut(),
             _ => None,
         }
     }
 
     pub fn typed<T: 'static>(&self) -> Option<&TypedSparseStorage<T>> {
         match self {
-            Self::Erased(store) => store.as_any().downcast_ref(),
+            Self::Erased(store) => store.downcast_ref(),
             _ => None,
         }
     }
@@ -398,7 +389,7 @@ impl SparseStore {
 
     pub(crate) fn as_erased_mut(&mut self) -> Option<&mut dyn ErasedSparseStorage> {
         match self {
-            Self::Erased(store) => Some(store.as_mut()),
+            Self::Erased(store) => Some(&mut **store),
             _ => None,
         }
     }
