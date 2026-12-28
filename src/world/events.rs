@@ -252,6 +252,36 @@ mod tests {
     struct Damage(u32);
 
     #[test]
+    fn declared_channel_cannot_authorize_a_send_in_a_replacement_world() {
+        use crate::operation::StageOperation;
+        use crate::world::guard::EventAccess;
+        use alloc::rc::Rc;
+
+        let mut builder = WorldBuilder::new();
+        let id = builder.add_event::<Damage>(EventOptions::manual()).unwrap();
+        let access = Rc::new(EventAccess {
+            emitted: alloc::vec![(TypeId::of::<Damage>(), id)],
+            ..Default::default()
+        });
+        let mut original = builder.build().unwrap();
+        original
+            .begin_system_run(StageOperation::Update, Some(access.clone()))
+            .unwrap();
+        original.send(Damage(1)).unwrap();
+
+        let mut builder = WorldBuilder::new();
+        builder.add_event::<Damage>(EventOptions::manual()).unwrap();
+        let mut replacement = builder.build().unwrap();
+        replacement
+            .begin_system_run(StageOperation::Update, Some(access))
+            .unwrap();
+        assert!(matches!(
+            replacement.send(Damage(2)),
+            Err(WorldError::UnregisteredEvent { .. })
+        ));
+    }
+
+    #[test]
     fn bulk_notifications_rebase_mid_visit_and_pass_a_closed_channel() {
         for adding in [true, false] {
             let mut b = WorldBuilder::new();
