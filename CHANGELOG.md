@@ -2,6 +2,29 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.8.0 — 2026-12-28
+
+### Breaking changes
+
+- Moirai requires Rust 1.86 or later, up from 1.75. Type checks on stored values use trait
+  upcasting, which older compilers do not support.
+
+### Added
+
+- The `unsafe-downcast` feature makes
+  [type checks on stored values](README.md#faster-type-checks-with-unsafe-code) cheaper. It
+  replaces a virtual call with an inline comparison and a pointer cast, and returns the same
+  errors. The feature is off by default, and without it the crate still forbids unsafe code.
+
+### Changed
+
+- `World::get` and `World::get_mut` check the component type once instead of twice. These
+  methods, `World::len_sparse` and resource access find their storage with less work.
+- The [host benchmarks](README.md#performance) for access by entity ID and for resources
+  took 1.8% to 18.0% less time than in 0.7.0, and 16.6% to 26.8% less with
+  `unsafe-downcast`. Asking for a table component that the entity does not have takes up to
+  1.3 ns longer.
+
 ## 0.7.0 — 2026-12-27
 
 ### Changed
@@ -12,9 +35,9 @@ All notable public API changes to Moirai are documented here. The crate follows 
   a queue per component type while preserving command order.
 - Component lifecycle channels store packed entity IDs and reconstruct notifications
   when read.
-- The [host benchmarks](README.md#performance) took 21.6% less time for 1,024 active
+- Compared with 0.6.0, the sparse host benchmarks took 21.6% less time for 1,024 active
   asteroids, 14.3% less with 1,024 active out of 4,096, and 31.8% less for the scheduled
-  grass update compared with 0.6.0.
+  grass update.
 
 ## 0.6.0 — 2026-12-27
 
