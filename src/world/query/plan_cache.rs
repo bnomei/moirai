@@ -1,4 +1,4 @@
-//! Cached resolution of [`QuerySpec`](crate::query::QuerySpec) into [`ResolvedPlan`].
+//! Cached resolution of [`QuerySpec`] into [`ResolvedPlan`].
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;

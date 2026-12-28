@@ -652,8 +652,7 @@ impl World {
         }
     }
 
-    /// Returns the component index of a registered type on a live entity from its [`type_bits`].
-    /// An unregistered type may get the index of another one, whose storage holds no such value.
+    /// Checks entity liveness before lookup. The candidate slot still needs a type check.
     #[inline(never)]
     fn likely_index(&self, entity: EntityId, bits: u64) -> Option<usize> {
         if !self.allocator.is_alive(entity) {
@@ -759,8 +758,7 @@ impl World {
             .ok_or_else(|| self.no_sparse_len(type_id, type_name::<T>()))
     }
 
-    /// Returns the sparse store of a registered type from its [`type_bits`]. An unregistered
-    /// type may get the store of another one.
+    /// The caller must downcast the candidate store before reading its length.
     #[inline(never)]
     fn likely_store(&self, bits: u64) -> Option<&SparseStore> {
         self.sparse_stores.get(self.registry.likely(bits)?)

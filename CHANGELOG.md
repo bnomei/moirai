@@ -2,28 +2,28 @@
 
 All notable public API changes to Moirai are documented here. The crate follows [Cargo SemVer](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## 0.8.1 — 2026-12-28
+
+### Changed
+
+- Clarified the type checks and memory cost of `unsafe-downcast`. No API or runtime changes.
+
 ## 0.8.0 — 2026-12-28
 
 ### Breaking changes
 
-- Moirai requires Rust 1.86 or later, up from 1.75. Type checks on stored values use trait
-  upcasting, which older compilers do not support.
+- The minimum Rust version increased from 1.75 to 1.86 for trait upcasting.
 
 ### Added
 
-- The `unsafe-downcast` feature makes
-  [type checks on stored values](README.md#faster-type-checks-with-unsafe-code) cheaper. It
-  replaces a virtual call with an inline comparison and a pointer cast, and returns the same
-  errors. The feature is off by default, and without it the crate still forbids unsafe code.
+- The optional [`unsafe-downcast` feature](README.md#unsafe-downcast) caches the full
+  `TypeId` for checked downcasts. The default build still forbids unsafe code.
 
 ### Changed
 
-- `World::get` and `World::get_mut` check the component type once instead of twice. These
-  methods, `World::len_sparse` and resource access find their storage with less work.
-- The [host benchmarks](README.md#performance) for access by entity ID and for resources
-  took 1.8% to 18.0% less time than in 0.7.0, and 16.6% to 26.8% less with
-  `unsafe-downcast`. Asking for a table component that the entity does not have takes up to
-  1.3 ns longer.
+- `World::get`, `World::get_mut`, `World::len_sparse`, and resource access now use a
+  shorter lookup key. In [host benchmarks](README.md#performance), successful lookups
+  took less time than in 0.7.0. Lookups for absent table components took longer.
 
 ## 0.7.0 — 2026-12-27
 

@@ -94,10 +94,9 @@ fn resource_scope_mut_present(bencher: Bencher) {
         });
 }
 
-/// One of several types that system bodies reach one by one, without a query.
+// Distinct type IDs with identical payload layouts isolate the cost of typed access.
 struct Value<const TYPE: usize>(u32);
 
-/// A world with four resources and 16 entities that carry four components each.
 fn typed_access_world(storage: StorageKind) -> (World, Vec<EntityId>) {
     let options = || match storage {
         StorageKind::Sparse => ComponentOptions::sparse(),

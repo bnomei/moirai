@@ -16,10 +16,9 @@ typed events, fixed-step execution, diagnostics, and replay support in a `no_std
 
 ## Performance
 
-Moirai 0.8 speeds up access outside queries: reading or writing one component by entity
-ID, and reading or writing a resource. The optional
-[`unsafe-downcast`](#faster-type-checks-with-unsafe-code) feature makes the type check in
-each access cheaper.
+Moirai 0.8 checks the stored type once on successful component lookups by entity ID.
+The [optional `unsafe-downcast` feature](#unsafe-downcast) also avoids a virtual call
+when accessing components and resources.
 
 | Workload | 0.7.0 | 0.8.0 | 0.8.0 with `unsafe-downcast` |
 | --- | ---: | ---: | ---: |
@@ -30,9 +29,9 @@ each access cheaper.
 | Read four resources | 17.6 ns | 16.3 ns (−7.0%) | 12.8 ns (−26.8%) |
 | Write four resources | 23.9 ns | 23.4 ns (−1.8%) | 18.5 ns (−22.4%) |
 
-The times are from x86-64 Linux. Each is the median of 15 run medians, alternating builds,
-using Rust 1.101.0. Prepared queries run about as fast as in 0.7.0. To run the same
-workloads on your host, with `--features unsafe-downcast` for the last column:
+Each time is the median of 15 run medians, alternating builds on x86-64 Linux with
+Rust 1.101.0. Percentages compare each build with 0.7.0. To reproduce the last column,
+add `--features unsafe-downcast` before `--`:
 
 ```bash
 cargo bench --bench runtime_support -- --sample-count 200 --sample-size 2000 by_id four_types
@@ -233,7 +232,7 @@ Moirai has no default Cargo features.
 | --- | --- |
 | `std` | Implements `std::error::Error` for library errors |
 | `testkit` | Replay a fixed number of steps, compare snapshots and metrics, and inspect partial results on failure |
-| `unsafe-downcast` | [Faster type checks](#faster-type-checks-with-unsafe-code) for small CPUs, using one module of unsafe code |
+| `unsafe-downcast` | [Caches type IDs](#unsafe-downcast) for checked component and resource access |
 | `bench-internals` | Unstable helpers for this repository's benchmarks |
 
 Check the default `no_std + alloc` build:
@@ -248,22 +247,17 @@ Run the replay lesson and testkit tests:
 cargo test --features testkit
 ```
 
-### Faster type checks with unsafe code
+### `unsafe-downcast`
 
-Moirai stores components and resources as trait objects and checks their type before each
-use. By default the check is a virtual call, and the crate forbids unsafe code. The
-`unsafe-downcast` feature keeps each type ID beside its value instead, compares it inline
-and casts the pointer:
+By default, Moirai forbids unsafe code and uses `Any` for downcasts. Enabling
+`unsafe-downcast` stores one extra `TypeId` per sparse data store, table column, and
+resource. Only [`src/downcast.rs`](src/downcast.rs) uses unsafe code, and it checks
+the full `TypeId` before casting.
 
 ```toml
 [dependencies]
 moirai = { package = "moirai-for-games", version = "0.8", features = ["unsafe-downcast"] }
 ```
-
-The API stays the same, and a wrong type is still refused. All unsafe code is in
-[`src/downcast.rs`](src/downcast.rs), and CI runs the tests of that code under
-[Miri](https://github.com/rust-lang/miri). The feature is meant for in-order CPUs with
-small caches, such as a Cortex-M7, where each virtual call may wait for memory.
 
 ## Stability and boundaries
 
@@ -271,9 +265,8 @@ The public Rust API follows [Cargo's SemVer compatibility rules](https://doc.rus
 Before 1.0, minor releases may revise public contracts; patch releases should preserve them unless
 the changelog documents a required correction.
 
-Moirai deliberately remains single-threaded. It forbids unsafe code unless you enable
-`unsafe-downcast`, which allows it in one module. It does not expose allocator, registry,
-storage-engine, command-queue, or schedule-runner internals. Host snapshots used by
+Moirai is single-threaded. It does not expose allocator, registry, storage-engine,
+command-queue, or schedule-runner internals. Host snapshots used by
 `testkit` are explicit application types—Moirai does not reflect or serialize a type-erased world.
 
 ## Development

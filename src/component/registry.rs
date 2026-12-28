@@ -141,8 +141,7 @@ impl ComponentEntry {
 const TAG: u32 = 0xffff_0000;
 const EMPTY: u32 = u32::MAX;
 
-/// Derives bucket and tag bits from the type ID's hash representation. The bits reach an
-/// outlined function in registers, while a [`TypeId`] would pass through memory.
+/// Hash bits for bucket and tag selection. Only the full [`TypeId`] establishes identity.
 #[inline(always)]
 pub(crate) fn type_bits(type_id: TypeId) -> u64 {
     let mut bits = TypeIdBits(0);
@@ -219,9 +218,8 @@ impl TypeDirectory {
         ))
     }
 
-    /// Returns the original slot for a registered type's [`type_bits`] when the index is
-    /// populated. Unregistered types may match another type's tag; callers must establish
-    /// registration or validate the result. An empty index returns `None`.
+    /// A populated directory resolves every registered type to its original slot.
+    /// An unregistered type can match the same 16-bit tag.
     #[inline(always)]
     pub(crate) fn likely(&self, bits: u64) -> Option<usize> {
         let mask = self.0.len().checked_sub(1)?;
@@ -312,7 +310,7 @@ impl ComponentRegistry {
         self
     }
 
-    /// Leads an unregistered type to the first component, as a shared index entry would.
+    /// Simulates a tag collision without depending on compiler-specific type hashes.
     #[cfg(test)]
     pub(crate) fn collide_with_first(&mut self, type_id: TypeId) {
         self.directory = TypeDirectory::new(1, &|_| Some(type_id));
@@ -428,8 +426,7 @@ impl ComponentRegistry {
         Some((index, &self.entries[index]))
     }
 
-    /// Returns the index of a registered type from its [`type_bits`]. An unregistered type may
-    /// get the index of another one; callers must check the type of what they find there.
+    /// Returns a candidate slot. Validate it by downcasting the store or checking [`Self::kind_at`].
     #[inline(always)]
     pub(crate) fn likely(&self, bits: u64) -> Option<usize> {
         match self.directory.likely(bits) {
@@ -438,14 +435,13 @@ impl ComponentRegistry {
         }
     }
 
-    /// Returns the storage kind at an index from [`Self::likely`], if the type is registered.
+    /// Distinguishes an absent component from a hash collision when storage has no value.
     #[inline(always)]
     pub(crate) fn kind_at(&self, index: usize, type_id: TypeId) -> Option<ComponentKind> {
         let entry = &self.entries[index];
         (entry.type_id == Some(type_id)).then_some(entry.kind)
     }
 
-    /// Finds registered types without the directory.
     #[cold]
     #[inline(never)]
     fn scan(&self, bits: u64) -> Option<usize> {

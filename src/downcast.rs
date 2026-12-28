@@ -1,9 +1,8 @@
-//! Boxed trait objects that give their concrete type back.
+//! Checked downcasts for sparse stores, table columns, and resources.
 //!
-//! A safe downcast asks the value for its type through a virtual call. The
-//! `unsafe-downcast` feature keeps the type ID beside the box instead, which leaves an inline
-//! comparison and a pointer cast. Both refuse every other type, so callers cannot tell them
-//! apart. No other module may contain unsafe code, and without the feature neither may this one.
+//! Registry slots and cached query plans can collide. Both paths check the concrete
+//! type of the boxed value: the default uses [`Any`], and `unsafe-downcast` caches
+//! the full type ID when boxing the value.
 
 use alloc::boxed::Box;
 use core::any::Any;
@@ -13,7 +12,7 @@ use core::ops::{Deref, DerefMut};
 
 use crate::storage::{ErasedSparseStorage, ErasedTableColumn};
 
-/// Views a trait object as [`Any`]. An implementation must return the object itself.
+/// Both views must refer to the boxed object itself. The casts in [`Erased`] rely on this.
 pub(crate) trait Upcast {
     fn upcast(&self) -> &dyn Any;
     fn upcast_mut(&mut self) -> &mut dyn Any;
@@ -37,7 +36,7 @@ macro_rules! upcast {
 
 upcast!(dyn Any, dyn ErasedSparseStorage, dyn ErasedTableColumn);
 
-/// A boxed trait object `D` that can be downcast to the type it was created from.
+/// Keeps the optional type ID and its box together until ownership leaves the store.
 pub(crate) struct Erased<D: ?Sized> {
     #[cfg(feature = "unsafe-downcast")]
     type_id: TypeId,
@@ -77,9 +76,9 @@ impl<D: ?Sized + Upcast> Erased<D> {
         }
         debug_assert!(self.value.upcast().is::<T>());
         let value: *const D = &*self.value;
-        // SAFETY: `new` read the ID from this value, and a box cannot exchange its unsized
-        // value for one of another type, so the value is a `T`. The pointer comes from a
-        // shared borrow that lasts as long as the returned reference.
+        // SAFETY: `new` takes the ID from the pointee, whose concrete type cannot
+        // change through a trait object. The ID matches `T` and the shared borrow
+        // of the box bounds the returned reference.
         Some(unsafe { &*value.cast() })
     }
 
@@ -91,7 +90,8 @@ impl<D: ?Sized + Upcast> Erased<D> {
         }
         debug_assert!(self.value.upcast_mut().is::<T>());
         let value: *mut D = &mut *self.value;
-        // SAFETY: as in `downcast_ref`, from an exclusive borrow.
+        // SAFETY: The same type check as in `downcast_ref` identifies `T`.
+        // The exclusive borrow of the box lasts for the returned reference.
         Some(unsafe { &mut *value.cast() })
     }
 }

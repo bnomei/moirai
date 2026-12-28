@@ -38,8 +38,7 @@ impl Slots {
         }
     }
 
-    /// Returns a candidate slot from the [`type_bits`] of a type; callers must validate the
-    /// value's type before access.
+    /// A hash match selects a candidate. Vacant and scoped slots require [`Self::index_of`].
     #[inline(always)]
     fn likely(&self, bits: u64) -> Option<usize> {
         match self.directory.likely(bits) {
@@ -48,7 +47,6 @@ impl Slots {
         }
     }
 
-    /// Finds registered types without the directory.
     #[cold]
     #[inline(never)]
     fn scan(&self, bits: u64) -> Option<usize> {
@@ -439,7 +437,6 @@ mod tests {
         let index = store.register::<Score>();
         let (mut tick, mut poisoned) = (ChangeTick::from_raw(1), false);
         assert!(store.insert_at(index, Score(1), tick).is_none());
-        // Without an index, a scan finds registered types only.
         assert_eq!(store.get(), Ok(Some(&Score(1))));
         assert!(store.get::<Other>().is_err());
 
